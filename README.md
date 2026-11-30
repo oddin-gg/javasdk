@@ -63,6 +63,10 @@ OddsFeedConfiguration config = OddsFeed.getConfigurationBuilder()
         .build();
 ```
 
+### Compressed message bodies
+
+From the next version on the SDK accepts gzip-encoded message bodies: a delivery whose AMQP `content_encoding` is `gzip` is decoded before it is read, and the listener and the raw message callback get the decoded bytes. The body must be exactly one gzip member and may decode to at most 8 MiB (this line has no message size limit of its own). A gzip body that cannot be decoded is reported like any other unparsable message, with the bytes as they were received; the reason is logged without the body. Bodies without a `content_encoding`, or with any other one, are read as they are. There is nothing to configure.
+
 ### Replay
 
 You can use replay feature to receive data from previously played events. You need to build a replay session via session builder, add events to replay list and play it.
