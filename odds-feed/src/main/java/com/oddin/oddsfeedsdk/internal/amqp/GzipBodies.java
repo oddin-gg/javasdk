@@ -1,20 +1,34 @@
 package com.oddin.oddsfeedsdk.internal.amqp;
 
-import java.io.ByteArrayInputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.io.Serial;
-import java.util.zip.GZIPInputStream;
+import java.util.Arrays;
+import java.util.function.Consumer;
+import java.util.zip.CRC32;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The gzip content encoding of a delivery: a body the broker marked {@code gzip} is decoded to at
- * most the maximum message size, never beyond, so a small body cannot grow without a bound.
+ * The gzip content encoding of a delivery: a body the broker marked {@code gzip} is exactly one gzip
+ * member, decoded to at most the maximum message size, never beyond, so a small body cannot grow
+ * without a bound. A second member, or anything after the first, is refused: the JDK's gzip stream
+ * would read on through concatenated members, and through many empty ones, which fit a body of any
+ * size, it recurses until the stack is gone. So the header is read here, the deflate data is inflated
+ * in bounded steps, and the trailer is checked.
  */
 final class GzipBodies {
 
     /** The AMQP content encoding the feed marks a compressed body with. */
     private static final String GZIP = "gzip";
+
+    private static final int HEADER = 10;
+    private static final int TRAILER = 8;
+    private static final int FHCRC = 0x02;
+    private static final int FEXTRA = 0x04;
+    private static final int FNAME = 0x08;
+    private static final int FCOMMENT = 0x10;
+    private static final int RESERVED = 0xE0;
+    private static final int STEP = 8192;
 
     /** A gzip body that cannot be decoded, and why; the reason never holds the body. */
     static final class Refused extends Exception {
@@ -36,24 +50,147 @@ final class GzipBodies {
     /**
      * @param max the longest decoded body that is taken
      * @return the decoded body, at most {@code max} bytes
-     * @throws Refused when the body is not gzip, ends early, or decodes to more than {@code max} bytes
+     * @throws Refused when the body is not one whole gzip member, or decodes to more than {@code max} bytes
      */
     static byte[] decode(byte[] body, int max) throws Refused {
-        return decode(new ByteArrayInputStream(body), max);
+        return decode(body, max, inflater -> {});
     }
 
-    static byte[] decode(InputStream compressed, int max) throws Refused {
-        try (var gzip = new GZIPInputStream(compressed)) {
-            // one byte more than the limit tells a body at it from one over it, and is all that is read
-            var decoded = gzip.readNBytes((int) Math.min(Integer.MAX_VALUE, max + 1L));
-            if (decoded.length > max) {
+    /** @param inflated sees the inflater when its work is done, before it is ended */
+    static byte[] decode(byte[] body, int max, Consumer<Inflater> inflated) throws Refused {
+        var start = headerEnd(body);
+        var inflater = new Inflater(true);
+        try {
+            inflater.setInput(body, start, body.length - start);
+            var decoded = inflate(inflater, max);
+            checkTrailer(body, inflater.getRemaining(), decoded);
+            return decoded;
+        } finally {
+            inflated.accept(inflater);
+            inflater.end();
+        }
+    }
+
+    /** The deflate data, a step at a time, and never more than one byte over {@code max}. */
+    private static byte[] inflate(Inflater inflater, int max) throws Refused {
+        // one byte more than the limit tells a body at it from one over it, and is all that is made
+        long limit = max + 1L;
+        var decoded = new byte[(int) Math.min(limit, STEP)];
+        int length = 0;
+        while (!inflater.finished()) {
+            if (length == decoded.length) {
+                decoded = Arrays.copyOf(decoded, (int) Math.min(limit, decoded.length * 2L));
+            }
+            int made;
+            try {
+                made = inflater.inflate(decoded, length, decoded.length - length);
+            } catch (DataFormatException e) {
+                throw broken("its deflate data is invalid");
+            }
+            length += made;
+            if (length > max) {
                 throw new Refused(
                         "a gzip body that decodes to more than the maximum message size of " + max + " bytes");
             }
-            return decoded;
-        } catch (IOException e) {
-            throw new Refused(
-                    "a gzip body that cannot be decoded: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            if (made == 0 && !inflater.finished()) {
+                // all the input was given at once: whatever is missing never comes
+                throw broken(inflater.needsDictionary() ? "it needs a dictionary" : "it ends early");
+            }
         }
+        return length == decoded.length ? decoded : Arrays.copyOf(decoded, length);
+    }
+
+    /** Where the deflate data starts: the header's fixed part and the optional fields it names. */
+    private static int headerEnd(byte[] body) throws Refused {
+        if (body.length < HEADER) {
+            throw broken(body.length >= 2 && !magic(body) ? "it is not gzip" : "it ends early");
+        }
+        if (!magic(body)) {
+            throw broken("it is not gzip");
+        }
+        if (body[2] != 8) {
+            throw broken("its compression method is not deflate");
+        }
+        int flags = body[3] & 0xFF;
+        if ((flags & RESERVED) != 0) {
+            throw broken("its header sets reserved flags");
+        }
+        int at = HEADER;
+        if ((flags & FEXTRA) != 0) {
+            if (body.length - at < 2) {
+                throw broken("it ends early");
+            }
+            int extra = littleEndianShort(body, at);
+            at += 2;
+            if (body.length - at < extra) {
+                throw broken("it ends early");
+            }
+            at += extra;
+        }
+        if ((flags & FNAME) != 0) {
+            at = afterZero(body, at);
+        }
+        if ((flags & FCOMMENT) != 0) {
+            at = afterZero(body, at);
+        }
+        if ((flags & FHCRC) != 0) {
+            if (body.length - at < 2) {
+                throw broken("it ends early");
+            }
+            var crc = new CRC32();
+            crc.update(body, 0, at);
+            if (littleEndianShort(body, at) != (int) (crc.getValue() & 0xFFFF)) {
+                throw broken("its header checksum does not match");
+            }
+            at += 2;
+        }
+        return at;
+    }
+
+    private static boolean magic(byte[] body) {
+        return body[0] == (byte) 0x1f && body[1] == (byte) 0x8b;
+    }
+
+    private static int afterZero(byte[] body, int from) throws Refused {
+        for (int at = from; at < body.length; at++) {
+            if (body[at] == 0) {
+                return at + 1;
+            }
+        }
+        throw broken("it ends early");
+    }
+
+    /** The checksum and the length of what was decoded, and nothing after them. */
+    private static void checkTrailer(byte[] body, int remaining, byte[] decoded) throws Refused {
+        if (remaining < TRAILER) {
+            throw broken("it ends early");
+        }
+        if (remaining > TRAILER) {
+            throw broken("it has more than one member, or bytes after the first");
+        }
+        int at = body.length - TRAILER;
+        var crc = new CRC32();
+        crc.update(decoded);
+        if (littleEndian(body, at) != (crc.getValue() & 0xFFFFFFFFL)) {
+            throw broken("its checksum does not match");
+        }
+        if (littleEndian(body, at + 4) != (decoded.length & 0xFFFFFFFFL)) {
+            throw broken("its length does not match");
+        }
+    }
+
+    private static int littleEndianShort(byte[] body, int at) {
+        return (body[at] & 0xFF) | ((body[at + 1] & 0xFF) << 8);
+    }
+
+    private static long littleEndian(byte[] body, int at) {
+        return (body[at] & 0xFFL)
+                | ((body[at + 1] & 0xFFL) << 8)
+                | ((body[at + 2] & 0xFFL) << 16)
+                | ((body[at + 3] & 0xFFL) << 24);
+    }
+
+    private static Refused broken(String why) {
+        return new Refused("a gzip body that cannot be decoded: " + why);
     }
 }

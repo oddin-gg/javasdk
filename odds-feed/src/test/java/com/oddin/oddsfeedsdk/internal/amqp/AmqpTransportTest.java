@@ -228,6 +228,7 @@ class AmqpTransportTest {
         assertThat(decoded.sentAt()).as("its AMQP timestamp is kept").isNotNull();
         session.ack(twin);
         session.ack(decoded);
+        awaitAcknowledged();
         assertThat(feed().unacknowledged())
                 .as("acknowledged like the plain one")
                 .isZero();
@@ -311,6 +312,40 @@ class AmqpTransportTest {
         at.open();
         assertThat(feed().publish(key, compressed, "gzip")).isTrue();
         assertThat(next(atSession).body()).as("exactly the maximum").isEqualTo(plain);
+    }
+
+    /**
+     * The JDK's gzip stream overflows the stack of the consumer thread on this body, an error that
+     * leaves the delivery unacknowledged: with a prefetch of one, nothing after it would come.
+     */
+    @Test
+    void aGzipBodyOfManyEmptyMembersIsRefusedAcknowledgedAndTheNextDeliveryArrives() throws Exception {
+        var message = Fixtures.read(ODDS_CHANGE);
+        var member = gzip(new byte[0]);
+        // as many as fit under the default maximum message size
+        var body = new byte[(1 << 20) / member.length * member.length];
+        for (var at = 0; at < body.length; at += member.length) {
+            System.arraycopy(member, 0, body, at, member.length);
+        }
+        var transport = transport(settings(1, 1 << 20), false);
+        var session = transport.addSession(allKeys());
+        transport.open();
+
+        assertThat(feed().publish(FakeFeed.routingKey(message), body, "gzip")).isTrue();
+        assertThat(feed().publish(FakeFeed.routingKey(message), gzip(message.getBytes(UTF_8)), "gzip"))
+                .isTrue();
+        var refused = next(session);
+        assertThat(refused.body()).isNull();
+        assertThat(refused.oversized()).isFalse();
+        assertThat(refused.refusal()).startsWith("a gzip body that cannot be decoded: it has more than one member");
+        assertThat(refused.size()).isEqualTo(body.length);
+        session.ack(refused);
+
+        var valid = next(session);
+        assertThat(valid.body()).as("the next delivery arrives").isEqualTo(message.getBytes(UTF_8));
+        session.ack(valid);
+        awaitAcknowledged();
+        assertThat(feed().unacknowledged()).as("both acknowledged").isZero();
     }
 
     @Test
@@ -1882,6 +1917,14 @@ class AmqpTransportTest {
             Thread.sleep(50);
         }
         return next(session);
+    }
+
+    /** Waits until the broker has no delivery left unacknowledged: an acknowledgement is asynchronous. */
+    private static void awaitAcknowledged() throws InterruptedException {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (feed().unacknowledged() > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
     }
 
     private static void awaitSize(SessionTransport session, int size) throws InterruptedException {
