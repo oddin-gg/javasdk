@@ -1902,7 +1902,9 @@ class SafetyNetTest {
         Harness feed = laggingWithBothLanesStale();
         feed.producers.setProducerState(LIVE, false);
         feed.advance(Duration.ofSeconds(1));
-        // a sample of the disabled producer still reaches the net, and puts its lane over the limit again
+        // a sample of the disabled producer taken after the tick that saw it disabled still reaches the net, and
+        // puts its lane over the limit again; the next tick has not seen it yet
+        feed.clock.advance(Duration.ofSeconds(1));
         feed.machine.processed(1, LIVE, feed.now() - OLD.toMillis(), Stamp.of(feed.now()), 0);
         feed.live(1, PRE, FRESH);
         assertThat(feed.machine.lagging(1)).isFalse();
@@ -2877,6 +2879,272 @@ class SafetyNetTest {
         feed.accept(feed.lastSnapshot(PRE));
         feed.accept(feed.lastSnapshot(LIVE));
         assertThat(feed.resets).isEmpty();
+    }
+
+    // ---- a producer that is enabled again is brought up once nothing keeps it down
+
+    /**
+     * Live's recovery of a reset it was disabled through, asked for when it was enabled, and then completed
+     * while the client had disabled it again: down for the reset, with no gap and no recovery left, and disabled.
+     */
+    private Harness liveDownForAResetWithNothingLeftToWaitFor() {
+        Harness feed = livesRecoveryOfTheResetIsInFlight();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isZero();
+        return feed;
+    }
+
+    /** A reset made while live was disabled and done, and live enabled again: down for the reset, its recovery asked. */
+    private Harness livesRecoveryOfTheResetIsInFlight() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofSeconds(55), () -> false);
+        feed.producers.setProducerState(LIVE, false);
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        feed.resetDone();
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        return feed;
+    }
+
+    @Test
+    void aProducerDisabledWhileItsRecoveryOfAResetCompletedIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = liveDownForAResetWithNothingLeftToWaitFor();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("disabled: nothing is reported for it")
+                .isTrue();
+
+        feed.producers.setProducerState(LIVE, true);
+        int told = feed.statuses(LIVE).size();
+        int toldPublic = feed.publicStatuses.stream()
+                .filter(change -> change.producerId() == LIVE)
+                .toList()
+                .size();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("nothing is missing and nothing is under way")
+                .isFalse();
+        var up = requireNonNull(feed.lastStatus(LIVE));
+        assertThat(up.cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+        assertThat(up.reason()).isEqualTo(StatusCause.RECOVERY_COMPLETED.reason());
+        for (int second = 0; second < 5; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        assertThat(feed.statuses(LIVE)).as("reported once").hasSize(told + 1);
+        assertThat(feed.publicStatuses.stream()
+                        .filter(change -> change.producerId() == LIVE)
+                        .toList())
+                .as("once to the 0.0.x callback too")
+                .hasSize(toldPublic + 1);
+    }
+
+    @Test
+    void aProducerDownForALostChannelThatIsDisabledWhileItsRecoveryCompletesIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.complete(live, 1);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("disabled: nothing brings it up")
+                .isTrue();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CHANNEL_LOST);
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aProducerStaysDownWhileItsRecoveryIsInFlight() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        for (int second = 0; second < 5; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+    }
+
+    @Test
+    void aProducerStaysDownWhileItsGapIsOpenAndItsRecoveryWaitsForItsRetry() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.refuse(feed.lastSnapshot(LIVE));
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isZero();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.machine.inFlightRecovery(LIVE)).as("in its backoff").isZero();
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CHANNEL_LOST);
+    }
+
+    @Test
+    void aProducerEnabledWhileItsSessionsResetIsWithTheTransportStaysDownUntilItsRecoveryCompletes() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofSeconds(55), () -> false);
+        feed.producers.setProducerState(LIVE, false);
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        assertThat(feed.resets).containsExactly(1);
+
+        feed.producers.setProducerState(LIVE, true);
+        for (int second = 0; second < 5; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("none can be asked until the queue is back")
+                .isZero();
+        feed.resetDone();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aProducerWhoseFirstRecoveryHasNotCompletedStaysDown() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(PRE);
+        feed.refuse(feed.lastSnapshot(PRE));
+        for (int second = 0; second < 3; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
+    }
+
+    @Test
+    void aProducerDownForAResetWithNothingLeftIsNotBroughtUpWhileTheFeedIsClosing() {
+        Harness feed = liveDownForAResetWithNothingLeftToWaitFor();
+        feed.machine.closing();
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+    }
+
+    @Test
+    void aProducerDownForAResetWithNothingLeftIsNotBroughtUpWhileANewResetWaitsForItsRecovery() {
+        Harness feed = liveDownForAResetWithNothingLeftToWaitFor();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.producers.setProducerState(LIVE, true);
+        // stale samples with no tick between: the window ends and the net asks for both recoveries first
+        int asked = feed.calls.size();
+        for (int second = 1; second <= 120 && feed.calls.size() == asked; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                aliveBoth(feed);
+            }
+            long now = feed.now();
+            feed.machine.processed(1, PRE, now - OLD.toMillis(), Stamp.of(now), 0);
+        }
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("the net asked for live")
+                .isNotZero();
+        feed.machine.tick();
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("its reset is pending, and live's recovery is in flight")
+                .isTrue();
+    }
+
+    // ---- a refused reset clears only the flags it set
+
+    @Test
+    void aRefusedResetLeavesTheResetFlagOfAGapAnEarlierResetLeftOpenOnADisabledProducer() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofSeconds(55), () -> false);
+        feed.producers.setProducerState(LIVE, false);
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        feed.resetDone();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        // a second reset, of prematch alone, which the transport cannot take
+        int asked = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > asked);
+        feed.accept(feed.lastSnapshot(PRE));
+        assertThat(feed.resets).hasSize(2);
+        feed.resetRefused();
+
+        feed.producers.setProducerState(LIVE, true);
+        var downAtRequest = new ArrayList<Boolean>();
+        feed.onRequest = call -> {
+            if (call.producerId() == LIVE) {
+                downAtRequest.add(feed.producers.isProducerDown(LIVE));
+            }
+        };
+        feed.alive(LIVE);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(downAtRequest)
+                .as("its recovery repeats what the first reset dropped: it is down for it")
+                .containsExactly(true);
+    }
+
+    // ---- every reset a recovery ends reports a disabled producer
+
+    @Test
+    void aRecoverySnapshotCompleteThatEndsAnotherSessionsResetReportsTheDisabledProducer() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        int before = feed.calls.size();
+        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
+        feed.accept(pre);
+        feed.producers.setProducerState(LIVE, false);
+        // the high-priority session delivers prematch's snapshot complete before any tick has seen live disabled
+        feed.machine.snapshotComplete(1, PRE, pre.requestId());
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.events).containsExactly("session 2 not reset for producer 2");
+        assertThat(feed.failureReasons).containsExactly("producer disabled");
+        assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
+        assertThat(feed.failureBackoffs)
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
+    }
+
+    // ---- the tick puts down a producer enabled after a reset whose request is held back
+
+    @Test
+    void aProducerEnabledAfterAResetThatIsDoneIsDownAtTheTickWhileASiblingsLostChannelHoldsItsRequestBack() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofSeconds(55), () -> false);
+        feed.producers.setProducerState(LIVE, false);
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        assertThat(feed.resets).containsExactly(1);
+        feed.resetDone();
+        feed.machine.channelLost(2);
+        int asked = feed.calls.size();
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.calls)
+                .as("session 2 has no queue: nothing can be asked")
+                .hasSize(asked);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("down for the reset's gap, which its recovery has yet to repeat")
+                .isTrue();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SAFETY_NET_RESET);
     }
 
     /** The net's resets, each one taken and finished, until session 1 lags: the seconds of each from {@code start}. */

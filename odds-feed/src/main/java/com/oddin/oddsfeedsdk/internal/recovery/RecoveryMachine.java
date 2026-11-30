@@ -522,9 +522,9 @@ final class RecoveryMachine {
             // not grow for one not made
             LOG.warn("The safety net's reset of session {} was not made", id);
             for (Lane lane : session.lanes.values()) {
-                if (lane.gap != null) {
-                    // the queue was not replaced: the gap is no gap of a reset, and a producer enabled now is not
-                    // down for one
+                if (lane.gap != null && session.resetMarked.contains(lane.gap)) {
+                    // the queue was not replaced: the gap is no gap of this reset, and a producer enabled now is not
+                    // down for it; one an earlier reset left open stays that reset's
                     lane.gap.afterReset = false;
                 }
             }
@@ -1073,6 +1073,7 @@ final class RecoveryMachine {
                     markDown(track, StatusCause.ALIVE_INTERVAL_VIOLATION);
                 }
                 checkDelay(track, mono);
+                upIfNothingKeepsItDown(track);
             }
             maybeRequest(track, mono);
         }
@@ -1521,6 +1522,12 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             PendingReset pending = session.pending;
             if (pending == null || !asks(pending, track, active)) {
+                continue;
+            }
+            Long disabled = failure == null && backoff ? disabledAmongAsked(pending) : null;
+            if (disabled != null) {
+                // the recovery ended before the tick saw the producer disabled: that is what the reset is not made for
+                resetNotMadeForDisabledProducer(session, disabled, mono);
                 continue;
             }
             cancelReset(session, mono, backoff);
@@ -2088,6 +2095,7 @@ final class RecoveryMachine {
         session.underwayProducer = pending.producerId;
         session.underwayAge = pending.age;
         session.underwaySeq = sentSeq;
+        session.resetMarked.clear();
         for (Lane lane : session.lanes.values()) {
             Gap gap = lane.gap;
             if (gap != null) {
@@ -2097,7 +2105,10 @@ final class RecoveryMachine {
                 gap = openGap(null, lane.checkpoint, false);
                 lane.gap = gap;
             }
-            gap.afterReset = true;
+            if (!gap.afterReset) {
+                gap.afterReset = true;
+                session.resetMarked.add(gap);
+            }
             lane.above = false;
         }
         LOG.warn(
@@ -2184,6 +2195,28 @@ final class RecoveryMachine {
             // nothing is missing: what failed before does not count against what comes next
             rearm(track);
             bringUp(track, StatusCause.RECOVERY_COMPLETED);
+        }
+    }
+
+    /**
+     * A producer that is down for a lost queue - a reset, a lost channel or connection, a session that
+     * opened - comes up at the tick once nothing is missing, however it got there: the recovery that
+     * would have brought it up may have completed while the client had it disabled, which no status
+     * change reaches. {@link #upIfNothingMissing} decides: connected, the first recovery done, no
+     * recovery in flight and no gap but a reset's not made yet, whose recoveries are in flight. A
+     * reset with the transport and a channel to be opened again leave a gap, so they keep it down
+     * too, and the feed's closing does, here. A cause that has its own way back stays: a processing
+     * delay lifts in {@link #checkDelay}, an unsubscribed or silent producer with its alive and the
+     * recovery of its gap, a failed one with its cool-down.
+     */
+    private void upIfNothingKeepsItDown(Track track) {
+        if (track.down
+                && !closing
+                && switch (track.cause) {
+                    case SAFETY_NET_RESET, CHANNEL_LOST, CONNECTION_LOST, SESSION_OPENED -> true;
+                    default -> false;
+                }) {
+            upIfNothingMissing(track);
         }
     }
 
@@ -2507,6 +2540,8 @@ final class RecoveryMachine {
         long underwayAge;
         /** The last request sent before the reset underway was made: what it dropped was asked for up to it. */
         long underwaySeq;
+        /** The gaps the reset underway marked as its own, which a reset not made unmarks again. */
+        final List<Gap> resetMarked = new ArrayList<>();
 
         SessionState(SessionInfo info) {
             this.info = info;
