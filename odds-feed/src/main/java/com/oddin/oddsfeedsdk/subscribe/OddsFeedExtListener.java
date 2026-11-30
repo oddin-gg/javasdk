@@ -25,7 +25,8 @@ public interface OddsFeedExtListener {
 
     /**
      * The feed message {@link #onRawFeedMessageReceived} was just called with, as the bytes the broker
-     * delivered. New in 1.0; does nothing unless overridden.
+     * delivered; a body the broker sent gzip-encoded is handed over decoded. New in 1.0; does nothing
+     * unless overridden.
      */
     default void onRawFeedMessageBytes(
             byte[] body, MessageInterest messageInterest, RoutingKeyInfo routingKey, MessageTimestamp timestamp) {}

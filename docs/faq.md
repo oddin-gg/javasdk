@@ -99,8 +99,8 @@ hour, whichever session it comes in. See [Replay](integration-guide.md#replay).
 
 The body did not decode, or it was over the maximum message size (1 MiB unless
 `setMaxMessageSize` says otherwise). The latter is counted in `getHealth()` as oversized. A
-gzip-encoded body (the SDK decodes those) that is broken, or that decodes to more than the maximum,
-is reported the same way, with no bytes, but is not counted as oversized. A
+gzip-encoded body (the SDK decodes those) that is not one whole gzip member, or that decodes to more
+than the maximum, is reported the same way, with no bytes, but is not counted as oversized. A
 message that decoded but that the SDK failed to write to its caches or to build goes to
 `onCallbackFailure`, flagged as the SDK's, and to no session callback.
 
