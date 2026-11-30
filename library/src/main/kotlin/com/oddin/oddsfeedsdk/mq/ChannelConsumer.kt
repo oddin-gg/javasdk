@@ -231,7 +231,8 @@ class ChannelConsumerImpl @Inject constructor(
             val message = feedMessageFactory.buildUnparsableMessage<SportEvent>(feedMessage)
             dispatchManager.publish(message)
         } catch (e: Exception) {
-            logger.warn(e) { "Failed to publish unparsable message from ${feedMessage.routingKey.fullRoutingKey}" }
+            val from = LoggedValue.oneLine(feedMessage.routingKey.fullRoutingKey)
+            logger.warn(e) { "Failed to publish unparsable message from $from" }
         }
     }
 }
