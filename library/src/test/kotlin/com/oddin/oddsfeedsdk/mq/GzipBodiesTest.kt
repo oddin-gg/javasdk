@@ -54,12 +54,14 @@ class GzipBodiesTest {
 
     @Test
     fun theDefaultLimitIsEightMebibytes() {
-        assertEquals(8 * 1024 * 1024, GzipBodies.MAX_DECODED)
-        val atLimit = ByteArray(GzipBodies.MAX_DECODED)
-        assertEquals(atLimit.size, GzipBodies.decode(gzip(atLimit)).size)
+        // the literals, not the constant: raising the default has to fail here
+        val eightMebibytes = 8 * 1024 * 1024
+        assertEquals(eightMebibytes, GzipBodies.MAX_DECODED)
+
+        assertEquals(eightMebibytes, GzipBodies.decode(gzip(ByteArray(8 * 1024 * 1024))).size)
         assertEquals(
-            "a gzip body that decodes to more than the maximum message size of ${GzipBodies.MAX_DECODED} bytes",
-            refused(gzip(ByteArray(GzipBodies.MAX_DECODED + 1)), GzipBodies.MAX_DECODED).message
+            "a gzip body that decodes to more than the maximum message size of 8388608 bytes",
+            refusedByDefault(gzip(ByteArray(8 * 1024 * 1024 + 1))).message
         )
     }
 
@@ -441,6 +443,16 @@ class GzipBodiesTest {
     private fun refused(body: ByteArray, max: Int): GzipBodies.Refused {
         try {
             GzipBodies.decode(body, max)
+        } catch (e: GzipBodies.Refused) {
+            return e
+        }
+        throw AssertionError("a body of ${body.size} bytes was decoded")
+    }
+
+    /** The refusal of a body by the decoder's default limit, or a failure when it was decoded. */
+    private fun refusedByDefault(body: ByteArray): GzipBodies.Refused {
+        try {
+            GzipBodies.decode(body)
         } catch (e: GzipBodies.Refused) {
             return e
         }

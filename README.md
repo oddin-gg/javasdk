@@ -65,7 +65,7 @@ OddsFeedConfiguration config = OddsFeed.getConfigurationBuilder()
 
 ### Compressed message bodies
 
-From the next version on the SDK accepts gzip-encoded message bodies: a delivery whose AMQP `content_encoding` is `gzip` is decoded before it is read, and the listener and the raw message callback get the decoded bytes. The body must be exactly one gzip member and may decode to at most 8 MiB (this line has no message size limit of its own). A gzip body that cannot be decoded is reported like any other unparsable message, with the bytes as they were received; the reason is logged without the body. Bodies without a `content_encoding`, or with any other one, are read as they are. There is nothing to configure.
+From the next version on the SDK accepts gzip-encoded message bodies: a delivery whose AMQP `content_encoding` is `gzip` is decoded before it is read. The message is parsed from the decoded body, so `OddsFeedExtListener.onRawFeedMessageReceived` receives the message parsed from it, and the listener callbacks reach the decoded bytes through the message's `rawMessage` (for example `EventMessage.rawMessage`). The body must be exactly one gzip member and may decode to at most 8 MiB (this line has no message size limit of its own). A gzip body that cannot be decoded is reported like any other unparsable message, with the bytes as they were received; the reason is logged without the body. Bodies without a `content_encoding`, or with any other one, are read as they are. There is nothing to configure.
 
 ### Replay
 

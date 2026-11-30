@@ -30,9 +30,9 @@ import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
 import java.util.zip.GZIPOutputStream
 
-// CORE-3811: the consumer runs with autoAck, so an exception escaping
-// handleDelivery is unrecoverable — neither a malformed routing key nor a
-// failing unparsable-message build may ever rethrow.
+// The consumer runs with autoAck, so an exception escaping handleDelivery is
+// unrecoverable: neither a malformed routing key nor a failing
+// unparsable-message build may ever rethrow.
 class ChannelConsumerTest {
 
     private val consumerSlot = slot<Consumer>()
@@ -43,14 +43,18 @@ class ChannelConsumerTest {
     private val root = LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME) as Logger
     private val appender = ListAppender<ILoggingEvent>()
 
+    private var rootLevel: Level? = null
+
     @Before
     fun startLog() {
         appender.start()
         root.addAppender(appender)
+        rootLevel = root.level
     }
 
     @After
     fun stopLog() {
+        root.level = rootLevel
         root.detachAppender(appender)
         appender.stop()
     }
@@ -196,7 +200,9 @@ class ChannelConsumerTest {
     }
 
     @Test
-    fun anUndecodableGzipDeliveryLogsItsReasonAtWarnWithoutTheBody() {
+    fun anUndecodableGzipDeliveryLogsItsReasonAtWarnAndNoLogEventHoldsTheBody() {
+        // every level is read, the ones the test configuration filters out too
+        root.level = Level.ALL
         openWithUnparsableCapture()
         val secret = "feed-secret-payload"
         val body = gzip(secret.toByteArray())
@@ -204,15 +210,75 @@ class ChannelConsumerTest {
 
         deliver(route, body, "gzip")
 
-        val event = appender.list.single { it.formattedMessage.contains("gzip") }
-        assertEquals(Level.WARN, event.level)
-        assertTrue(event.formattedMessage, event.formattedMessage.contains("its checksum does not match"))
-        assertTrue(event.formattedMessage, event.formattedMessage.contains(route))
-        assertFalse(event.formattedMessage.contains(secret))
-        // nor the bytes as they came, read as text in either way
-        assertFalse(event.formattedMessage.contains(String(body, Charsets.ISO_8859_1)))
-        assertFalse(event.formattedMessage.contains(String(body, Charsets.UTF_8)))
-        assertNull(event.throwableProxy)
+        val warning = appender.list.single { it.formattedMessage.contains("gzip") }
+        assertEquals(Level.WARN, warning.level)
+        assertTrue(warning.formattedMessage, warning.formattedMessage.contains("its checksum does not match"))
+        assertTrue(warning.formattedMessage, warning.formattedMessage.contains(route))
+        assertNull(warning.throwableProxy)
+
+        // every event of the delivery, at every level, in every form the payload could take; only the
+        // mock library's own trace of the arguments it was called with is left out, it is not the SDK's
+        val events = appender.list.filter { !it.loggerName.startsWith("io.mockk") }
+        assertTrue(events.size >= 1)
+        val forms = formsOf(secret.toByteArray()) + formsOf(body)
+        for (event in events) {
+            val text = listOf(event.formattedMessage, event.message, event.argumentArray?.contentToString() ?: "") +
+                generateSequence(event.throwableProxy) { it.cause }.map { it.message ?: "" }
+            for (form in forms) {
+                for (logged in text) {
+                    assertFalse("a log event holds $form: $logged", logged.contains(form))
+                }
+            }
+        }
+    }
+
+    /** The bytes as a careless log line would write them. */
+    private fun formsOf(bytes: ByteArray): List<String> = listOf(
+        String(bytes, Charsets.UTF_8),
+        String(bytes, Charsets.ISO_8859_1),
+        bytes.contentToString(),
+        bytes.joinToString("") { "%02x".format(it) },
+        bytes.joinToString(" ") { "%02x".format(it) },
+        bytes.joinToString("") { "%02X".format(it) },
+        bytes.joinToString(" ") { "%02X".format(it) },
+        java.util.Base64.getEncoder().encodeToString(bytes)
+    )
+
+    /** A feed message of exactly `size` bytes: a real alive message with an XML comment as padding. */
+    private fun aliveOfSize(size: Int): ByteArray {
+        val head = "<alive product=\"1\" timestamp=\"1600000000000\" subscribed=\"1\"><!--"
+        val tail = "--></alive>"
+        val padding = size - head.length - tail.length
+        return (head + "x".repeat(padding) + tail).toByteArray()
+    }
+
+    @Test
+    fun aGzipDeliveryThatDecodesToTheCapIsParsedAndOneByteOverIsReportedUnparsable() {
+        val captured = openWithUnparsableCapture()
+
+        val atCap = aliveOfSize(8 * 1024 * 1024)
+        assertEquals(8 * 1024 * 1024, atCap.size)
+        deliver(route, gzip(atCap), "gzip")
+        assertTrue(published.filterIsInstance<RawFeedMessage>().single().rawMessage.contentEquals(atCap))
+        assertTrue(captured.asked.isEmpty())
+        published.clear()
+        appender.list.clear()
+
+        val overCap = aliveOfSize(8 * 1024 * 1024 + 1)
+        assertEquals(8 * 1024 * 1024 + 1, overCap.size)
+        val compressed = gzip(overCap)
+        deliver(route, compressed, "gzip")
+
+        assertEquals(listOf<Any>(captured.message), published)
+        assertEquals(1, captured.asked.size)
+        assertNull(captured.asked.single().message)
+        assertArrayEquals(compressed, captured.asked.single().rawMessage)
+        val warning = appender.list.single { it.level == Level.WARN }
+        assertTrue(
+            warning.formattedMessage,
+            warning.formattedMessage.contains("more than the maximum message size of 8388608 bytes")
+        )
+        assertTrue(warning.formattedMessage, warning.formattedMessage.contains(route))
     }
 
     @Test
