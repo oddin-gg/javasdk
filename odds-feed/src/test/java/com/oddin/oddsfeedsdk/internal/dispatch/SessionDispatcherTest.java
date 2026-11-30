@@ -15,6 +15,7 @@ import com.oddin.oddsfeedsdk.api.entities.sportevent.MatchStatus;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.Tournament;
 import com.oddin.oddsfeedsdk.config.ExceptionHandlingStrategy;
+import com.oddin.oddsfeedsdk.internal.amqp.GzipRefusals;
 import com.oddin.oddsfeedsdk.internal.amqp.Queues;
 import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
 import com.oddin.oddsfeedsdk.internal.amqp.SessionQueue;
@@ -939,7 +940,7 @@ class SessionDispatcherTest {
     @Test
     void aGzipBodyThatCouldNotBeDecodedIsUnparsableWithoutItsBytesAndNotCountedAsOversized()
             throws InterruptedException {
-        var reason = "a gzip body that cannot be decoded: EOFException: Unexpected end of ZLIB input stream";
+        var reason = GzipRefusals.ofATruncatedBody();
         var key = "hi.-.live.odds_change.-.od:match.198314.-";
         try (var log = LogCapture.of(SessionDispatcher.class)) {
             SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
