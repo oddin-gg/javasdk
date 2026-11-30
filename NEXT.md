@@ -113,7 +113,8 @@ types in packages whose name contains `internal`.
    to one of them keeps working. Where the aligned schema changed a type's shape, the
    generated class differs; those types are listed in ticket 12 and 13 and in the
    release notes. Both raw callbacks also get a new `default` method that delivers the
-   raw XML bytes, which is what a raw listener should have offered from the start.
+   raw XML bytes, which is what a raw listener should have offered from the start. A body the broker sent gzip-encoded is
+   handed over decoded.
    The schema is vendored (section 9), so a shape change reaches this repo only
    through our own pull request, never by surprise. Within the 1.x line a schema bump
    that changes a public class's shape is not taken; additive schema changes are.
@@ -378,17 +379,22 @@ because the health event itself would queue behind the wedge.
   oversized body is held briefly on top. The limit is above the maximum on purpose, so
   an oversized message is counted rather than closing the connection.
 - A body the broker marks with the AMQP content encoding `gzip` (compared without case and
-  surrounding spaces) is decoded with the JDK's gzip stream on the consumer thread, in the
-  one place every delivery of a session channel and of the SDK's alive channel passes, before
-  anything reads it: the queue, the dispatchers, the raw-message callback and the unparsable
-  callback see the decoded bytes. The maximum message size is checked on the body as it arrives,
-  so an oversized compressed body is refused before any decoding, and again on the decoded
-  bytes, which are read to at most the maximum plus one byte, so a small body cannot inflate
-  without a bound. A body that is not valid gzip, ends early, or decodes to more than the
-  maximum goes the unparsable way, with no bytes and a reason in the log that never holds
-  the body; the oversized counter counts only a body that was over the maximum as it arrived.
-  An empty content encoding and any other value are the plain path: the body is handed on as
-  it is.
+  surrounding spaces) is decoded on the consumer thread, in the one place every delivery of a
+  session channel and of the SDK's alive channel passes, before anything reads it: the queue,
+  the dispatchers and the raw-message callbacks see the decoded bytes, so
+  `onRawFeedMessageBytes` hands over a gzip-encoded body decoded. The SDK takes exactly one gzip
+  member. It reads the header itself, inflates in bounded steps and checks the trailer; the JDK's
+  gzip stream is not used, because it reads on through concatenated members, and through many
+  empty ones, which fit a body of any size, it recurses until the thread's stack is gone. A
+  second member, or any byte after the first member's trailer, is refused. The maximum message
+  size is checked on the body as it arrives, so an oversized compressed body is refused before
+  any decoding, and again on the decoded bytes, of which at most the maximum plus one byte are
+  made, so a small body cannot inflate without a bound. A body that is not one valid gzip member
+  (bad header or checksum, wrong length, ends early, extra members or bytes) or that decodes to
+  more than the maximum goes the unparsable way, with no bytes and a reason in the log that never
+  holds the body; the oversized counter counts only a body that was over the maximum as it
+  arrived. An empty content encoding and any other value are the plain path: the body is handed
+  on as it is.
 - The session dispatcher takes a raw delivery, decodes it, writes the feed data into the
   caches, builds the message object, runs the client callback, then acks. The cache write
   comes before the build, as in 0.0.x: it does not need the message object, so a message

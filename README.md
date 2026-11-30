@@ -62,7 +62,7 @@ oddsFeed.open();
 
 You are all set and messages should start coming.
 
-The SDK accepts gzip-encoded message bodies (AMQP content encoding `gzip`) from this version on and decodes them before anything else reads them; there is nothing to configure.
+The SDK accepts gzip-encoded message bodies (AMQP content encoding `gzip`) from this version on and decodes them before anything else reads them, so every callback, the raw-message ones included, gets the decoded bytes; there is nothing to configure. A body is one gzip member: concatenated members and bytes after the first are refused, and reported as unparsable.
 
 You can check more information via appropriate managers - SportsInfoManager, MarketDescriptionManager, ReplayManager and others
 For example:
