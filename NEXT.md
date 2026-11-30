@@ -463,7 +463,13 @@ because the health event itself would queue behind the wedge.
   replay control, which it would carry out twice. A 429 is retried for every call, since
   the API did nothing, after its `Retry-After` when that is longer than the backoff; one
   that asks for longer than the time left fails the call at once. The Go SDK ignores
-  `Retry-After`. Replay control uses the data pool, so it cannot hold up recovery.
+  `Retry-After`. The header is read in three forms: seconds to wait, an HTTP date, and
+  what the odds feed API sends, a Unix time in seconds, which is the moment the request may be
+  repeated (`0` when it is allowed). A number above one year of seconds cannot be a wait, so it is
+  a Unix time; one that is not ahead of the client's clock adds no wait, and the backoff applies.
+  A client clock that is wrong by hours makes the time look past, so the backoff alone decides,
+  or far ahead, so the call fails at once as for any wait longer than the time left.
+  Replay control uses the data pool, so it cannot hold up recovery.
 - Partial failure in a parallel fan-out: `THROW` fails the getter with the first error;
   `CATCH` returns null for the whole collection. Never a short list. A member list
   does not fan out: its members' profiles load in the background, and the list waits
@@ -2455,3 +2461,10 @@ clients have pinned a version, and only to a final release that is on Maven Cent
   0.0.61. `component36()` and `copy` are Kotlin data class extras, section "Things we know are different and
   accept", item 1, and stay out. Checked against the known differences: none concerns the scoreboard, so
   only the release the 0.0.x side is named for changed. No public API changes.
+- 2026-12-01, `Retry-After` as the odds feed API sends it: a Unix time in seconds, `0` when the
+  request is allowed. The transport read any number as seconds to wait, so the API's value was a
+  wait of decades and the call gave up at once with "before it could try again"; a 429 from the API
+  was never retried. A number above one year of seconds is now read as a Unix time (the wait is that
+  time minus now, none when it is not ahead), a smaller one is seconds as before, and an HTTP date
+  as before. The rest of the rule is unchanged: the wait counts when longer than the backoff, never
+  when longer than the time left, at most three attempts. No public API changes.
