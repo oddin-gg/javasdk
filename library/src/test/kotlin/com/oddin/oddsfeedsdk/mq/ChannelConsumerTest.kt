@@ -220,15 +220,40 @@ class ChannelConsumerTest {
         // mock library's own trace of the arguments it was called with is left out, it is not the SDK's
         val events = appender.list.filter { !it.loggerName.startsWith("io.mockk") }
         assertTrue(events.size >= 1)
-        val forms = formsOf(secret.toByteArray()) + formsOf(body)
+        val fixtures = listOf(secret.toByteArray(), body)
+        val forms = fixtures.flatMap { formsOf(it) }
         for (event in events) {
-            val text = listOf(event.formattedMessage, event.message, event.argumentArray?.contentToString() ?: "") +
+            val text = listOf(event.formattedMessage, event.message) +
                 generateSequence(event.throwableProxy) { it.cause }.map { it.message ?: "" }
             for (form in forms) {
                 for (logged in text) {
                     assertFalse("a log event holds $form: $logged", logged.contains(form))
                 }
             }
+            // the arguments themselves, used in the format or not
+            for (argument in event.argumentArray.orEmpty()) {
+                assertNull("a log argument holds the body: ${event.message}", holding(argument, fixtures, forms))
+            }
+        }
+    }
+
+    /**
+     * What in a logging argument is the body: a byte array with the content of one of the fixtures, or a
+     * text that holds one of the forms, looked for in arrays, collections and maps of arguments as well.
+     */
+    private fun holding(argument: Any?, fixtures: List<ByteArray>, forms: List<String>, depth: Int = 0): Any? {
+        if (depth > 8) {
+            return null
+        }
+        return when (argument) {
+            null -> null
+            is ByteArray -> argument.takeIf { bytes -> fixtures.any { it.contentEquals(bytes) } }
+            is Array<*> -> argument.firstNotNullOfOrNull { holding(it, fixtures, forms, depth + 1) }
+            is Iterable<*> -> argument.firstNotNullOfOrNull { holding(it, fixtures, forms, depth + 1) }
+            is Map<*, *> -> (argument.keys + argument.values).firstNotNullOfOrNull {
+                holding(it, fixtures, forms, depth + 1)
+            }
+            else -> argument.toString().let { text -> argument.takeIf { forms.any { text.contains(it) } } }
         }
     }
 
@@ -279,6 +304,12 @@ class ChannelConsumerTest {
             warning.formattedMessage.contains("more than the maximum message size of 8388608 bytes")
         )
         assertTrue(warning.formattedMessage, warning.formattedMessage.contains(route))
+        // no event keeps the compressed or the decoded message as an argument
+        for (event in appender.list.filter { !it.loggerName.startsWith("io.mockk") }) {
+            for (argument in event.argumentArray.orEmpty()) {
+                assertNull("a log argument holds the body: ${event.message}", holding(argument, listOf(compressed, overCap), emptyList()))
+            }
+        }
     }
 
     @Test
