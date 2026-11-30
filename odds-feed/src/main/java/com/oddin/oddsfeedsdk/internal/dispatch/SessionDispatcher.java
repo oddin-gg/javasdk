@@ -401,10 +401,21 @@ public final class SessionDispatcher implements AutoCloseable {
             }
             return;
         }
-        if (!pipeline.producers().isProducerEnabled(producerId) || !interest.isProducerInScope(producer)) {
+        if (!interest.isProducerInScope(producer)) {
             return;
         }
         SessionFacts told = facts;
+        if (!pipeline.producers().isProducerEnabled(producerId)) {
+            if (message instanceof OFSnapshotComplete complete) {
+                // the SDK's own protocol: a recovery of the producer still in flight is over, whether or not the client
+                // has it enabled now; of the producer's messages the client and the actor hear nothing else
+                admitControlFact();
+                if (told != null) {
+                    told.snapshotComplete(producerId, complete.getRequestId());
+                }
+            }
+            return;
+        }
         var receipt = new Stamp(delivery.receivedAt().toEpochMilli(), delivery.receivedMono());
         long mark = replay
                 ? message.getTimestamp()

@@ -1066,7 +1066,10 @@ and REST workers post facts to it; it decides and posts work out.
     recovery done: a recovery that completed while the client had it disabled raised no change to
     bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the client was not told it up yet), once; the feed's closing, a gap or a
     recovery in flight keep it down, and a processing delay, silence and a failed recovery have their
-    own ways back. A disabled producer's lanes keep no stale
+    own ways back. A session's `snapshot_complete` of a recovery in flight reaches the actor whether or
+    not the producer is enabled at that moment, since it is the SDK's own message and the recovery
+    would otherwise stay in flight until its deadline; of a disabled producer the client and the
+    actor hear nothing else. A disabled producer's lanes keep no stale
     window, nor last age, and a sample taken before the tick that saw it disabled does not put
     them back. A session lags until none of its lanes is behind: its producer enabled, its offset
     fresh, and its stale window begun or its last age over the limit. The on-time sample of one
