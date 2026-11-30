@@ -153,14 +153,16 @@ class ChannelConsumerImpl @Inject constructor(
                 body = GzipBodies.decode(received)
             } catch (e: GzipBodies.Refused) {
                 // the reason never holds the body; the client gets the bytes as they came
-                logger.warn { "Received message with a gzip body that cannot be used from $route: ${e.message}" }
+                val from = LoggedValue.oneLine(route)
+                logger.warn { "Received message with a gzip body that cannot be used from $from: ${e.message}" }
                 publishUnparsableMessage(FeedMessage(null, received, routingKeyInfo, timestamp), dispatchManager)
                 return
             }
         }
 
         if (body == null || body.isEmpty()) {
-            logger.warn { "Received message without proper body from $route" }
+            val from = LoggedValue.oneLine(route)
+            logger.warn { "Received message without proper body from $from" }
             publishUnparsableMessage(FeedMessage(null, body, routingKeyInfo, timestamp), dispatchManager)
             return
         }

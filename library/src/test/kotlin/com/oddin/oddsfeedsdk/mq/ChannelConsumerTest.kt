@@ -3,6 +3,8 @@ package com.oddin.oddsfeedsdk.mq
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.classic.spi.IThrowableProxy
+import ch.qos.logback.classic.spi.LoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import com.oddin.oddsfeedsdk.DispatchManager
 import com.oddin.oddsfeedsdk.FeedMessage
@@ -28,6 +30,9 @@ import org.junit.Before
 import org.junit.Test
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.zip.GZIPOutputStream
 
 // The consumer runs with autoAck, so an exception escaping handleDelivery is
@@ -231,16 +236,18 @@ class ChannelConsumerTest {
 
     /**
      * Every event of the delivery, at every level, holds none of the bodies: not in its text, its raw
-     * message or its throwable chain, in any of the forms, and not as an argument, used in the format or
-     * not. Only the mock library's own trace of the arguments it was called with is left out, it is not the
-     * SDK's.
+     * message or its throwable (the causes and the suppressed exceptions, as far as they go), in any of
+     * the forms, and not as an argument, used in the format or not. Only the mock library's own trace of
+     * the arguments it was called with is left out, it is not the SDK's.
      */
-    private fun assertNoEventHolds(fixtures: List<ByteArray>, forms: List<String>) {
-        val events = appender.list.filter { !it.loggerName.startsWith("io.mockk") }
+    private fun assertNoEventHolds(
+        fixtures: List<ByteArray>,
+        forms: List<String>,
+        events: List<ILoggingEvent> = appender.list.filter { !it.loggerName.startsWith("io.mockk") }
+    ) {
         assertTrue("no event was logged", events.isNotEmpty())
         for (event in events) {
-            val text = listOf(event.formattedMessage, event.message) +
-                generateSequence(event.throwableProxy) { it.cause }.map { it.message ?: "" }
+            val text = listOf(event.formattedMessage, event.message) + throwableTexts(event.throwableProxy)
             for (form in forms) {
                 for (logged in text) {
                     assertFalse("a log event holds $form: $logged", logged.contains(form))
@@ -250,6 +257,69 @@ class ChannelConsumerTest {
                 assertNull("a log argument holds the body: ${event.message}", holding(argument, fixtures, forms))
             }
         }
+    }
+
+    /** The messages of a logged throwable, of its causes and of its suppressed exceptions, each one once. */
+    private fun throwableTexts(throwable: IThrowableProxy?): List<String> {
+        val seen = Collections.newSetFromMap(IdentityHashMap<IThrowableProxy, Boolean>())
+        val texts = ArrayList<String>()
+        val pending = ArrayDeque<IThrowableProxy>()
+        throwable?.let { pending.add(it) }
+        while (pending.isNotEmpty()) {
+            val next = pending.removeFirst()
+            if (!seen.add(next)) {
+                continue
+            }
+            texts.add(next.message ?: "")
+            next.cause?.let { pending.add(it) }
+            pending.addAll(next.suppressed.orEmpty())
+        }
+        return texts
+    }
+
+    @Test
+    fun theLogCheckFollowsCausesAndSuppressedExceptionsOfALoggedThrowable() {
+        val payload = "payload-only-in-a-suppressed-exception"
+        val forms = formsOf(payload.toByteArray())
+        val fixtures = listOf(payload.toByteArray())
+        fun eventOf(throwable: Throwable?) =
+            LoggingEvent("test", sdk, Level.DEBUG, "an event", throwable, null)
+        fun holds(event: ILoggingEvent): Boolean {
+            try {
+                assertNoEventHolds(fixtures, forms, listOf(event))
+            } catch (e: AssertionError) {
+                return true
+            }
+            return false
+        }
+
+        assertFalse(holds(eventOf(null)))
+        assertFalse(holds(eventOf(IllegalStateException("nothing of it", IllegalStateException("nor here")))))
+        // the payload only in an exception suppressed by the one logged
+        assertTrue(holds(eventOf(IllegalStateException("outer").apply { addSuppressed(RuntimeException(payload)) })))
+        // in a cause of a suppressed exception
+        assertTrue(
+            holds(
+                eventOf(
+                    IllegalStateException("outer").apply {
+                        addSuppressed(RuntimeException("inner", IllegalArgumentException(payload)))
+                    }
+                )
+            )
+        )
+        // in a suppressed exception of a cause
+        assertTrue(
+            holds(
+                eventOf(
+                    IllegalStateException(
+                        "outer",
+                        RuntimeException("cause").apply { addSuppressed(RuntimeException(payload)) }
+                    )
+                )
+            )
+        )
+        // in a cause
+        assertTrue(holds(eventOf(IllegalStateException("outer", RuntimeException(payload)))))
     }
 
     /**
@@ -287,9 +357,15 @@ class ChannelConsumerTest {
     /**
      * A feed message of exactly `size` bytes: a real alive message with an XML comment as padding, which
      * starts with the marker, so a log line that holds the decoded text can be told from one that does not.
+     * The marker starts at an offset that is a multiple of 3 (spaces in the tag make it so), and the
+     * marker's length is a multiple of 3 as well: the base64 of a dump of the message then holds the
+     * marker's own base64 verbatim, as whole groups of four characters.
      */
     private fun aliveOfSize(size: Int, marker: String = ""): ByteArray {
-        val head = "<alive product=\"1\" timestamp=\"1600000000000\" subscribed=\"1\"><!--$marker"
+        val open = "<alive product=\"1\" timestamp=\"1600000000000\" subscribed=\"1\""
+        val comment = "><!--"
+        val spaces = " ".repeat((3 - (open.length + comment.length) % 3) % 3)
+        val head = open + spaces + comment + marker
         val tail = "--></alive>"
         val padding = size - head.length - tail.length
         return (head + "x".repeat(padding) + tail).toByteArray()
@@ -324,8 +400,78 @@ class ChannelConsumerTest {
             warning.formattedMessage.contains("more than the maximum message size of 8388608 bytes")
         )
         assertTrue(warning.formattedMessage, warning.formattedMessage.contains(route))
-        // the decoded side is covered by the marker: its text is read from nothing else than the body
-        assertNoEventHolds(listOf(compressed, overCap), formsOf(compressed) + marker)
+        // the decoded side: the 8 MiB the decoder holds when it refuses, the whole message, and the marker
+        // in every form a dump of either would show it in, without a form of 8 MiB being built
+        val markerBytes = marker.toByteArray()
+        val markerForms = formsOf(markerBytes) + markerBytes.joinToString(", ")
+        assertNoEventHolds(
+            listOf(compressed, overCap, overCap.copyOf(8 * 1024 * 1024)),
+            formsOf(compressed) + markerForms
+        )
+    }
+
+    @Test
+    fun theMarkerOfTheOverCapMessageShowsVerbatimInEveryDumpOfTheMessage() {
+        val marker = "decoded-marker-5f3a9c"
+        val markerBytes = marker.toByteArray()
+        val message = aliveOfSize(8 * 1024 * 1024 + 1, marker)
+        // a dump of any prefix that holds the marker: the marker's own forms are inside it
+        val prefix = message.copyOf(300)
+
+        assertEquals(0, markerBytes.size % 3)
+        assertEquals(0, String(prefix, Charsets.ISO_8859_1).indexOf(marker) % 3)
+        assertTrue(String(prefix, Charsets.ISO_8859_1).indexOf(marker) > 0)
+        assertTrue(java.util.Base64.getEncoder().encodeToString(prefix).contains(java.util.Base64.getEncoder().encodeToString(markerBytes)))
+        assertTrue(prefix.joinToString("") { "%02x".format(it) }.contains(markerBytes.joinToString("") { "%02x".format(it) }))
+        assertTrue(prefix.joinToString(" ") { "%02X".format(it) }.contains(markerBytes.joinToString(" ") { "%02X".format(it) }))
+        assertTrue(prefix.joinToString(", ").contains(markerBytes.joinToString(", ")))
+        assertTrue(prefix.contentToString().contains(markerBytes.joinToString(", ")))
+    }
+
+    @Test
+    fun aRoutingKeyThatCouldBreakALogLineIsWrittenOnOneLineAndTheValueItselfIsNotChanged() {
+        val hostile = "a\r\nb\u2028c\u2029d\u0000e"
+        val captured = openWithUnparsableCapture()
+        val body = gzip(alive)
+        body[body.size - 8] = (body[body.size - 8].toInt() xor 0x01).toByte()
+
+        deliver(hostile, body, "gzip")
+
+        val warning = appender.list.filter { it.level == Level.WARN }.single()
+        assertEquals(
+            "Received message with a gzip body that cannot be used from a??b?c?d?e: " +
+                "a gzip body that cannot be decoded: its checksum does not match",
+            warning.formattedMessage
+        )
+        assertEquals(hostile, captured.asked.single().routingKey.fullRoutingKey)
+    }
+
+    @Test
+    fun aRoutingKeyThatCouldBreakALogLineIsWrittenOnOneLineWhenTheBodyIsEmptyToo() {
+        val captured = openWithUnparsableCapture()
+
+        deliver("a\r\nb\u2028c\u2029d", ByteArray(0))
+
+        val warning = appender.list.filter { it.level == Level.WARN }.single()
+        assertEquals("Received message without proper body from a??b?c?d", warning.formattedMessage)
+        assertEquals(1, captured.asked.size)
+    }
+
+    @Test
+    fun aLongRoutingKeyIsCutInTheGzipWarningAndInTheEmptyBodyWarning() {
+        val long = "a".repeat(300)
+        openWithUnparsableCapture()
+        val body = gzip(alive)
+        body[body.size - 8] = (body[body.size - 8].toInt() xor 0x01).toByte()
+
+        deliver(long, body, "gzip")
+        deliver(long, ByteArray(0))
+
+        val warnings = appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
+        assertEquals(2, warnings.size)
+        val cut = "a".repeat(256) + "...(cut)"
+        assertTrue(warnings[0], warnings[0].startsWith("Received message with a gzip body that cannot be used from $cut: "))
+        assertEquals("Received message without proper body from $cut", warnings[1])
     }
 
     @Test
