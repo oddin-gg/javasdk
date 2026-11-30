@@ -1,4 +1,4 @@
-package com.oddin.oddsfeed.systemtests;
+package com.oddin.oddsfeed.systemtests.next;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -7,6 +7,7 @@ import com.oddin.oddsfeed.fakes.FakeFeed;
 import com.oddin.oddsfeed.fakes.FakeRestServer;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
+import com.oddin.oddsfeed.systemtests.support.NextOnly;
 import com.oddin.oddsfeed.systemtests.support.Received;
 import com.oddin.oddsfeed.systemtests.support.Sdk;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
@@ -20,7 +21,11 @@ import java.util.Arrays;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 
-/** A message body the broker sends gzip-compressed reaches the listener like a plain one. */
+/**
+ * A message body the broker sends gzip-compressed reaches the listener like a plain one. 0.0.x does
+ * not decode it.
+ */
+@NextOnly
 class GzipBodyScenarioIT {
 
     private static final URN MATCH = URN.parse("od:match:198314");
