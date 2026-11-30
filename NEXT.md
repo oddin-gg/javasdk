@@ -999,8 +999,9 @@ and REST workers post facts to it; it decides and posts work out.
     too, but count nothing and raise no event; so does a feed that has begun to close - the net
     starts none then, and one waiting for its last acceptance is cancelled there - since a reset at
     shutdown drops what the shutdown is about to settle, with no event either. A producer the net asked a recovery of that is disabled before
-    the reset is made - its recovery accepted or not, and whether the tick or the API's answer
-    comes first - cancels it, counts and raises the event. Each check of the last acceptance
+    the reset is made - its recovery accepted or not, and whether the tick, the API's answer or the
+    end of a recovery the reset waits for comes first, on the session's own `snapshot_complete` or
+    another session's - cancels it, counts and raises the event. Each check of the last acceptance
     below that cancels, the feed's closing apart, counts, raises the event with its own reason and
     starts the net's backoff. A lost connection cancels the reset too, and so does a
     session's lost channel, that of any session that shares an enabled producer with it, whether or
@@ -1027,13 +1028,20 @@ and REST workers post facts to it; it decides and posts work out.
     AMQP layer is given up, not failed, so no retry backoff delays its follow-up. A producer
     enabled after a reset it was disabled through is down for the reset while any lane of it has
     the reset's gap open - a flag of the gap, set when the reset is handed to the AMQP layer and
-    cleared when the layer reports the queue was not replaced; it goes with the session that
+    cleared, on the gaps that reset marked and no others, when the layer reports the queue was not
+    replaced; it goes with the session that
     closes, and another session's ordinary gap does not carry it - until that recovery completes,
     also one that was down for the processing delay when it was disabled, which a session taking
     messages on time again does not bring up. It is applied where every request of the producer
     passes, so an alive that comes before the tick does not send the recovery while the producer
     reports up, and at the tick for one whose request is still held back; a producer disabled for
-    any other gap is not put down for it, as before. A disabled producer's lanes keep no stale
+    any other gap is not put down for it, as before. A producer that is down for a lost queue - a reset,
+    a lost channel or connection, a session that opened - and enabled comes up at the tick once
+    nothing is missing, that is with no gap and no recovery in flight, connected and its first
+    recovery done: a recovery that completed while the client had it disabled raised no change to
+    bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the client was not told it up yet), once; the feed's closing, a gap or a
+    recovery in flight keep it down, and a processing delay, silence and a failed recovery have their
+    own ways back. A disabled producer's lanes keep no stale
     window, nor last age, and a sample taken before the tick that saw it disabled does not put
     them back. A session lags until none of its lanes is behind: its producer enabled, its offset
     fresh, and its stale window begun or its last age over the limit. The on-time sample of one
