@@ -1,8 +1,14 @@
 package com.oddin.oddsfeedsdk.mq
 
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.oddin.oddsfeedsdk.DispatchManager
 import com.oddin.oddsfeedsdk.FeedMessage
+import com.oddin.oddsfeedsdk.RawFeedMessage
 import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent
+import com.oddin.oddsfeedsdk.mq.entities.UnparsableMessage
 import com.oddin.oddsfeedsdk.mq.rabbit.AMQPConnectionProvider
 import com.rabbitmq.client.AMQP
 import com.rabbitmq.client.Channel
@@ -11,9 +17,18 @@ import com.rabbitmq.client.Envelope
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import io.mockk.verify
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
+import org.slf4j.LoggerFactory
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPOutputStream
 
 // CORE-3811: the consumer runs with autoAck, so an exception escaping
 // handleDelivery is unrecoverable — neither a malformed routing key nor a
@@ -22,9 +37,26 @@ class ChannelConsumerTest {
 
     private val consumerSlot = slot<Consumer>()
     private val published = mutableListOf<Any>()
+    private val route = "hi.pre.-.odds_change.-.od:match.2886418.-"
+    private lateinit var channel: Channel
+
+    private val root = LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME) as Logger
+    private val appender = ListAppender<ILoggingEvent>()
+
+    @Before
+    fun startLog() {
+        appender.start()
+        root.addAppender(appender)
+    }
+
+    @After
+    fun stopLog() {
+        root.detachAppender(appender)
+        appender.stop()
+    }
 
     private fun openConsumer(feedMessageFactory: FeedMessageFactory) {
-        val channel = mockk<Channel>(relaxed = true) {
+        channel = mockk<Channel>(relaxed = true) {
             every { queueDeclare() } returns mockk(relaxed = true) {
                 every { queue } returns "test-queue"
             }
@@ -40,14 +72,33 @@ class ChannelConsumerTest {
             .open(listOf("#"), MessageInterest.ALL, dispatchManager, ExchangeProviderImpl())
     }
 
-    private fun deliver(routingKey: String, body: ByteArray) {
+    private fun deliver(routingKey: String, body: ByteArray, contentEncoding: String? = null) {
         consumerSlot.captured.handleDelivery(
             "tag",
             Envelope(1L, false, "oddinfeed", routingKey),
-            AMQP.BasicProperties.Builder().build(),
+            AMQP.BasicProperties.Builder().contentEncoding(contentEncoding).build(),
             body
         )
     }
+
+    private fun gzip(plain: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(plain) }
+        return out.toByteArray()
+    }
+
+    /** The unparsable message the factory is asked for, and what it was asked to build it from. */
+    private fun openWithUnparsableCapture(): CapturedUnparsable {
+        val asked = mutableListOf<FeedMessage>()
+        val unparsable = mockk<UnparsableMessage<SportEvent>>(relaxed = true)
+        val factory = mockk<FeedMessageFactory> {
+            every { buildUnparsableMessage<SportEvent>(capture(asked)) } returns unparsable
+        }
+        openConsumer(factory)
+        return CapturedUnparsable(asked, unparsable)
+    }
+
+    private class CapturedUnparsable(val asked: List<FeedMessage>, val message: UnparsableMessage<SportEvent>)
 
     @Test
     fun brokenMessageDoesNotThrowIntoTheAmqpConsumerThread() {
@@ -73,5 +124,109 @@ class ChannelConsumerTest {
         val feedMessage = published.filterIsInstance<FeedMessage>().single()
         assertNull(feedMessage.routingKey.sportId)
         assertEquals("od:match:2886418", feedMessage.routingKey.eventId?.toString())
+    }
+
+    private val alive = "<alive product=\"1\" timestamp=\"1600000000000\" subscribed=\"1\"/>".toByteArray()
+
+    @Test
+    fun aGzipDeliveryReachesTheListenerLikeItsPlainTwin() {
+        openConsumer(mockk(relaxed = true))
+
+        deliver(route, alive)
+        deliver(route, gzip(alive), " GZip ")
+
+        val plain = published.take(2)
+        val zipped = published.drop(2)
+        assertEquals(4, published.size)
+        val plainRaw = plain.filterIsInstance<RawFeedMessage>().single()
+        val zippedRaw = zipped.filterIsInstance<RawFeedMessage>().single()
+        val plainFeed = plain.filterIsInstance<FeedMessage>().single()
+        val zippedFeed = zipped.filterIsInstance<FeedMessage>().single()
+        assertArrayEquals(alive, zippedRaw.rawMessage)
+        assertArrayEquals(alive, zippedFeed.rawMessage)
+        assertEquals(plainRaw.message.javaClass, zippedRaw.message.javaClass)
+        assertEquals(plainFeed.message?.getProduct(), zippedFeed.message?.getProduct())
+        assertEquals("1", zippedFeed.message?.getProduct().toString())
+        assertEquals(plainFeed.routingKey, zippedFeed.routingKey)
+    }
+
+    @Test
+    fun aBodyWithAnotherContentEncodingIsTheBodyAsItCame() {
+        openConsumer(mockk(relaxed = true))
+
+        deliver(route, alive, "identity")
+        deliver(route, alive, "")
+
+        val raw = published.filterIsInstance<RawFeedMessage>()
+        assertEquals(2, raw.size)
+        raw.forEach { assertArrayEquals(alive, it.rawMessage) }
+    }
+
+    @Test
+    fun anUndecodableGzipDeliveryIsReportedUnparsableLikeAPlainOneAndNeverAcknowledgedByHand() {
+        val captured = openWithUnparsableCapture()
+        val notXml = "this is not xml".toByteArray()
+        val cut = gzip(alive).let { it.copyOf(it.size - 3) }
+        val twoMembers = gzip(alive) + gzip(alive)
+        val wrongEncoding = gzip(notXml)
+
+        deliver(route, notXml)
+        deliver(route, cut, "gzip")
+        deliver(route, twoMembers, "gzip")
+        // a gzip member that decodes, but to something that is no feed message
+        deliver(route, wrongEncoding, "gzip")
+
+        // the plain body is handed over as it is; an undecodable gzip body as it was received
+        assertEquals(4, captured.asked.size)
+        assertArrayEquals(notXml, captured.asked[0].rawMessage)
+        assertArrayEquals(cut, captured.asked[1].rawMessage)
+        assertArrayEquals(twoMembers, captured.asked[2].rawMessage)
+        assertArrayEquals(notXml, captured.asked[3].rawMessage)
+        captured.asked.forEach {
+            assertNull(it.message)
+            assertEquals("od:match:2886418", it.routingKey.eventId?.toString())
+        }
+        assertEquals(List(4) { captured.message }, published)
+        assertTrue(published.none { it is RawFeedMessage || it is FeedMessage })
+        // the consumer runs with autoAck: a delivery is acknowledged by the broker, never by the SDK
+        verify(exactly = 1) { channel.basicConsume(any<String>(), true, any<Consumer>()) }
+        verify(exactly = 0) { channel.basicAck(any(), any()) }
+        verify(exactly = 0) { channel.basicNack(any(), any(), any()) }
+        verify(exactly = 0) { channel.basicReject(any(), any()) }
+    }
+
+    @Test
+    fun anUndecodableGzipDeliveryLogsItsReasonAtWarnWithoutTheBody() {
+        openWithUnparsableCapture()
+        val secret = "feed-secret-payload"
+        val body = gzip(secret.toByteArray())
+        body[body.size - 8] = (body[body.size - 8].toInt() xor 0x01).toByte()
+
+        deliver(route, body, "gzip")
+
+        val event = appender.list.single { it.formattedMessage.contains("gzip") }
+        assertEquals(Level.WARN, event.level)
+        assertTrue(event.formattedMessage, event.formattedMessage.contains("its checksum does not match"))
+        assertTrue(event.formattedMessage, event.formattedMessage.contains(route))
+        assertFalse(event.formattedMessage.contains(secret))
+        // nor the bytes as they came, read as text in either way
+        assertFalse(event.formattedMessage.contains(String(body, Charsets.ISO_8859_1)))
+        assertFalse(event.formattedMessage.contains(String(body, Charsets.UTF_8)))
+        assertNull(event.throwableProxy)
+    }
+
+    @Test
+    fun anUndecodableGzipDeliveryDoesNotThrowIntoTheAmqpConsumerThreadWhenTheUnparsableBuildFails() {
+        openConsumer(
+            mockk {
+                every { buildUnparsableMessage<SportEvent>(any()) } throws
+                    IllegalArgumentException("Required value was null.")
+            }
+        )
+
+        deliver("garbage", "no gzip at all".toByteArray(), "gzip")
+
+        assertTrue(published.isEmpty())
+        assertTrue(appender.list.any { it.formattedMessage.startsWith("Failed to publish unparsable message") })
     }
 }

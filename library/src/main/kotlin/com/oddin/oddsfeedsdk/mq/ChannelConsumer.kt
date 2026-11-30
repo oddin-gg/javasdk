@@ -136,7 +136,7 @@ class ChannelConsumerImpl @Inject constructor(
 
     private fun publishMessage(
         route: String,
-        body: ByteArray?,
+        received: ByteArray?,
         properties: AMQP.BasicProperties?,
         receivedAt: Long,
         messageInterest: MessageInterest,
@@ -145,6 +145,19 @@ class ChannelConsumerImpl @Inject constructor(
         val sentAt = properties?.timestamp?.time ?: 0
         val timestamp = MessageTimestamp(0, sentAt, receivedAt, 0)
         val routingKeyInfo = parseRoute(route)
+
+        // every delivery passes here, replay's included: from this point on the body is the decoded one
+        var body = received
+        if (received != null && GzipBodies.isGzip(properties?.contentEncoding)) {
+            try {
+                body = GzipBodies.decode(received)
+            } catch (e: GzipBodies.Refused) {
+                // the reason never holds the body; the client gets the bytes as they came
+                logger.warn { "Received message with a gzip body that cannot be used from $route: ${e.message}" }
+                publishUnparsableMessage(FeedMessage(null, received, routingKeyInfo, timestamp), dispatchManager)
+                return
+            }
+        }
 
         if (body == null || body.isEmpty()) {
             logger.warn { "Received message without proper body from $route" }
