@@ -8,6 +8,7 @@ import com.oddin.oddsfeedsdk.mq.entities.*
 import com.oddin.oddsfeedsdk.schema.feed.v1.*
 import mu.KotlinLogging
 import java.util.*
+import java.util.concurrent.atomic.AtomicLong
 
 interface FeedMessageMarket {
     val id: Int
@@ -24,6 +25,12 @@ interface MarketFactory {
 }
 
 private val logger = KotlinLogging.logger {}
+
+// The calls that met a malformed specifier fragment, process-wide: the first is a warning, then one
+// in a thousand.
+private val malformedCalls = AtomicLong()
+
+internal fun resetMalformedSpecifierCount() = malformedCalls.set(0)
 
 class MarketFactoryImpl @Inject constructor(
     config: OddsFeedConfiguration,
@@ -226,19 +233,60 @@ class MarketFactoryImpl @Inject constructor(
 
         val parts = specifiers.split("|")
         val result = mutableMapOf<String, String>()
+        var malformed = 0
+        var firstMalformed: String? = null
         parts.forEach {
             val variant = it.split("=")
             if (variant.size != 2) {
-                logger.warn { "Bad specifier $it" }
+                if (malformed++ == 0) {
+                    firstMalformed = it
+                }
                 return@forEach
             }
 
             result[variant[0]] = variant[1]
         }
 
+        if (malformed > 0) {
+            reportMalformed(malformed, firstMalformed!!)
+        }
+
         return result
     }
 
+    // One line per call, however many fragments are malformed; the first call and then every
+    // thousandth is a warning, the others are for debugging.
+    private fun reportMalformed(count: Int, first: String) {
+        val calls = malformedCalls.incrementAndGet()
+        val message = {
+            "Bad specifiers: $count malformed fragment(s), first \"${preview(first)}\" " +
+                "(call $calls with malformed specifiers)"
+        }
+        if (calls == 1L || calls % WARN_EVERY == 0L) {
+            logger.warn(message)
+        } else {
+            logger.debug(message)
+        }
+    }
+
+    private fun preview(fragment: String): String {
+        val cut = fragment.length > PREVIEW_LENGTH
+        var end = if (cut) PREVIEW_LENGTH else fragment.length
+        if (cut && Character.isHighSurrogate(fragment[end - 1])) {
+            end--
+        }
+        val text = StringBuilder(end + 3)
+        for (i in 0 until end) {
+            val c = fragment[i]
+            text.append(if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') '?' else c)
+        }
+        return if (cut) text.append("...").toString() else text.toString()
+    }
+
+    private companion object {
+        const val PREVIEW_LENGTH = 64
+        const val WARN_EVERY = 1000L
+    }
 }
 
 fun OFOddsChangeMarket.OFOutcome.hasAdditionalProbabilities(): Boolean {
