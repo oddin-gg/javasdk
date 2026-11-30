@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeedsdk.LogCapture;
+import com.oddin.oddsfeedsdk.internal.amqp.GzipRefusals;
 import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.recovery.AliveFacts;
@@ -144,25 +145,16 @@ class AliveDispatcherTest {
 
     @Test
     void aGzipBodyThatCouldNotBeDecodedIsCountedAndLoggedWithItsReason() throws InterruptedException {
+        var reason = GzipRefusals.ofATruncatedBody();
         try (var log = LogCapture.of(AliveDispatcher.class)) {
             AliveDispatcher dispatcher = started();
-            dispatcher.accept(new RawDelivery(
-                    null,
-                    40,
-                    "-.-.-.alive.-.-.-.-",
-                    0,
-                    0,
-                    Instant.EPOCH,
-                    1,
-                    null,
-                    "a gzip body that cannot be decoded: EOFException: Unexpected end of ZLIB input stream"));
+            dispatcher.accept(new RawDelivery(null, 40, "-.-.-.alive.-.-.-.-", 0, 0, Instant.EPOCH, 1, null, reason));
             dispatcher.accept(alive(FeedMessages.alive(2, true), 5));
             assertThat(next()).startsWith("2 1777832981632 5 true");
             assertThat(dispatcher.unreadable()).isEqualTo(1);
             assertThat(log.lines())
                     .containsExactly("WARN An alive on -.-.-.alive.-.-.-.- could not be read, 1 so far: "
-                            + "java.lang.IllegalArgumentException: a gzip body that cannot be decoded: "
-                            + "EOFException: Unexpected end of ZLIB input stream");
+                            + "java.lang.IllegalArgumentException: " + reason);
         }
     }
 
