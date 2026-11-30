@@ -375,6 +375,34 @@ class SessionDispatcherTest {
     }
 
     @Test
+    void aSnapshotCompleteOfADisabledProducerReachesTheRecoveryActorAndNothingElse() {
+        world.producers.setProducerState(2, false);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        handle(dispatcher, FeedMessages.alive(2, true));
+        handle(dispatcher, FeedMessages.snapshotComplete(2, 712));
+
+        assertThat(facts.facts)
+                .as("the completion of a recovery the actor has in flight, and no alive or message of the producer")
+                .containsExactly("snapshotComplete 2 712");
+        assertThat(facts.marks).as("no checkpoint is taken from it").isEmpty();
+        assertThat(listener.messages)
+                .as("the client hears nothing of a disabled producer")
+                .isEmpty();
+        assertThat(transport.acked).hasSize(3);
+    }
+
+    @Test
+    void aSnapshotCompleteOfAProducerOutsideTheSessionsInterestIsIgnoredWhetherItIsEnabledOrNot() {
+        SessionDispatcher prematch = dispatcher(MessageInterest.PREMATCH_ONLY);
+        handle(prematch, FeedMessages.snapshotComplete(2, 712));
+        world.producers.setProducerState(2, false);
+        handle(prematch, FeedMessages.snapshotComplete(2, 713));
+        assertThat(facts.facts).as("producer 2 is live only").isEmpty();
+        assertThat(transport.acked).hasSize(2);
+    }
+
+    @Test
     void aFixtureChangeDeliveredOnceInAnySessionIsNotDeliveredAgain() {
         SessionDispatcher hi = dispatcher(MessageInterest.HI_PRIORITY_ONLY);
         SessionDispatcher all = dispatcher(MessageInterest.ALL);
