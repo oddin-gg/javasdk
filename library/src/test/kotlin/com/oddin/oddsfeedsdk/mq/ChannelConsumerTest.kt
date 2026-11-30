@@ -43,20 +43,30 @@ class ChannelConsumerTest {
     private val root = LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME) as Logger
     private val appender = ListAppender<ILoggingEvent>()
 
-    private var rootLevel: Level? = null
+    private val sdk = LoggerFactory.getLogger("com.oddin") as Logger
+    private var sdkLevel: Level? = null
 
     @Before
     fun startLog() {
         appender.start()
         root.addAppender(appender)
-        rootLevel = root.level
+        sdkLevel = sdk.level
     }
 
     @After
     fun stopLog() {
-        root.level = rootLevel
+        sdk.level = sdkLevel
         root.detachAppender(appender)
         appender.stop()
+    }
+
+    /**
+     * Every level of the SDK's own loggers is read, the ones the test configuration filters out too. The
+     * root logger is left alone: the mock library traces the arguments of every call it answers, and for
+     * a body of 8 MiB that is more than the heap holds.
+     */
+    private fun logEverythingOfTheSdk() {
+        sdk.level = Level.ALL
     }
 
     private fun openConsumer(feedMessageFactory: FeedMessageFactory) {
@@ -201,8 +211,7 @@ class ChannelConsumerTest {
 
     @Test
     fun anUndecodableGzipDeliveryLogsItsReasonAtWarnAndNoLogEventHoldsTheBody() {
-        // every level is read, the ones the test configuration filters out too
-        root.level = Level.ALL
+        logEverythingOfTheSdk()
         openWithUnparsableCapture()
         val secret = "feed-secret-payload"
         val body = gzip(secret.toByteArray())
@@ -216,12 +225,19 @@ class ChannelConsumerTest {
         assertTrue(warning.formattedMessage, warning.formattedMessage.contains(route))
         assertNull(warning.throwableProxy)
 
-        // every event of the delivery, at every level, in every form the payload could take; only the
-        // mock library's own trace of the arguments it was called with is left out, it is not the SDK's
-        val events = appender.list.filter { !it.loggerName.startsWith("io.mockk") }
-        assertTrue(events.size >= 1)
         val fixtures = listOf(secret.toByteArray(), body)
-        val forms = fixtures.flatMap { formsOf(it) }
+        assertNoEventHolds(fixtures, fixtures.flatMap { formsOf(it) })
+    }
+
+    /**
+     * Every event of the delivery, at every level, holds none of the bodies: not in its text, its raw
+     * message or its throwable chain, in any of the forms, and not as an argument, used in the format or
+     * not. Only the mock library's own trace of the arguments it was called with is left out, it is not the
+     * SDK's.
+     */
+    private fun assertNoEventHolds(fixtures: List<ByteArray>, forms: List<String>) {
+        val events = appender.list.filter { !it.loggerName.startsWith("io.mockk") }
+        assertTrue("no event was logged", events.isNotEmpty())
         for (event in events) {
             val text = listOf(event.formattedMessage, event.message) +
                 generateSequence(event.throwableProxy) { it.cause }.map { it.message ?: "" }
@@ -230,7 +246,6 @@ class ChannelConsumerTest {
                     assertFalse("a log event holds $form: $logged", logged.contains(form))
                 }
             }
-            // the arguments themselves, used in the format or not
             for (argument in event.argumentArray.orEmpty()) {
                 assertNull("a log argument holds the body: ${event.message}", holding(argument, fixtures, forms))
             }
@@ -269,9 +284,12 @@ class ChannelConsumerTest {
         java.util.Base64.getEncoder().encodeToString(bytes)
     )
 
-    /** A feed message of exactly `size` bytes: a real alive message with an XML comment as padding. */
-    private fun aliveOfSize(size: Int): ByteArray {
-        val head = "<alive product=\"1\" timestamp=\"1600000000000\" subscribed=\"1\"><!--"
+    /**
+     * A feed message of exactly `size` bytes: a real alive message with an XML comment as padding, which
+     * starts with the marker, so a log line that holds the decoded text can be told from one that does not.
+     */
+    private fun aliveOfSize(size: Int, marker: String = ""): ByteArray {
+        val head = "<alive product=\"1\" timestamp=\"1600000000000\" subscribed=\"1\"><!--$marker"
         val tail = "--></alive>"
         val padding = size - head.length - tail.length
         return (head + "x".repeat(padding) + tail).toByteArray()
@@ -279,9 +297,11 @@ class ChannelConsumerTest {
 
     @Test
     fun aGzipDeliveryThatDecodesToTheCapIsParsedAndOneByteOverIsReportedUnparsable() {
+        logEverythingOfTheSdk()
         val captured = openWithUnparsableCapture()
+        val marker = "decoded-marker-5f3a9c"
 
-        val atCap = aliveOfSize(8 * 1024 * 1024)
+        val atCap = aliveOfSize(8 * 1024 * 1024, marker)
         assertEquals(8 * 1024 * 1024, atCap.size)
         deliver(route, gzip(atCap), "gzip")
         assertTrue(published.filterIsInstance<RawFeedMessage>().single().rawMessage.contentEquals(atCap))
@@ -289,7 +309,7 @@ class ChannelConsumerTest {
         published.clear()
         appender.list.clear()
 
-        val overCap = aliveOfSize(8 * 1024 * 1024 + 1)
+        val overCap = aliveOfSize(8 * 1024 * 1024 + 1, marker)
         assertEquals(8 * 1024 * 1024 + 1, overCap.size)
         val compressed = gzip(overCap)
         deliver(route, compressed, "gzip")
@@ -304,12 +324,8 @@ class ChannelConsumerTest {
             warning.formattedMessage.contains("more than the maximum message size of 8388608 bytes")
         )
         assertTrue(warning.formattedMessage, warning.formattedMessage.contains(route))
-        // no event keeps the compressed or the decoded message as an argument
-        for (event in appender.list.filter { !it.loggerName.startsWith("io.mockk") }) {
-            for (argument in event.argumentArray.orEmpty()) {
-                assertNull("a log argument holds the body: ${event.message}", holding(argument, listOf(compressed, overCap), emptyList()))
-            }
-        }
+        // the decoded side is covered by the marker: its text is read from nothing else than the body
+        assertNoEventHolds(listOf(compressed, overCap), formsOf(compressed) + marker)
     }
 
     @Test
