@@ -9,8 +9,8 @@ internal object LoggedValue {
     const val MAX_LENGTH = 256
     const val CUT_MARK = "...(cut)"
 
-    private const val LINE_SEPARATOR = ' '
-    private const val PARAGRAPH_SEPARATOR = ' '
+    private const val LINE_SEPARATOR = '\u2028'
+    private const val PARAGRAPH_SEPARATOR = '\u2029'
 
     fun oneLine(value: String): String {
         val cut = value.length > MAX_LENGTH
