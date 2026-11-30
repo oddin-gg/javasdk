@@ -305,7 +305,7 @@ to one of them:
 | Group | Count | Runs | Never runs |
 |---|---|---|---|
 | AMQP I/O | owned by the AMQP client | frame reading, heartbeats | anything of ours |
-| AMQP consumer | one executor per connection, sized to sessions + 1 | hand-off of raw deliveries into session queues; the alive hand-off; telling the recovery actor of a lost channel, without blocking; with the eager preload, reading a queued delivery's routing key and queuing its match's load | decode, build, cache writes, REST, client code, anything blocking |
+| AMQP consumer | one executor per connection, sized to sessions + 1 | hand-off of raw deliveries into session queues, with a gzip-encoded body decoded to at most the maximum message size first; the alive hand-off; telling the recovery actor of a lost channel, without blocking; with the eager preload, reading a queued delivery's routing key and queuing its match's load | decode, build, cache writes, REST, client code, anything blocking |
 | AMQP reconnect and reopen | virtual threads | the reconnect loop; reopening a lost channel | client code |
 | Session dispatcher | one thread per session | decode, build, cache write, client callback, ack, age sampling | nothing else |
 | Alive dispatcher | one thread | alive decode, clock offsets, posting liveness facts to the recovery actor | REST, client code |
@@ -377,6 +377,18 @@ because the health event itself would queue behind the wedge.
   sees its size, up to its own inbound limit of max(64 MiB, maximum + 1 MiB), so one
   oversized body is held briefly on top. The limit is above the maximum on purpose, so
   an oversized message is counted rather than closing the connection.
+- A body the broker marks with the AMQP content encoding `gzip` (compared without case and
+  surrounding spaces) is decoded with the JDK's gzip stream on the consumer thread, in the
+  one place every delivery of a session channel and of the SDK's alive channel passes, before
+  anything reads it: the queue, the dispatchers, the raw-message callback and the unparsable
+  callback see the decoded bytes. The maximum message size is checked on the body as it arrives,
+  so an oversized compressed body is refused before any decoding, and again on the decoded
+  bytes, which are read to at most the maximum plus one byte, so a small body cannot inflate
+  without a bound. A body that is not valid gzip, ends early, or decodes to more than the
+  maximum goes the unparsable way, with no bytes and a reason in the log that never holds
+  the body; the oversized counter counts only a body that was over the maximum as it arrived.
+  An empty content encoding and any other value are the plain path: the body is handed on as
+  it is.
 - The session dispatcher takes a raw delivery, decodes it, writes the feed data into the
   caches, builds the message object, runs the client callback, then acks. The cache write
   comes before the build, as in 0.0.x: it does not need the message object, so a message
