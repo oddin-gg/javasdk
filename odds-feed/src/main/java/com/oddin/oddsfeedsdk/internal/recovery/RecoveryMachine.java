@@ -1784,7 +1784,8 @@ final class RecoveryMachine {
      * a clock offset gone stale, which the ages and checkpoints are corrected by. Until then
      * the net waits, with no request, no lagging and no backoff, and a later stale sample tries
      * again. The cap and the cool-down count failures, not requests: a request that is
-     * accepted spends none of it, and one that fails ends the reset before it is made.
+     * accepted spends none of it, and one that fails ends the reset before it is made. Nothing is
+     * asked once the feed is closing: a reset then drops what the shutdown is about to settle.
      */
     private void trigger(SessionState session, Track track, long age, long mono) {
         if (!enabled(track)) {
@@ -1804,7 +1805,8 @@ final class RecoveryMachine {
             }
             return;
         }
-        if (mono < session.nextResetAt || session.underway != 0) {
+        if (mono < session.nextResetAt || closing || session.underway != 0) {
+            // closing: a reset drops what the shutdown is about to settle, and the requests would go out for none
             return;
         }
         var lanes = new ArrayList<Map.Entry<Long, Lane>>();
@@ -2387,6 +2389,12 @@ final class RecoveryMachine {
     boolean lagging(int id) {
         SessionState session = sessions.get(id);
         return session != null && session.lagging;
+    }
+
+    /** How long the net still waits before it resets the session, millis: 0 when nothing holds it back. */
+    long resetBackoffLeft(int id) {
+        SessionState session = sessions.get(id);
+        return session == null ? 0 : Math.max(0, session.nextResetAt - mono());
     }
 
     /** The request id of the producer's recovery in flight, or 0 for none. */

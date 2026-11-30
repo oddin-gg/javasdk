@@ -314,6 +314,9 @@ class SafetyNetTest {
         feed.accept(pre);
         // the lagging session has what the recovery sent; the other session has yet to see it
         feed.machine.snapshotComplete(1, PRE, pre.requestId());
+        assertThat(feed.machine.resetBackoffLeft(1))
+                .as("the net waits, as after a refusal")
+                .isEqualTo(feed.settings.firstResetBackoff().toMillis());
         feed.accept(feed.lastSnapshot(LIVE));
         assertThat(feed.resets).as("a reset now would drop what it just got").isEmpty();
     }
@@ -475,6 +478,9 @@ class SafetyNetTest {
         // is over, and what the reset would drop of it is not repeated by a recovery that is in flight
         feed.machine.snapshotComplete(1, PRE, pre.requestId());
         assertThat(feed.events).as("a recovery that completed is no failure").isEmpty();
+        assertThat(feed.machine.resetBackoffLeft(2))
+                .as("the net waits, as after a refusal")
+                .isEqualTo(feed.settings.firstResetBackoff().toMillis());
         feed.accept(live);
         assertThat(feed.resets).as("the reset was cancelled when it ended").isEmpty();
         assertThat(feed.events).isEmpty();
@@ -624,6 +630,9 @@ class SafetyNetTest {
         assertThat(feed.resets).isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 2");
         assertThat(feed.failureReasons).as("the check that cancelled it").containsExactly("producer enabled since");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
     }
 
@@ -979,6 +988,9 @@ class SafetyNetTest {
                 .isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 2");
         assertThat(feed.failureReasons).as("the check that cancelled it").containsExactly("beyond the recovery window");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -1024,6 +1036,9 @@ class SafetyNetTest {
                 .isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
         assertThat(feed.failureReasons).as("the check that cancelled it").containsExactly("beyond the recovery window");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
     }
 
@@ -1041,6 +1056,30 @@ class SafetyNetTest {
         assertThat(feed.resets)
                 .as("a reset at shutdown drops what the shutdown settles")
                 .isEmpty();
+        assertThat(feed.machine.resetBackoffLeft(1))
+                .as("the net waits, as after a refusal")
+                .isEqualTo(feed.settings.firstResetBackoff().toMillis());
+        assertThat(feed.events).as("no failed request to report").isEmpty();
+        assertThat(feed.counters.resetRequestsFailed()).isZero();
+    }
+
+    @Test
+    void aStaleSampleHandledAfterTheFeedBeganToCloseAsksForNothing() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofSeconds(55), () -> false);
+        assertThat(feed.calls).as("the window is not over yet").hasSize(before);
+
+        feed.machine.closing();
+        assertThat(stale(feed, 1, OLD, Duration.ofMinutes(3), () -> feed.calls.size() > before))
+                .as("seconds to a request: none comes")
+                .isEqualTo(-1);
+        assertThat(feed.calls)
+                .as("a reset at shutdown drops what the shutdown settles")
+                .hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.events).isEmpty();
+        assertThat(feed.machine.lagging(1)).isFalse();
     }
 
     @Test
@@ -1642,6 +1681,9 @@ class SafetyNetTest {
                 .isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
         assertThat(feed.failureReasons).as("the check that cancelled it").containsExactly("recovery changed");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
     }
 
@@ -1696,6 +1738,9 @@ class SafetyNetTest {
                 .isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
         assertThat(feed.failureReasons).containsExactly("producer cannot be asked");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
     }
 
@@ -1721,6 +1766,9 @@ class SafetyNetTest {
         assertThat(feed.failureReasons)
                 .as("the recovery is not the one asked for")
                 .containsExactly("recovery changed");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -1760,6 +1808,9 @@ class SafetyNetTest {
         assertThat(feed.failureReasons)
                 .as("the check that cancelled it")
                 .containsExactly("checkpoint ahead of the producer");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -2019,6 +2070,9 @@ class SafetyNetTest {
         assertThat(feed.failureReasons)
                 .as("the check that cancelled it")
                 .containsExactly("checkpoint ahead of the producer");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -2042,6 +2096,9 @@ class SafetyNetTest {
                 .isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 2");
         assertThat(feed.failureReasons).containsExactly("producer has a gap open");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -2064,6 +2121,9 @@ class SafetyNetTest {
                 .isEmpty();
         assertThat(feed.events).containsExactly("session 2 not reset for producer 2");
         assertThat(feed.failureReasons).containsExactly("producer has a gap open");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -2109,6 +2169,9 @@ class SafetyNetTest {
                 .isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
         assertThat(feed.failureReasons).containsExactly("producer offset stale");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -2174,6 +2237,9 @@ class SafetyNetTest {
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
         assertThat(feed.failureReasons).containsExactly("producer disabled");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         feed.accept(feed.lastSnapshot(LIVE));
         assertThat(feed.resets)
                 .as("its backlog would go with the reset, and no recovery repeats it")
@@ -2191,6 +2257,9 @@ class SafetyNetTest {
         feed.accept(live);
         assertThat(feed.resets).isEmpty();
         assertThat(feed.failureReasons).containsExactly("producer disabled");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
     @Test
@@ -2435,6 +2504,9 @@ class SafetyNetTest {
         assertThat(feed.resets).isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
         assertThat(feed.failureReasons).containsExactly("producer disabled");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
     }
 
@@ -2509,6 +2581,9 @@ class SafetyNetTest {
         assertThat(feed.resets).isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
         assertThat(feed.failureReasons).containsExactly("producer disabled");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
     }
 
@@ -2530,6 +2605,9 @@ class SafetyNetTest {
         assertThat(feed.resets).isEmpty();
         assertThat(feed.events).containsExactly("session 1 not reset for producer 2");
         assertThat(feed.failureReasons).containsExactly("producer offset stale");
+        assertThat(feed.failureBackoffs)
+                .as("the net waits after it, as after a refusal")
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
         assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
     }
 

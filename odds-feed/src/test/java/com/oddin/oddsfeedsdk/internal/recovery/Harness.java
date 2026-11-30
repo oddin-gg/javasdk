@@ -58,6 +58,8 @@ final class Harness {
     final List<String> events = new ArrayList<>();
     /** The reasons of the safety net's failed requests, in order: which check cancelled a reset. */
     final List<String> failureReasons = new ArrayList<>();
+    /** How long the net waits before it resets again, millis, as each of those cancels left it. */
+    final List<Long> failureBackoffs = new ArrayList<>();
     /** The sessions opened, for the alives in their queues. */
     final List<Integer> sessions = new ArrayList<>();
 
@@ -149,6 +151,7 @@ final class Harness {
             public void safetyNetRequestFailed(int session, long producerId, String reason) {
                 events.add("session " + session + " not reset for producer " + producerId);
                 failureReasons.add(reason);
+                failureBackoffs.add(Harness.this.machine.resetBackoffLeft(session));
             }
 
             @Override
