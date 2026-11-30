@@ -21,12 +21,12 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * One of the transport's channels: an exclusive queue of the broker's naming, bound with its keys,
- * and a consumer that only hands each delivery over - to a session's queue, with a prefetch and
- * manual acknowledgement, or, for the SDK's own alive consumer, to a handler, with the broker
- * acknowledging each delivery as it sends it. A channel the broker takes is opened again the same
- * way for both, and a session is told of the loss and of the new channel, since its queue lost what
- * it held. Channel changes and acknowledgements take the channel's lock, so an acknowledgement never
- * reaches a channel other than the one its delivery came from.
+ * and a consumer that hands each delivery over, decoding a gzip body first - to a session's queue,
+ * with a prefetch and manual acknowledgement, or, for the SDK's own alive consumer, to a handler,
+ * with the broker acknowledging each delivery as it sends it. A channel the broker takes is opened
+ * again the same way for both, and a session is told of the loss and of the new channel, since its
+ * queue lost what it held. Channel changes and acknowledgements take the channel's lock, so an
+ * acknowledgement never reaches a channel other than the one its delivery came from.
  */
 final class SessionChannel implements SessionTransport {
 
@@ -413,6 +413,31 @@ final class SessionChannel implements SessionTransport {
         }
     }
 
+    /** What a delivery's body came to: the bytes to read, or none, and why when a gzip body gave none. */
+    @SuppressWarnings("ArrayRecordComponent") // handed on, never compared or hashed
+    private record Read(
+            byte @Nullable [] body, int size, @Nullable String refusal) {}
+
+    /**
+     * The body as the rest of the SDK reads it. One over the maximum message size is refused before
+     * anything is decoded, a gzip one is decoded to at most that size, and any other, an unknown
+     * content encoding included, is the plain body.
+     */
+    private Read read(byte[] body, @Nullable String contentEncoding) {
+        if (body.length > maxMessageSize) {
+            return new Read(null, body.length, null);
+        }
+        if (!GzipBodies.isGzip(contentEncoding)) {
+            return new Read(body, body.length, null);
+        }
+        try {
+            var decoded = GzipBodies.decode(body, maxMessageSize);
+            return new Read(decoded, decoded.length, null);
+        } catch (GzipBodies.Refused e) {
+            return new Read(null, body.length, e.getMessage());
+        }
+    }
+
     /** Hands each delivery over and returns; runs on the connection's consumer thread. */
     private final class Deliveries extends DefaultConsumer {
         private final long epochOfChannel;
@@ -431,15 +456,17 @@ final class SessionChannel implements SessionTransport {
             // both readings here, on the consumer thread: the delivery is handled later
             var receivedAt = clock.wall().instant();
             long receivedMono = clock.monoMillis();
+            var read = read(body, properties.getContentEncoding());
             var delivery = new RawDelivery(
-                    body.length > maxMessageSize ? null : body,
-                    body.length,
+                    read.body(),
+                    read.size(),
                     envelope.getRoutingKey(),
                     envelope.getDeliveryTag(),
                     epochOfChannel,
                     receivedAt,
                     receivedMono,
-                    timestamp == null ? null : timestamp.toInstant());
+                    timestamp == null ? null : timestamp.toInstant(),
+                    read.refusal());
             switch (sink) {
                 case Sink.Queued(var queue, var _, var queued) -> {
                     var offered = queue.offer(delivery);

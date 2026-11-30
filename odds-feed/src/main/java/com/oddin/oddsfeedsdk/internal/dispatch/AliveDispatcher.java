@@ -206,8 +206,11 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
     private void handle(RawDelivery delivery) {
         byte[] body = delivery.body();
         if (body == null) {
+            var refusal = delivery.refusal();
             unreadable(
-                    delivery, new IllegalArgumentException(delivery.size() + " bytes, over the maximum message size"));
+                    delivery,
+                    new IllegalArgumentException(
+                            refusal == null ? delivery.size() + " bytes, over the maximum message size" : refusal));
             return;
         }
         UnparsedMessage message;

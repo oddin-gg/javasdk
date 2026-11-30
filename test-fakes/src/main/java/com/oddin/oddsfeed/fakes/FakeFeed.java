@@ -536,13 +536,32 @@ public final class FakeFeed implements AutoCloseable {
         return publish(exchange, routingKey.apply(stamped), stamped, now + skew.toMillis());
     }
 
+    /**
+     * Publishes the bytes exactly as given, with this routing key, to the {@value #EXCHANGE} exchange,
+     * and the AMQP content encoding property set to the given value, or left out when it is null.
+     *
+     * @return whether the broker routed it to at least one queue
+     */
+    public boolean publish(String routingKey, byte[] payload, String contentEncoding) {
+        return post(
+                EXCHANGE,
+                routingKey,
+                "\"payload\":" + json(Base64.getEncoder().encodeToString(payload)) + ",\"payload_encoding\":\"base64\"",
+                contentEncoding == null ? "" : ",\"content_encoding\":" + json(contentEncoding),
+                System.currentTimeMillis());
+    }
+
     /** @param sentAt the AMQP timestamp, epoch millis; the broker keeps whole seconds */
     private boolean publish(String exchange, String routingKey, String message, long sentAt) {
+        return post(
+                exchange, routingKey, "\"payload\":" + json(message) + ",\"payload_encoding\":\"string\"", "", sentAt);
+    }
+
+    private boolean post(String exchange, String routingKey, String payload, String extraProperties, long sentAt) {
         String body = "{\"routing_key\":" + json(routingKey)
-                + ",\"payload\":" + json(message)
-                + ",\"payload_encoding\":\"string\""
+                + "," + payload
                 + ",\"properties\":{\"timestamp\":" + Math.floorDiv(sentAt, 1000)
-                + ",\"content_type\":\"application/xml\"}}";
+                + ",\"content_type\":\"application/xml\"" + extraProperties + "}}";
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + broker.getHost() + ":"
                         + broker.getMappedPort(MANAGEMENT) + "/api/exchanges/"
                         + URLEncoder.encode(virtualHost, UTF_8) + "/" + exchange + "/publish"))
