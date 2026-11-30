@@ -930,6 +930,52 @@ class ApiClientTest {
     }
 
     @Test
+    void tooManyRequestsIsRetriedAfterTheUnixTimeTheApiAsksFor() {
+        ApiClient client = client(b -> b.setHttpClientTimeout(Duration.ofSeconds(5)));
+        api.respond(
+                WHOAMI,
+                Reply.of(429, "").withHeader("Retry-After", RestTransportRetryAfterTest.unixTime(3)),
+                Reply.of(200, Fixtures.read("rest/whoami/bookmaker_details.xml")));
+        long started = System.nanoTime();
+        assertThat(client.fetchWhoAmI()).isNotNull();
+        // the time has whole seconds, so the wait is 2 to 3 s; more than any backoff (at most 0.65 s) gives
+        assertThat(Duration.ofNanos(System.nanoTime() - started))
+                .isBetween(Duration.ofMillis(1500), Duration.ofSeconds(5));
+        assertThat(api.requests("GET", WHOAMI)).hasSize(2);
+    }
+
+    @Test
+    void aUnixTimeInThePastOrZeroLeavesTheBackoffAlone() {
+        ApiClient client = client(b -> b.setHttpClientTimeout(Duration.ofSeconds(5)));
+        for (String allowed : List.of("0", RestTransportRetryAfterTest.unixTime(-60))) {
+            api.respond(
+                    WHOAMI,
+                    Reply.of(429, "").withHeader("Retry-After", allowed),
+                    Reply.of(200, Fixtures.read("rest/whoami/bookmaker_details.xml")));
+            long started = System.nanoTime();
+            assertThat(client.fetchWhoAmI()).isNotNull();
+            // the first backoff is half a second, 0.7 to 1.3 times: neither added to nor skipped
+            assertThat(Duration.ofNanos(System.nanoTime() - started))
+                    .as(allowed)
+                    .isBetween(Duration.ofMillis(300), Duration.ofSeconds(2));
+        }
+        assertThat(api.requests("GET", WHOAMI)).hasSize(4);
+    }
+
+    @Test
+    void tooManyRequestsFailsAtOnceWhenTheUnixTimeTheApiAsksForIsAfterTheDeadline() {
+        ApiClient client = client(b -> b.setHttpClientTimeout(Duration.ofSeconds(2)));
+        api.respond(WHOAMI, Reply.of(429, "").withHeader("Retry-After", RestTransportRetryAfterTest.unixTime(30)));
+        long started = System.nanoTime();
+        assertThatThrownBy(client::fetchWhoAmI)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("before it could try again")
+                .satisfies(e -> assertThat(HttpStatusException.statusOf(e)).isEqualTo(429));
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(1));
+        assertThat(api.requests("GET", WHOAMI)).hasSize(1);
+    }
+
+    @Test
     void aRefusedTokenFailsAtOnceAndIsReportedAsFatal() {
         ApiClient client = client(b -> b);
         for (int status : new int[] {401, 403}) {

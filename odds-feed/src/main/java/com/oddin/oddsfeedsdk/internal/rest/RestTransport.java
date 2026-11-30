@@ -53,8 +53,11 @@ import org.slf4j.LoggerFactory;
  * <p>Retries, the Go SDK's policy: at most three attempts, with a backoff from half a second
  * doubling up to five, each with some jitter. A 429 is retried for every call - the API did not do
  * what it was asked - after its {@code Retry-After} if that is longer than the backoff, and not at
- * all if it is longer than the time left. A 5xx or a failed connection is retried only for an
- * idempotent call, since the API may have done the work before failing. Any other status is final.
+ * all if it is longer than the time left. The API sends {@code Retry-After} as a Unix time in
+ * seconds, the moment the request may be repeated ({@code 0} when it is allowed); the standard
+ * forms, seconds to wait and an HTTP date, are read too. A 5xx or a failed connection is retried
+ * only for an idempotent call, since the API may have done the work before failing. Any other
+ * status is final.
  * 401 and 403 are also reported as refused, because no retry of any call can succeed after them.
  *
  * <p>Every attempt is reported to the feed's events, and logged at INFO when the configuration asks
@@ -73,6 +76,13 @@ public final class RestTransport implements AutoCloseable {
     static final int MAX_ATTEMPTS = 3;
     static final Duration FIRST_BACKOFF = Duration.ofMillis(500);
     static final Duration MAX_BACKOFF = Duration.ofSeconds(5);
+    /**
+     * The longest {@code Retry-After} number read as seconds to wait: a year. Unix times are above
+     * 1.7 billion, a wait of a year is 31.5 million, and no API asks for a wait that long, so the
+     * two cannot meet. Whatever a wrong guess costs, the call's deadline bounds it: a wait longer
+     * than the time left fails the call, and a time taken for past adds no wait.
+     */
+    static final Duration LONGEST_WAIT = Duration.ofDays(365);
     /** One for each producer the API has: prematch and live. */
     static final int PRODUCER_PERMITS = 2;
 
@@ -281,7 +291,7 @@ public final class RestTransport implements AutoCloseable {
                 throw last.failure(method, uri, "answered " + status + (broken != null ? ", then " + broken : ""));
             }
             Duration wait = backoff(attempt);
-            Duration asked = status == 429 ? retryAfter(answer.headers()) : null;
+            Duration asked = status == 429 ? retryAfter(answer.headers(), Instant.now()) : null;
             if (asked != null && asked.compareTo(wait) > 0) {
                 wait = asked;
             }
@@ -454,26 +464,44 @@ public final class RestTransport implements AutoCloseable {
         return Duration.ofNanos((long) (base.toNanos() * jitter));
     }
 
-    /** {@code Retry-After} in seconds or as an HTTP date; null when absent or unreadable. */
-    static @Nullable Duration retryAfter(HttpHeaders headers) {
+    /**
+     * {@code Retry-After} as the API sends it, or in either standard form; null when absent or
+     * unreadable. A number is seconds to wait up to {@link #LONGEST_WAIT}; a larger one cannot be a wait,
+     * and is the Unix time in seconds the API names for the moment the request may be repeated (it
+     * sends {@code 0} when the request is allowed). A time that is not ahead of {@code now}, like an
+     * HTTP date that is not, is no wait: the backoff decides.
+     */
+    static @Nullable Duration retryAfter(HttpHeaders headers, Instant now) {
         String value = headers.firstValue("Retry-After").orElse(null);
         if (value == null) {
             return null;
         }
         value = value.trim();
         try {
-            long seconds = Long.parseLong(value);
-            return seconds < 0 ? null : Duration.ofSeconds(seconds);
-        } catch (NumberFormatException notSeconds) {
+            long number = Long.parseLong(value);
+            if (number < 0) {
+                return null;
+            }
+            if (number <= LONGEST_WAIT.toSeconds()) {
+                return Duration.ofSeconds(number);
+            }
+            return untilEpochSecond(number, now);
+        } catch (NumberFormatException notANumber) {
             try {
                 Instant at = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME)
                         .toInstant();
-                Duration until = Duration.between(Instant.now(), at);
+                Duration until = Duration.between(now, at);
                 return until.isNegative() ? Duration.ZERO : until;
             } catch (DateTimeParseException notADate) {
                 return null;
             }
         }
+    }
+
+    /** Seconds, not an {@link Instant}, so that a time beyond the range of one cannot throw. */
+    private static Duration untilEpochSecond(long epochSecond, Instant now) {
+        Duration until = Duration.ofSeconds(epochSecond - now.getEpochSecond()).minusNanos(now.getNano());
+        return until.isNegative() ? Duration.ZERO : until;
     }
 
     private static Duration atLeastAMillisecond(Duration duration) {
