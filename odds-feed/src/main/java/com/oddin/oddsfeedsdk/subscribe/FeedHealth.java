@@ -237,8 +237,8 @@ public record FeedHealth(
      * @param safetyNetResets sessions' queues the safety net replaced
      * @param safetyNetDropped messages a session had not processed when the safety net replaced its
      *     queue
-     * @param safetyNetRequestsFailed recoveries the safety net asked for that the API did not accept,
-     *     so it reset nothing
+     * @param safetyNetRequestsFailed resets the safety net did not make after it had asked for
+     *     recoveries: the API did not accept one, or a check made before the reset failed
      * @param factsDropped reports to the recovery's thread - alives, a session's progress, a
      *     channel's loss - that its queue had no room for
      * @param factsFailed reports the recovery's thread failed on; it went on with the next

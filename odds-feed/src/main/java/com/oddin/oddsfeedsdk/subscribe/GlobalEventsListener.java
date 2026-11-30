@@ -72,8 +72,9 @@ public interface GlobalEventsListener {
     default void onProducerCauseChange(ProducerCauseChange change) {}
 
     /**
-     * The safety net reset a session too far behind, or could not, since the API did not accept a
-     * recovery it asked for first. New in 1.0; does nothing unless overridden.
+     * The safety net reset a session too far behind, or did not reset it after it had asked for
+     * recoveries, since the API did not accept one or a check made before the reset failed: the
+     * event's reason names it. New in 1.0; does nothing unless overridden.
      */
     default void onSafetyNetEvent(SafetyNetEvent event) {}
 

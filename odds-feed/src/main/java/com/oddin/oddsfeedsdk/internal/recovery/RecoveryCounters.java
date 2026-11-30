@@ -113,7 +113,7 @@ public final class RecoveryCounters {
         return resetDropped.get();
     }
 
-    /** Recoveries the safety net asked for that the API did not accept, so nothing was reset. */
+    /** Resets the net did not make after it asked for recoveries: one was not accepted, or a check failed. */
     public long resetRequestsFailed() {
         return resetRequestsFailed.get();
     }

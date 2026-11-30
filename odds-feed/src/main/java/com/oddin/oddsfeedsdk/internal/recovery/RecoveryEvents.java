@@ -37,7 +37,7 @@ public interface RecoveryEvents {
      */
     default void safetyNetReset(int session, long producerId, long ageMillis) {}
 
-    /** The safety net asked for a recovery the API did not accept, so it reset nothing. */
+    /** The safety net asked for recoveries and did not reset: one was not accepted, or a check failed. */
     default void safetyNetRequestFailed(int session, long producerId, String reason) {}
 
     /**

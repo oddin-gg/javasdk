@@ -15,7 +15,8 @@ import org.jspecify.annotations.Nullable;
  * @param producer the producer, as the producer manager has it; null for one its list does not have
  * @param age how old the session's live messages from the producer were; zero for {@link
  *     Kind#REQUEST_FAILED}
- * @param reason why the API did not accept the recovery, for {@link Kind#REQUEST_FAILED}; null for
+ * @param reason why the net did not reset, for {@link Kind#REQUEST_FAILED}: the API did not accept a
+ *     recovery or it timed out, or a check of the net failed, and the reason names it; null for
  *     {@link Kind#RESET}
  * @param at when the SDK reported it, by its clock
  */
@@ -37,8 +38,11 @@ public record SafetyNetEvent(
          */
         RESET,
         /**
-         * The API did not accept a recovery it asked for before a reset, so it reset nothing; it
-         * tries again after a backoff.
+         * The net did not reset, though it had asked for recoveries first: the API did not accept
+         * one or it timed out, or a check made before the reset failed - a producer disabled or
+         * enabled since, a recovery or a gap that changed, a producer that cannot be asked, a
+         * checkpoint ahead of its producer's clock or beyond its recovery window. The reason names
+         * what happened. It tries again after a backoff.
          */
         REQUEST_FAILED
     }
