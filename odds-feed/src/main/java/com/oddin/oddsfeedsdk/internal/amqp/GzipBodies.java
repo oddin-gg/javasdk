@@ -29,6 +29,8 @@ final class GzipBodies {
     private static final int FCOMMENT = 0x10;
     private static final int RESERVED = 0xE0;
     private static final int STEP = 8192;
+    /** The longest array that can be made: a VM keeps a few words of an array's header out of it. */
+    static final int LARGEST = Integer.MAX_VALUE - 8;
 
     /** A gzip body that cannot be decoded, and why; the reason never holds the body. */
     static final class Refused extends Exception {
@@ -58,11 +60,16 @@ final class GzipBodies {
 
     /** @param inflated sees the inflater when its work is done, before it is ended */
     static byte[] decode(byte[] body, int max, Consumer<Inflater> inflated) throws Refused {
+        return decode(body, max, LARGEST, inflated);
+    }
+
+    /** @param largest the longest array the decoded body may be held in */
+    static byte[] decode(byte[] body, int max, int largest, Consumer<Inflater> inflated) throws Refused {
         var start = headerEnd(body);
         var inflater = new Inflater(true);
         try {
             inflater.setInput(body, start, body.length - start);
-            var decoded = inflate(inflater, max);
+            var decoded = inflate(inflater, max, largest);
             checkTrailer(body, inflater.getRemaining(), decoded);
             return decoded;
         } finally {
@@ -72,32 +79,50 @@ final class GzipBodies {
     }
 
     /** The deflate data, a step at a time, and never more than one byte over {@code max}. */
-    private static byte[] inflate(Inflater inflater, int max) throws Refused {
-        // one byte more than the limit tells a body at it from one over it, and is all that is made
-        long limit = max + 1L;
-        var decoded = new byte[(int) Math.min(limit, STEP)];
+    private static byte[] inflate(Inflater inflater, int max, int largest) throws Refused {
+        var capacity = capacity(max, largest);
+        var decoded = new byte[grown(0, capacity)];
+        // at the capacity, one byte is made into this: that is more than the limit, or more than fits
+        var probe = new byte[1];
         int length = 0;
         while (!inflater.finished()) {
-            if (length == decoded.length) {
-                decoded = Arrays.copyOf(decoded, (int) Math.min(limit, decoded.length * 2L));
+            if (length == decoded.length && length < capacity) {
+                decoded = Arrays.copyOf(decoded, grown(length, capacity));
             }
             int made;
             try {
-                made = inflater.inflate(decoded, length, decoded.length - length);
+                made = length < capacity
+                        ? inflater.inflate(decoded, length, decoded.length - length)
+                        : inflater.inflate(probe);
             } catch (DataFormatException e) {
                 throw broken("its deflate data is invalid");
             }
-            length += made;
-            if (length > max) {
-                throw new Refused(
-                        "a gzip body that decodes to more than the maximum message size of " + max + " bytes");
+            if (made > 0 && length >= capacity) {
+                throw capacity == max
+                        ? new Refused(
+                                "a gzip body that decodes to more than the maximum message size of " + max + " bytes")
+                        : new Refused("a gzip body that decodes to more than fits in one array of this JVM");
             }
+            length += made;
             if (made == 0 && !inflater.finished()) {
                 // all the input was given at once: whatever is missing never comes
                 throw broken(inflater.needsDictionary() ? "it needs a dictionary" : "it ends early");
             }
         }
         return length == decoded.length ? decoded : Arrays.copyOf(decoded, length);
+    }
+
+    /** The most the buffer holds: the maximum message size, or the largest array when that is more. */
+    static int capacity(int max, int largest) {
+        return Math.min(max, largest);
+    }
+
+    /**
+     * The size the buffer grows to from {@code size}, which is full: doubled, from at least a step, and
+     * never beyond the capacity. The sum is a long, which an int would overflow.
+     */
+    static int grown(int size, int capacity) {
+        return (int) Math.min(capacity, Math.max(STEP, size * 2L));
     }
 
     /** Where the deflate data starts: the header's fixed part and the optional fields it names. */

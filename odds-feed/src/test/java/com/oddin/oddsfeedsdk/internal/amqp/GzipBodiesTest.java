@@ -8,8 +8,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
@@ -235,17 +240,130 @@ class GzipBodiesTest {
             // the header's optional fields too: a cut inside each of them is one of these lengths
             withHeader(0x1E, 0, "abc".getBytes(UTF_8), "alive.xml\0".getBytes(UTF_8), "from the feed\0".getBytes(UTF_8))
         };
-        for (var body : bodies) {
-            for (var length = 0; length < body.length; length++) {
-                var cut = Arrays.copyOf(body, length);
-                var at = length;
-                assertThatThrownBy(() -> GzipBodies.decode(cut, 1 << 20))
-                        .as("a body of %d bytes cut to %d", body.length, at)
-                        .isInstanceOf(GzipBodies.Refused.class)
-                        .hasMessageStartingWith(BROKEN)
-                        .hasMessageNotContaining("alive product");
+        var wrong = new ArrayList<String>();
+        // under a deadline: a decoder that waits for input that never comes does not end
+        endsWithin(Duration.ofSeconds(10), () -> {
+            for (var body : bodies) {
+                for (var length = 0; length < body.length; length++) {
+                    var what = "a body of " + body.length + " bytes cut to " + length;
+                    try {
+                        GzipBodies.decode(Arrays.copyOf(body, length), 1 << 20);
+                        wrong.add(what + " was decoded");
+                    } catch (GzipBodies.Refused e) {
+                        var reason = requireNonNull(e.getMessage());
+                        if (!reason.startsWith(BROKEN) || reason.contains("alive product")) {
+                            wrong.add(what + " was refused with " + reason);
+                        }
+                    }
+                }
             }
+            return null;
+        });
+        assertThat(wrong).isEmpty();
+    }
+
+    @Test
+    void aCompleteHeaderWithoutDeflateDataIsRefusedAsEndedEarly() throws IOException {
+        var headerOnly = Arrays.copyOf(gzip(ALIVE), 10);
+        var withFields = withHeader(0x1E, 0, new byte[3], "a\0".getBytes(UTF_8), "c\0".getBytes(UTF_8));
+        withFields = Arrays.copyOf(withFields, withFields.length - (gzip(ALIVE).length - 10));
+
+        assertThat(refusedWithin(headerOnly).getMessage()).isEqualTo(BROKEN + "it ends early");
+        assertThat(refusedWithin(withFields).getMessage()).isEqualTo(BROKEN + "it ends early");
+    }
+
+    @Test
+    void deflateDataCutInsideABlockIsRefusedAsEndedEarly() throws IOException {
+        var plain = new byte[3000];
+        new Random(11).nextBytes(plain);
+        var whole = gzip(plain);
+
+        // random bytes are stored or coded in one long block: every cut after the header is inside it
+        for (var data : new int[] {1, 2, 100, 1500, whole.length - 10 - 9}) {
+            var cut = Arrays.copyOf(whole, 10 + data);
+            assertThat(refusedWithin(cut).getMessage())
+                    .as("%d bytes of deflate data", data)
+                    .isEqualTo(BROKEN + "it ends early");
         }
+    }
+
+    @Test
+    void theBufferHoldsAtMostTheMaximumOrTheLargestArray() {
+        var largest = GzipBodies.LARGEST;
+        assertThat(largest).isEqualTo(Integer.MAX_VALUE - 8);
+
+        assertThat(GzipBodies.capacity(Integer.MAX_VALUE, largest)).isEqualTo(largest);
+        assertThat(GzipBodies.capacity(Integer.MAX_VALUE - 1, largest)).isEqualTo(largest);
+        assertThat(GzipBodies.capacity(largest, largest)).isEqualTo(largest);
+        assertThat(GzipBodies.capacity(largest - 1, largest)).isEqualTo(largest - 1);
+        assertThat(GzipBodies.capacity(1 << 20, largest)).isEqualTo(1 << 20);
+        assertThat(GzipBodies.capacity(1, largest)).isEqualTo(1);
+        assertThat(GzipBodies.capacity(0, largest)).isZero();
+    }
+
+    @Test
+    void theBufferGrowsByDoublingFromAStepAndNeverBeyondItsCapacity() {
+        var largest = GzipBodies.LARGEST;
+        assertThat(GzipBodies.grown(0, largest)).as("the first buffer").isEqualTo(8192);
+        assertThat(GzipBodies.grown(0, 100)).as("no more than the capacity").isEqualTo(100);
+        assertThat(GzipBodies.grown(0, 1)).isEqualTo(1);
+        assertThat(GzipBodies.grown(0, 0)).isZero();
+        assertThat(GzipBodies.grown(100, 1 << 20)).as("from at least a step").isEqualTo(8192);
+        assertThat(GzipBodies.grown(8192, 1 << 20)).isEqualTo(16_384);
+        assertThat(GzipBodies.grown(5000, 6000))
+                .as("the doubling is cut at the capacity")
+                .isEqualTo(6000);
+        assertThat(GzipBodies.grown(3000, 6000)).as("exactly the capacity").isEqualTo(6000);
+        assertThat(GzipBodies.grown(1 << 29, largest)).isEqualTo(1 << 30);
+        assertThat(GzipBodies.grown(1 << 30, largest))
+                .as("doubled it is 2^31, which an int cannot hold")
+                .isEqualTo(largest);
+        assertThat(GzipBodies.grown(largest / 2 + 1, largest)).isEqualTo(largest);
+        assertThat(GzipBodies.grown(largest - 1, largest)).isEqualTo(largest);
+        assertThat(GzipBodies.grown(largest, largest)).isEqualTo(largest);
+
+        for (var capacity : new int[] {0, 1, 8191, 8192, 8193, 100_000, 1 << 30, largest - 1, largest}) {
+            var size = GzipBodies.grown(0, capacity);
+            var steps = 0;
+            while (size < capacity) {
+                var next = GzipBodies.grown(size, capacity);
+                assertThat(next).as("from %d, capacity %d", size, capacity).isGreaterThan(size);
+                size = next;
+                steps++;
+            }
+            assertThat(size).as("capacity %d, after %d steps", capacity, steps).isEqualTo(capacity);
+            assertThat(steps).isLessThan(32);
+        }
+    }
+
+    @Test
+    void aBodyThatDecodesToMoreThanFitsInOneArrayIsRefusedAndOneThatFitsIsDecoded()
+            throws IOException, GzipBodies.Refused {
+        // the largest array shrunk to 100 bytes, with the maximum message size the largest there is
+        var largest = 100;
+        var written = new AtomicLong(-1);
+
+        assertThat(GzipBodies.decode(gzip(new byte[100]), Integer.MAX_VALUE, largest, inflater -> {}))
+                .as("as long as the largest array")
+                .hasSize(100);
+        assertThat(GzipBodies.decode(gzip(new byte[99]), Integer.MAX_VALUE, largest, inflater -> {}))
+                .hasSize(99);
+        var over = gzip(new byte[100_000]);
+        assertThatThrownBy(() -> GzipBodies.decode(
+                        over, Integer.MAX_VALUE, largest, inflater -> written.set(inflater.getBytesWritten())))
+                .isInstanceOf(GzipBodies.Refused.class)
+                .hasMessage("a gzip body that decodes to more than fits in one array of this JVM");
+        assertThat(written.get()).as("one byte over what fits").isEqualTo(101);
+    }
+
+    @Test
+    void theLargestMaximumMessageSizeDecodesABodyOfAnySizeThatFits() throws IOException, GzipBodies.Refused {
+        var plain = new byte[300_000];
+        new Random(3).nextBytes(plain);
+
+        assertThat(GzipBodies.decode(gzip(plain), Integer.MAX_VALUE)).isEqualTo(plain);
+        assertThat(GzipBodies.decode(gzip(ALIVE), Integer.MAX_VALUE)).isEqualTo(ALIVE);
+        assertThat(GzipBodies.decode(gzip(new byte[0]), Integer.MAX_VALUE)).isEmpty();
     }
 
     @Test
@@ -283,6 +401,45 @@ class GzipBodiesTest {
         assertThatThrownBy(() -> GzipBodies.decode(invalid, plain.length, seen::set))
                 .isInstanceOf(GzipBodies.Refused.class);
         assertEnded(seen.getAndSet(null), "invalid data");
+    }
+
+    /** What the decoder ends with, or an error when it does not end: it runs on a daemon thread of its own. */
+    private static GzipBodies.Refused refusedWithin(byte[] body) {
+        var end = endsWithin(Duration.ofSeconds(5), () -> GzipBodies.decode(body, 1 << 20));
+        assertThat(end).isInstanceOf(GzipBodies.Refused.class);
+        return (GzipBodies.Refused) requireNonNull(end);
+    }
+
+    /**
+     * Runs the work on a daemon thread and fails if it has not ended by the deadline. A decoder that
+     * loops does not check for an interrupt, so the thread is left behind; being a daemon, it does not
+     * hold the JVM. What the work threw, an error included, is the result.
+     */
+    private static @Nullable Throwable endsWithin(Duration deadline, Callable<?> work) {
+        var thrown = new AtomicReference<@Nullable Throwable>();
+        var ended = new CountDownLatch(1);
+        var thread = new Thread(
+                () -> {
+                    try {
+                        work.call();
+                    } catch (Throwable t) {
+                        thrown.set(t);
+                    } finally {
+                        ended.countDown();
+                    }
+                },
+                "gzip-decoder-under-test");
+        thread.setDaemon(true);
+        thread.start();
+        try {
+            if (!ended.await(deadline.toMillis(), TimeUnit.MILLISECONDS)) {
+                throw new AssertionError("the decoder had not ended after " + deadline);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted", e);
+        }
+        return thrown.get();
     }
 
     /** An ended inflater refuses every call: the JDK throws an IllegalStateException. */
