@@ -89,9 +89,11 @@ import org.slf4j.LoggerFactory;
  *
  * <p>The reset drops what the session's queue holds, and a recovery repeats it only from the
  * producer's stateful recovery window on. A session whose checkpoint of an enabled producer it
- * receives, one the net could ask for now or not, lies before where that request would start - it
- * has lagged longer than the window - is not reset: it is lagging instead, with nothing asked,
- * and stops lagging when it is on time again. The start is moved on by a margin of ten minutes, at
+ * receives lies before where that request would start - it has lagged longer than the window - is
+ * not reset: it is lagging instead, with nothing asked, and stops lagging when it is on time
+ * again. That is decided where the net would ask, so once every producer of the session can be
+ * asked for now: while one holds the net back it waits, as above, and the session is not reported
+ * lagging for the window either. The start is moved on by a margin of ten minutes, at
  * most half the window, for the time from the acceptance to the recovery asked into the new queue.
  * The same is checked when the last recovery is accepted, and a reset the window has overtaken is
  * cancelled like a refused request. A reset is not made once the feed is {@link #closing}, nor

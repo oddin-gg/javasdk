@@ -975,7 +975,8 @@ and REST workers post facts to it; it decides and posts work out.
     that fails ends the reset before it is made, so the second request after the reset needs no
     check of its own. An enabled producer that is silent, in backoff, capped, mid-recovery or
     with a gap open therefore holds the net back for every session that receives it; a session that stays
-    behind meanwhile is not reset, and lags once it is past the window below. Limits of the
+    behind meanwhile is not reset, and is not reported lagging either, however far behind it is:
+    the window check below is made where the net would ask, so once nothing holds it back. Limits of the
     net: after a producer's clock stepped back and has passed the checkpoint again, messages
     stamped in between may still be queued, and a recovery from the checkpoint does not repeat
     them, with a reset or without one; the feed is trusted, so an alive's or a message's
@@ -993,13 +994,15 @@ and REST workers post facts to it; it decides and posts work out.
     the AMQP layer to replace the session's channel. A rejected or failed request means
     no reset. Whichever recovery of the net's ends before the reset is made cancels it: a
     refusal or a timeout counts (`resetRequestsFailed`) and raises `onSafetyNetEvent`, with the
-    net's backoff; a recovery given up (a producer's gap, an unsubscribed alive, silence) or
-    completed cancels it with the backoff too, but counts nothing and raises no event; so does a
-    feed that has begun to close, since a reset at shutdown drops what the shutdown is about to
-    settle, with no event either. A producer the net asked a recovery of that is disabled before
+    net's backoff; a recovery given up (an unsubscribed alive after its acceptance, silence) or
+    completed, and the session's own `snapshot_complete` of one of them, cancel it with the backoff
+    too, but count nothing and raise no event; so does a feed that has begun to close - the net
+    starts none then, and one waiting for its last acceptance is cancelled there - since a reset at
+    shutdown drops what the shutdown is about to settle, with no event either. A producer the net asked a recovery of that is disabled before
     the reset is made - its recovery accepted or not, and whether the tick or the API's answer
     comes first - cancels it, counts and raises the event. Each check of the last acceptance
-    below that cancels counts and raises the event with its own reason. A lost connection cancels the reset too, and so does a
+    below that cancels, the feed's closing apart, counts, raises the event with its own reason and
+    starts the net's backoff. A lost connection cancels the reset too, and so does a
     session's lost channel, that of any session that shares an enabled producer with it, whether or
     not that session had seen the recovery's `snapshot_complete`: none starts a backoff, as the loss
     says nothing against the net. The last acceptance looks at the state again: each enabled
@@ -1398,7 +1401,7 @@ done); what stays out on purpose is named where it stays out.
 - Events on the global listener, all as `default` methods: connection state changes
   (`onConnectionStateChange`), health events (`onHealthEvent`), listener and pipeline
   exceptions (`onCallbackFailure`), fatal errors (`onFatalError`), the safety net's resets
-  and refused requests (`onSafetyNetEvent`), sessions lagging and catching up
+  and the resets it did not make (`onSafetyNetEvent`), sessions lagging and catching up
   (`onSessionLagChange`), API call events with method, URL, status and latency
   (`onApiCall`), and every change of a producer's status with the cause named
   (`onProducerCauseChange`, `ProducerStatusCause`), a change of the cause alone included.

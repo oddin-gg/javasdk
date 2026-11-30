@@ -82,7 +82,7 @@ Events go through a slot per part in the events thread's queue, so behind a slow
 change replaces one still queued, with the state the client heard last as its previous.
 
 Related events: `onSessionLagChange` (a session fell behind with the safety net's resets spent, or so far
-that a reset would drop what no recovery repeats, or caught up), `onSafetyNetEvent` (a reset made, or a recovery request the API refused),
+that a reset would drop what no recovery repeats, or caught up), `onSafetyNetEvent` (a reset made, or not made after the net asked for recoveries, with the reason),
 `onConnectionStateChange` (`CONNECTING`, `UP`, `DOWN`, `RECOVERING`), `onFatalError` (a token the
 API refuses, a login or virtual host the broker keeps refusing), `onCallbackFailure` and
 `onProducerCauseChange` (the producer's status with its cause).
@@ -96,11 +96,11 @@ so that the recovery after the reset follows at once. Until then it waits, with 
 tries again at a later stale message. An enabled producer that is silent, in backoff after failed recoveries, capped,
 in the middle of a recovery, or with a gap open (its own recovery goes first) therefore holds the net back for every session that receives it, and a session that stays
 behind meanwhile is not reset. A session whose messages reach back past a producer's stateful recovery window, less a
-margin, is not reset either: it lags (`onSessionLagChange`), because no recovery would repeat what the reset drops. If a
+margin, is not reset either, once nothing holds the net back: it lags (`onSessionLagChange`), because no recovery would repeat what the reset drops. If a
 recovery the net asked for fails, ends or is given up before the reset is made, the reset is cancelled (a refusal or a
 timeout raises `onSafetyNetEvent` and makes the net wait a minute or more; a lost connection or channel does not).
 The last acceptance checks again that every producer can still be asked for a recovery after the reset: one that went silent
-meanwhile, or is in its retry backoff, cancels the reset. A checkpoint after the producer's own clock - the clock stepped back -
+meanwhile, or is in its retry backoff, cancels the reset, with `onSafetyNetEvent` naming the check and the same wait. A checkpoint after the producer's own clock - the clock stepped back -
 holds the net back until the clock has caught up.
 
 ### Thresholds
