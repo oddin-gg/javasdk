@@ -225,4 +225,48 @@ class MarketFactorySpecifiersTest {
         assertEquals(listOf(Level.WARN, Level.DEBUG), logged().map { it.level })
         assertTrue(logged()[1].formattedMessage.contains("call 2 "))
     }
+
+    // the quoted preview of the first malformed fragment in the last logged line
+    private fun lastPreview(): String {
+        val message = logged().last().formattedMessage
+        return message.substringAfter("first \"").substringBeforeLast("\" (call ")
+    }
+
+    @Test
+    fun theDebugPathLogsOnlyTheBoundedAndSanitizedPreview() {
+        build("a=1|junk", factory())
+        build("a=1|\r\n\u2028\u2029" + "z".repeat(100) + "|b=2", factory())
+
+        val debug = logged()[1]
+        assertEquals(Level.DEBUG, debug.level)
+        assertTrue(debug.formattedMessage, debug.formattedMessage.length < 1024)
+        assertEquals("????" + "z".repeat(60) + "...", lastPreview())
+        assertFalse(debug.formattedMessage.any { Character.isISOControl(it) || it == '\u2028' || it == '\u2029' })
+    }
+
+    @Test
+    fun aCutNeverLeavesHalfOfASurrogatePair() {
+        build("a=1|" + "x".repeat(63) + "\uD83D\uDE00" + "y", factory())
+
+        val preview = lastPreview()
+        assertEquals("x".repeat(63) + "...", preview)
+        assertFalse(preview.any { Character.isSurrogate(it) })
+    }
+
+    @Test
+    fun aFragmentOfExactlyTheLimitIsNotCut() {
+        build("a=1|" + "x".repeat(64), factory())
+        assertEquals("x".repeat(64), lastPreview())
+
+        build("a=1|" + "x".repeat(65), factory())
+        assertEquals("x".repeat(64) + "...", lastPreview())
+    }
+
+    @Test
+    fun theReportCountsEveryMalformedFragmentAndPreviewsTheFirst() {
+        build("a=1|first|bad=two=equals|", factory())
+
+        val message = warnings().single().formattedMessage
+        assertTrue(message, message.contains("3 malformed fragment(s), first \"first\" ("))
+    }
 }
