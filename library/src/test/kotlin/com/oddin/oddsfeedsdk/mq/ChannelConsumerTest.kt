@@ -458,6 +458,22 @@ class ChannelConsumerTest {
     }
 
     @Test
+    fun aRoutingKeyThatCouldBreakALogLineIsWrittenOnOneLineWhenTheUnparsableMessageCannotBePublishedToo() {
+        openConsumer(
+            mockk {
+                every { buildUnparsableMessage<SportEvent>(any()) } throws
+                    IllegalArgumentException("Required value was null.")
+            }
+        )
+
+        deliver("a\r\nb\u2028c\u2029d\u0000e", "this is not xml".toByteArray())
+
+        val warning = appender.list.filter { it.level == Level.WARN }.single()
+        assertEquals("Failed to publish unparsable message from a??b?c?d?e", warning.formattedMessage)
+        assertTrue(published.isEmpty())
+    }
+
+    @Test
     fun aLongRoutingKeyIsCutInTheGzipWarningAndInTheEmptyBodyWarning() {
         val long = "a".repeat(300)
         openWithUnparsableCapture()
