@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.oddin.oddsfeed.fakes.FakeFeed;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
+import com.oddin.oddsfeedsdk.LogCapture;
 import com.oddin.oddsfeedsdk.OddsFeedSession;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.EventStatus;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.Match;
@@ -933,6 +934,35 @@ class SessionDispatcherTest {
         assertThat(unparsable.getRawMessage()).isNull();
         assertThat(dispatcher.oversized()).isEqualTo(1);
         assertThat(transport.acked).hasSize(1);
+    }
+
+    @Test
+    void aGzipBodyThatCouldNotBeDecodedIsUnparsableWithoutItsBytesAndNotCountedAsOversized()
+            throws InterruptedException {
+        var reason = "a gzip body that cannot be decoded: EOFException: Unexpected end of ZLIB input stream";
+        var key = "hi.-.live.odds_change.-.od:match.198314.-";
+        try (var log = LogCapture.of(SessionDispatcher.class)) {
+            SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+            dispatcher.handle(new RawDelivery(null, 40, key, ++tag, 0, Instant.ofEpochMilli(1), 1, null, reason));
+
+            UnparsableMessage<?> unparsable = requireNonNull(listener.unparsable.poll());
+            assertThat(unparsable.getEvent().getId()).isEqualTo(MATCH);
+            assertThat(unparsable.getRawMessage()).isNull();
+            CallbackFailure failure = failures.next();
+            assertThat(failure.callback()).isEqualTo("decode");
+            assertThat(failure.clientCode()).isFalse();
+            assertThat(failure.exception()).hasMessage(reason + ", on " + key);
+            assertThat(dispatcher.unparsable()).isEqualTo(1);
+            assertThat(dispatcher.oversized()).isZero();
+            assertThat(transport.acked).hasSize(1);
+            assertThat(facts.facts).isEmpty();
+            assertThat(log.lines())
+                    .as("at the level of any other unparsable message")
+                    .singleElement()
+                    .asString()
+                    .startsWith("WARN The decode of a message failed;");
+            assertThat(log.stacks().getFirst()).contains(reason);
+        }
     }
 
     @Test

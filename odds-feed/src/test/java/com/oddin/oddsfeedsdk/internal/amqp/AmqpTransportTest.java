@@ -1,5 +1,6 @@
 package com.oddin.oddsfeedsdk.internal.amqp;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -12,6 +13,8 @@ import com.oddin.oddsfeedsdk.internal.SdkVersion;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.rabbitmq.client.Connection;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -20,6 +23,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -30,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.zip.GZIPOutputStream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import org.jspecify.annotations.Nullable;
@@ -37,6 +42,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The transport against a real broker: delivery, bounds, channel replacement and reconnection. */
 class AmqpTransportTest {
@@ -198,6 +205,147 @@ class AmqpTransportTest {
         assertThat(oversized.size()).isEqualTo(size);
         assertThat(feed().publishAsIs(alive)).isTrue();
         assertThat(nextAlive(2).oversized()).as("and the consumer goes on").isTrue();
+    }
+
+    @Test
+    void aGzipBodyArrivesDecodedLikeItsPlainTwin() throws Exception {
+        var message = Fixtures.read(ODDS_CHANGE);
+        var plain = message.getBytes(UTF_8);
+        var key = FakeFeed.routingKey(message);
+        var transport = transport(settings(10, 1 << 20), false);
+        var session = transport.addSession(allKeys());
+        transport.open();
+
+        assertThat(feed().publishAsIs(message)).isTrue();
+        var twin = next(session);
+        assertThat(feed().publish(key, gzip(plain), "gzip")).isTrue();
+        var decoded = next(session);
+
+        assertThat(decoded.body()).as("the decoded bytes").isEqualTo(plain).isEqualTo(twin.body());
+        assertThat(decoded.size()).isEqualTo(plain.length).isEqualTo(twin.size());
+        assertThat(decoded.refusal()).isNull();
+        assertThat(decoded.routingKey()).isEqualTo(twin.routingKey());
+        assertThat(decoded.sentAt()).as("its AMQP timestamp is kept").isNotNull();
+        session.ack(twin);
+        session.ack(decoded);
+        assertThat(feed().unacknowledged())
+                .as("acknowledged like the plain one")
+                .isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"GZIP", " gzip ", "Gzip", "\tgzip"})
+    void theGzipContentEncodingIsComparedWithoutCaseAndSpaces(String contentEncoding) throws Exception {
+        var message = Fixtures.read(ODDS_CHANGE);
+        var transport = transport(settings(10, 1 << 20), false);
+        var session = transport.addSession(allKeys());
+        transport.open();
+
+        assertThat(feed().publish(FakeFeed.routingKey(message), gzip(message.getBytes(UTF_8)), contentEncoding))
+                .isTrue();
+        assertThat(next(session).body()).isEqualTo(message.getBytes(UTF_8));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deflate", "br", "identity", "gzip, br"})
+    void anotherContentEncodingIsThePlainBodyHandedOnAsItIs(String contentEncoding) throws Exception {
+        var compressed = gzip(Fixtures.read(ODDS_CHANGE).getBytes(UTF_8));
+        var transport = transport(settings(10, 1 << 20), false);
+        var session = transport.addSession(allKeys());
+        transport.open();
+
+        assertThat(feed().publish(FakeFeed.routingKey(Fixtures.read(ODDS_CHANGE)), compressed, contentEncoding))
+                .isTrue();
+        var delivery = next(session);
+        assertThat(delivery.body()).as("not decoded").isEqualTo(compressed);
+        assertThat(delivery.size()).isEqualTo(compressed.length);
+        assertThat(delivery.refusal()).isNull();
+    }
+
+    @Test
+    void aTruncatedGzipBodyArrivesWithoutABodyAndWithItsReason() throws Exception {
+        var message = Fixtures.read(ODDS_CHANGE);
+        var compressed = gzip(message.getBytes(UTF_8));
+        var truncated = Arrays.copyOf(compressed, compressed.length / 2);
+        var transport = transport(settings(10, 1 << 20), false);
+        var session = transport.addSession(allKeys());
+        transport.open();
+
+        assertThat(feed().publish(FakeFeed.routingKey(message), truncated, "gzip"))
+                .isTrue();
+        var delivery = next(session);
+        assertThat(delivery.body()).isNull();
+        assertThat(delivery.oversized()).as("it was not too large").isFalse();
+        assertThat(delivery.refusal()).startsWith("a gzip body that cannot be decoded");
+        assertThat(delivery.size()).isEqualTo(truncated.length);
+        session.ack(delivery);
+
+        assertThat(feed().publish(FakeFeed.routingKey(message), compressed, "gzip"))
+                .isTrue();
+        assertThat(next(session).body()).as("and the consumer goes on").isEqualTo(message.getBytes(UTF_8));
+    }
+
+    @Test
+    void aGzipBodyThatDecodesToMoreThanTheMaximumSizeArrivesWithoutABodyAndAtTheMaximumItDecodes() throws Exception {
+        var message = Fixtures.read(ODDS_CHANGE);
+        var plain = message.getBytes(UTF_8);
+        var compressed = gzip(plain);
+        assertThat(compressed.length)
+                .as("small enough to pass the check of the body as it arrives")
+                .isLessThan(plain.length - 1);
+        var key = FakeFeed.routingKey(message);
+
+        var over = transport(settings(10, plain.length - 1), false);
+        var overSession = over.addSession(allKeys());
+        over.open();
+        assertThat(feed().publish(key, compressed, "gzip")).isTrue();
+        var refused = next(overSession);
+        assertThat(refused.body()).as("one byte over").isNull();
+        assertThat(refused.oversized()).isFalse();
+        assertThat(refused.refusal()).contains("more than the maximum message size of " + (plain.length - 1));
+        assertThat(refused.refusal()).as("never the body").doesNotContain("odds_change");
+        over.close();
+
+        var at = transport(settings(10, plain.length), false);
+        var atSession = at.addSession(allKeys());
+        at.open();
+        assertThat(feed().publish(key, compressed, "gzip")).isTrue();
+        assertThat(next(atSession).body()).as("exactly the maximum").isEqualTo(plain);
+    }
+
+    @Test
+    void aGzipBodyOverTheMaximumSizeAsItArrivesIsRefusedBeforeItIsDecoded() throws Exception {
+        var message = Fixtures.read(ODDS_CHANGE);
+        var compressed = gzip(message.getBytes(UTF_8));
+        var transport = transport(settings(10, compressed.length - 1), false);
+        var session = transport.addSession(allKeys());
+        transport.open();
+
+        assertThat(feed().publish(FakeFeed.routingKey(message), compressed, "gzip"))
+                .isTrue();
+        var delivery = next(session);
+        assertThat(delivery.oversized())
+                .as("counted as an oversized body, not decoded")
+                .isTrue();
+        assertThat(delivery.refusal()).isNull();
+        assertThat(delivery.size()).isEqualTo(compressed.length);
+    }
+
+    @Test
+    void theSdksAliveConsumerGetsAGzipBodyDecoded() throws Exception {
+        var alive = Fixtures.read("feed/alive/alive.xml");
+        var plain = alive.getBytes(UTF_8);
+        // a body this small is longer gzipped: the limit has room for both
+        var transport = transport(settings(10, gzip(plain).length + plain.length), true);
+        transport.addSession(List.of("nothing.for.this.session"));
+        transport.open();
+
+        assertThat(feed().publish(FakeFeed.routingKey(alive), gzip(plain), "gzip"))
+                .isTrue();
+        assertThat(nextAlive(0).body()).isEqualTo(plain);
+        assertThat(feed().publish(FakeFeed.routingKey(alive), gzip(plain), "gzip"))
+                .isTrue();
+        assertThat(nextAlive(1).body()).isEqualTo(plain);
     }
 
     @Test
@@ -1742,6 +1890,14 @@ class AmqpTransportTest {
             Thread.sleep(20);
         }
         assertThat(session.queue().size()).isEqualTo(size);
+    }
+
+    private static byte[] gzip(byte[] plain) throws IOException {
+        var out = new ByteArrayOutputStream();
+        try (var gzip = new GZIPOutputStream(out)) {
+            gzip.write(plain);
+        }
+        return out.toByteArray();
     }
 
     private static FakeFeed feed() {

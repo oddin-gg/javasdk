@@ -360,11 +360,17 @@ public final class SessionDispatcher implements AutoCloseable {
         RoutingKeyInfo route = Routes.parse(delivery.routingKey());
         byte[] body = delivery.body();
         if (body == null) {
-            oversized.incrementAndGet();
+            var refusal = delivery.refusal();
+            if (refusal == null) {
+                oversized.incrementAndGet();
+            }
             sdkFailed(
                     "decode",
-                    new IllegalArgumentException("a message of " + delivery.size()
-                            + " bytes, over the maximum message size, on " + route.getFullRoutingKey()));
+                    new IllegalArgumentException(
+                            refusal == null
+                                    ? "a message of " + delivery.size() + " bytes, over the maximum message size, on "
+                                            + route.getFullRoutingKey()
+                                    : refusal + ", on " + route.getFullRoutingKey()));
             unparsable(route, null, delivery);
             return;
         }
