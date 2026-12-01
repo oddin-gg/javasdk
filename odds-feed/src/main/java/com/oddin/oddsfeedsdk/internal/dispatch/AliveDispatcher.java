@@ -1,5 +1,7 @@
 package com.oddin.oddsfeedsdk.internal.dispatch;
 
+import static java.util.Objects.requireNonNull;
+
 import com.oddin.oddsfeedsdk.internal.Joins;
 import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
@@ -206,11 +208,12 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
     private void handle(RawDelivery delivery) {
         byte[] body = delivery.body();
         if (body == null) {
-            var refusal = delivery.refusal();
             unreadable(
                     delivery,
                     new IllegalArgumentException(
-                            refusal == null ? delivery.size() + " bytes, over the maximum message size" : refusal));
+                            delivery.oversized()
+                                    ? delivery.size() + " bytes, over the maximum message size"
+                                    : requireNonNull(delivery.refusal())));
             return;
         }
         UnparsedMessage message;

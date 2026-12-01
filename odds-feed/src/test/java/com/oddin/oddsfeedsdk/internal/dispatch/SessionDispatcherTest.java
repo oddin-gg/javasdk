@@ -967,6 +967,26 @@ class SessionDispatcherTest {
     }
 
     @Test
+    void theRoutingKeyInTheTextOfADeliveryWithoutABodyIsOneLineAndCut() throws InterruptedException {
+        var key = "hi.-.live.odds_change.-.od:match.198314.-";
+        var hostile = key + "\r\nERROR forged\u2028line\u0000" + "x".repeat(300);
+        var reason = GzipRefusals.ofATruncatedBody();
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+
+        dispatcher.handle(new RawDelivery(null, 2 << 20, hostile, ++tag, 0, Instant.ofEpochMilli(1), 1, null));
+        var tooLarge = failures.next().exception().getMessage();
+        dispatcher.handle(new RawDelivery(null, 40, hostile, ++tag, 0, Instant.ofEpochMilli(1), 1, null, reason));
+        var refused = failures.next().exception().getMessage();
+
+        var line = "??ERROR forged?line?";
+        var shown = key + line + "x".repeat(100 - key.length() - line.length()) + "...";
+        assertThat(tooLarge)
+                .isEqualTo("a message of " + (2 << 20) + " bytes, over the maximum message size, on " + shown);
+        assertThat(refused).isEqualTo(reason + ", on " + shown);
+        assertThat(dispatcher.oversized()).isEqualTo(1);
+    }
+
+    @Test
     void anUnparsableMessageWhoseRoutingKeyNamesNoEventIsAcknowledgedOnly() {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         dispatcher.handle(delivery("<alive".getBytes(StandardCharsets.UTF_8), "-.-.-.alive.-.-.-.-"));

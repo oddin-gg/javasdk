@@ -1,5 +1,7 @@
 package com.oddin.oddsfeedsdk.internal.dispatch;
 
+import static java.util.Objects.requireNonNull;
+
 import com.oddin.oddsfeedsdk.OddsFeedSession;
 import com.oddin.oddsfeedsdk.api.entities.Producer;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent;
@@ -103,6 +105,8 @@ public final class SessionDispatcher implements AutoCloseable {
     private static final Duration POLL = Duration.ofSeconds(1);
     /** How long close() waits for a callback to end; a feed closing gives every session one deadline instead. */
     private static final Duration CLOSE_WAIT = Duration.ofSeconds(5);
+    /** How much of a routing key a failure's text shows; the broker allows 255 bytes of it. */
+    private static final int ROUTING_KEY_SHOWN = 100;
 
     private final int id;
     private final OddsFeedSession session;
@@ -360,17 +364,10 @@ public final class SessionDispatcher implements AutoCloseable {
         RoutingKeyInfo route = Routes.parse(delivery.routingKey());
         byte[] body = delivery.body();
         if (body == null) {
-            var refusal = delivery.refusal();
-            if (refusal == null) {
+            if (delivery.oversized()) {
                 oversized.incrementAndGet();
             }
-            sdkFailed(
-                    "decode",
-                    new IllegalArgumentException(
-                            refusal == null
-                                    ? "a message of " + delivery.size() + " bytes, over the maximum message size, on "
-                                            + route.getFullRoutingKey()
-                                    : refusal + ", on " + route.getFullRoutingKey()));
+            sdkFailed("decode", new IllegalArgumentException(noBody(delivery, route)));
             unparsable(route, null, delivery);
             return;
         }
@@ -560,6 +557,28 @@ public final class SessionDispatcher implements AutoCloseable {
         rawClient("onRawFeedMessageReceived", () -> ext.onRawFeedMessageReceived(message, interest, route, received));
         MessageTimestamp bytes = timestamp(message.getTimestamp(), delivery);
         rawClient("onRawFeedMessageBytes", () -> ext.onRawFeedMessageBytes(body, interest, route, bytes));
+    }
+
+    /**
+     * Why a delivery has no body, and on which routing key, in one line: the key is the broker's, so its
+     * control characters are replaced and it is cut at {@link #ROUTING_KEY_SHOWN} characters.
+     */
+    private static String noBody(RawDelivery delivery, RoutingKeyInfo route) {
+        var why = delivery.oversized()
+                ? "a message of " + delivery.size() + " bytes, over the maximum message size"
+                : requireNonNull(delivery.refusal());
+        var key = route.getFullRoutingKey();
+        var shown = new StringBuilder();
+        key.codePoints().limit(ROUTING_KEY_SHOWN).forEach(c -> shown.appendCodePoint(lineBreaking(c) ? '?' : c));
+        var cut = key.codePointCount(0, key.length()) > ROUTING_KEY_SHOWN;
+        return why + ", on " + shown + (cut ? "..." : "");
+    }
+
+    /** Whether the character ends a line or is a control one: either lets a text pose as a line of its own. */
+    private static boolean lineBreaking(int codePoint) {
+        return Character.isISOControl(codePoint)
+                || Character.getType(codePoint) == Character.LINE_SEPARATOR
+                || Character.getType(codePoint) == Character.PARAGRAPH_SEPARATOR;
     }
 
     /** A message that could not be read, for the event its routing key names, if it names one. */
