@@ -748,7 +748,12 @@ and REST workers post facts to it; it decides and posts work out.
   still takes the point back, and so does one whose post was under way as the close came,
   which the actor waits for. Facts it has no time for take each point back to the
   producer's last subscribed alive, where such an alive's gap would start, or to a full
-  snapshot without one. A close that comes before the actor's thread has run handles
+  snapshot without one. A session's discard of a recovery's messages (below) told once the
+  feed is closing takes the point back to where that recovery's messages began, whether the
+  actor handles it after the session has closed - the façade closes the sessions before their
+  dispatchers are done - or has no time for it, queued or with its post under way; one a
+  dispatcher has not posted when the actor closes, after a client's callback overran the
+  shutdown deadline, is not seen. A close that comes before the actor's thread has run handles
   nothing, so nothing is published after it returns. The resume point is not
   clamped: passed back after a downtime longer than the stateful recovery window, the
   setter throws `IllegalArgumentException`, as in 0.0.x, and the getter's documentation

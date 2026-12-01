@@ -141,7 +141,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * same one again meanwhile would change nothing, and is not queued twice.
      */
     private final Set<Fact.SnapshotComplete> completesQueued = ConcurrentHashMap.newKeySet();
-    /** The discards queued and not handled yet, so a request's discard is queued once per session. */
+    /**
+     * The discards queued, or with their post under way, and not handled yet, so a request's discard is queued once
+     * per session, and those the closing actor has no time for still take the points back.
+     */
     private final Set<Fact.RecoveryDiscarded> discardsQueued = ConcurrentHashMap.newKeySet();
     /** How many ended ids {@link #issued} keeps. */
     private final int issuedKept;
@@ -685,6 +688,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 // never after
                 machine.closing();
                 if (!finishEssential()) {
+                    // a discard left, queued or with its post under way, takes the point back to where its
+                    // recovery began
+                    for (Fact.RecoveryDiscarded discard : discardsQueued) {
+                        machine.discardedAtClose(discard.producerId(), discard.requestId());
+                    }
                     machine.unhandledAtClose();
                 }
             }

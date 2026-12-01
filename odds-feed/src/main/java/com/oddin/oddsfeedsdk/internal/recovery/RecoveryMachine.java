@@ -351,10 +351,11 @@ final class RecoveryMachine {
      * The actor closed with facts still queued, not handled: each published resume point goes back
      * to its producer's last subscribed alive, or to 0, a full snapshot, without one. Of those facts
      * only an unsubscribed alive could have taken a point further back, with the gap it opens from
-     * that alive - or, with none, from a time only the fact has. A session opened among them starts
-     * from the point there is or that alive, a lost queue from a checkpoint; the rest move nothing
-     * back. So the point is never ahead of what a fact left could have needed; and it only goes
-     * back, as every point does once the feed is closing.
+     * that alive - or, with none, from a time only the fact has - and a discard of a recovery's
+     * messages, which the actor hands to {@link #discardedAtClose} before this. A session opened
+     * among them starts from the point there is or that alive, a lost queue from a checkpoint; the
+     * rest move nothing back. So the point is never ahead of what a fact left could have needed; and
+     * it only goes back, as every point does once the feed is closing.
      */
     void unhandledAtClose() {
         for (Track track : tracks.values()) {
@@ -915,12 +916,19 @@ final class RecoveryMachine {
      * against it. A request that ended without completing is asked for again anyway, as is a request that is
      * neither. A session that is being reset is told the same: the gap its reset leaves starts at its checkpoint,
      * which may be past where the discarded recovery began, and the recoveries the reset gives up are only those
-     * still in flight.
+     * still in flight. Once the feed is closing, see {@link #discardedAtClose}.
      */
     void recoveryDiscarded(int id, long producerId, long requestId) {
         Track track = known(producerId);
+        if (track == null || requestId == 0) {
+            return;
+        }
+        if (closing) {
+            // the feed closes its sessions before their dispatchers are done: this one may have closed already
+            discardedAtClose(track, requestId);
+        }
         SessionState session = sessions.get(id);
-        if (track == null || session == null || requestId == 0 || !session.lanes.containsKey(producerId)) {
+        if (session == null || !session.lanes.containsKey(producerId)) {
             return;
         }
         Active active = track.active;
@@ -950,6 +958,41 @@ final class RecoveryMachine {
             downWhileDropped(track);
             maybeRequest(track, mono());
         }
+    }
+
+    /**
+     * A session discarded a message of the recovery, or its snapshot complete, once the feed is closing: the
+     * published resume point goes back to where the recovery's messages began, if it is past that, whether the
+     * session has closed since and whether the actor handled the discard or closed with it still queued. So the
+     * point a client persists at shutdown never passes what a session did not get. Which session it was, and
+     * whether it had the marker already, are not looked at: the point only goes back, and the cost is at most a
+     * larger recovery at the next start. A request neither in flight nor among the producer's last completed ones
+     * needs nothing: the gaps of one that ended without completing are still open.
+     */
+    void discardedAtClose(long producerId, long requestId) {
+        Track track = tracks.get(producerId);
+        if (track != null) {
+            discardedAtClose(track, requestId);
+        }
+    }
+
+    private void discardedAtClose(Track track, long requestId) {
+        Active active = track.active;
+        Finished finished = finished(track, requestId);
+        long from = active != null && active.requestId == requestId
+                ? recoveryStart(track, active)
+                : finished != null ? finished.from() : NO_POINT;
+        // NO_POINT is below any point: one never published stays so
+        if (!started || from == NO_POINT || from >= track.published) {
+            return;
+        }
+        LOG.info(
+                "Recovery {} of producer {} was discarded as the feed closed: the producer resumes from {}",
+                requestId,
+                track.id,
+                from == 0 ? "a full snapshot" : Instant.ofEpochMilli(from));
+        track.published = from;
+        producers.setResumePoint(track.id, from);
     }
 
     /**
