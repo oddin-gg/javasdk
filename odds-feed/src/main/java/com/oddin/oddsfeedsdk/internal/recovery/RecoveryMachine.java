@@ -46,9 +46,10 @@ import org.slf4j.LoggerFactory;
  * gap in every session from its last subscribed alive, which says everything before it was sent;
  * the queues still hold whatever they had. A recovery starts from the oldest open gap. Snapshot messages never move a checkpoint, and a gap keeps its start until a
  * recovery that covers it completes, so asking again starts from the same point as the first time.
- * The oldest of the open gaps' starts and the sessions' checkpoints is the producer's resume point:
- * where a client that restarts resumes to miss nothing, published through {@link
- * #publishResumePoints}.
+ * The oldest of the open gaps' starts and the sessions' checkpoints - or, for a session that does
+ * not see a recovery's snapshot complete, that recovery's start while its queue may still hold it -
+ * is the producer's resume point: where a client that restarts resumes to miss nothing, published
+ * through {@link #publishResumePoints}.
  *
  * <p><b>Recoveries.</b> A producer has at most one recovery in flight; whatever happens meanwhile
  * joins it. A recovery covers the gaps open when it was asked for. It completes once every session
@@ -603,11 +604,7 @@ final class RecoveryMachine {
      * for nothing the gap does not already ask for.
      */
     private long lostFrom(Track track, SessionState session, Lane lane) {
-        long from = lane.checkpoint;
-        Owed owed = lane.owed;
-        if (owed != null && lane.checkpoint < owed.until()) {
-            from = Math.min(from, owed.from());
-        }
+        long from = heldFrom(lane);
         int id = session.info.id();
         Active active = track.active;
         // the gap asks again for what these recoveries sent: a discard of them told later tells nothing new
@@ -621,6 +618,19 @@ final class RecoveryMachine {
             }
         }
         return from;
+    }
+
+    /**
+     * Where what the lane's queue may still hold begins: at its checkpoint, or earlier where the
+     * completed recoveries began that the session has not been seen to take, until it has passed what
+     * they owe: see {@link Lane#owed}. What a lost queue, the resume point and the safety net's window
+     * check start from.
+     */
+    private static long heldFrom(Lane lane) {
+        Owed owed = lane.owed;
+        return owed != null && lane.checkpoint < owed.until()
+                ? Math.min(lane.checkpoint, owed.from())
+                : lane.checkpoint;
     }
 
     /**
@@ -1999,8 +2009,10 @@ final class RecoveryMachine {
      * Where a recovery of the producer would have to start now for no session to miss anything:
      * the oldest of the open gaps' starts, the producer's and the sessions', and of the checkpoints
      * of the sessions that receive it - a session with no gap still has what it has not processed
-     * only in its queue. Unclamped, so a client that resumes from it misses nothing; {@link
-     * #NO_POINT} when no session receives the producer.
+     * only in its queue - or, earlier, of where a completed recovery began that such a session may
+     * still hold unprocessed, as {@link #heldFrom} says. A recovery in flight needs nothing of its
+     * own: the gaps it covers are open until it completes. Unclamped, so a client that resumes from
+     * it misses nothing; {@link #NO_POINT} when no session receives the producer.
      */
     private long resumePoint(Track track) {
         long point = track.gap == null ? Long.MAX_VALUE : track.gap.from;
@@ -2009,7 +2021,8 @@ final class RecoveryMachine {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
                 any = true;
-                point = Math.min(point, lane.gap == null ? lane.checkpoint : Math.min(lane.gap.from, lane.checkpoint));
+                long held = heldFrom(lane);
+                point = Math.min(point, lane.gap == null ? held : Math.min(lane.gap.from, held));
             }
         }
         return any ? point : NO_POINT;
@@ -2277,9 +2290,14 @@ final class RecoveryMachine {
      * margin at most half the window. It is for the time from the acceptance of the recoveries to the
      * recovery asked into the new queue, which is clamped later, when the window has moved on; it is
      * a margin for that time, not a proof that the checkpoint stays inside.
+     *
+     * <p>The checkpoint is where what the queue may still hold begins, as {@link #heldFrom} says: a
+     * completed recovery the session has not been seen to take, the reset drops too, and the
+     * recovery after it asks from where that one began. When the window has moved past that start, as
+     * it has for a recovery the window clamped, the reset would drop what no recovery repeats.
      */
     private boolean beyondWindow(Track track, Lane lane) {
-        long checkpoint = lane.checkpoint;
+        long checkpoint = heldFrom(lane);
         long window = Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
                 .toMillis();
         long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis());

@@ -3156,6 +3156,87 @@ class RecoveryMachineTest {
                 .isEqualTo(recoveries.getFirst().after());
     }
 
+    // ---- the resume point does not pass what a session that takes no snapshot completes may still hold
+
+    @Test
+    void theResumePointAfterTheHighPriorityMarkerIsWhereTheRecoveryBeganWhileTheLowPriorityQueueMayHoldIt() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(Instant.ofEpochMilli(split.machine.checkpoint(1, LIVE))).isAfter(recovery.after());
+        assertThat(Instant.ofEpochMilli(split.machine.checkpoint(2, LIVE))).isAfter(recovery.after());
+
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("a restart now must not miss what session 2's queue may still hold of the recovery")
+                .isEqualTo(recovery.after());
+    }
+
+    @Test
+    void theResumePointWhileTheRecoveryIsInFlightIsWhereTheGapItCoversBegan() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("the gap it covers is open until it completes")
+                .isEqualTo(split.lastSnapshot(LIVE).after());
+    }
+
+    @Test
+    void theResumePointIsTheCheckpointAgainOnceTheLowPrioritySessionTookWhatCameAfterTheRecovery() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        split.runWithAlives(Duration.ofSeconds(40));
+
+        long checkpoint = Math.min(split.machine.checkpoint(1, LIVE), split.machine.checkpoint(2, LIVE));
+        assertThat(split.timestampForRecovery(LIVE))
+                .isEqualTo(Instant.ofEpochMilli(checkpoint))
+                .isAfter(recovery.after());
+    }
+
+    @Test
+    void theResumePointOfASessionThatTakesSnapshotCompletesIsItsCheckpointAfterItsMarker() {
+        for (MessageInterest interest : List.of(MessageInterest.ALL, MessageInterest.HI_PRIORITY_ONLY)) {
+            var single = new Harness();
+            single.open(1, interest);
+            single.start();
+            single.bothUp(1);
+            single.clock.advance(Duration.ofSeconds(5));
+            single.live(1, LIVE, Duration.ZERO);
+            single.unsubscribed(LIVE);
+            Outbox.Call.Snapshot recovery = single.lastSnapshot(LIVE);
+            single.complete(recovery, 1);
+
+            assertThat(single.timestampForRecovery(LIVE))
+                    .as(interest.name())
+                    .isEqualTo(Instant.ofEpochMilli(single.machine.checkpoint(1, LIVE)))
+                    .isAfter(recovery.after());
+        }
+    }
+
+    @Test
+    void atShutdownTheResumePointKeepsWhereTheRecoveryBeganAndADiscardOfAnEarlierOneTakesItFurtherBack() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot first = split.snapshots(LIVE).getFirst();
+        assertThat(first.after()).as("the first recovery, a full snapshot").isNull();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        assertThat(split.timestampForRecovery(LIVE)).isEqualTo(recovery.after());
+
+        split.machine.closing();
+        split.close(1);
+        split.close(2);
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("the sessions closing take it no further")
+                .isEqualTo(recovery.after());
+
+        // a discard of the recovery itself, told as the feed closes, moves it nowhere: it is there already
+        split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        assertThat(split.timestampForRecovery(LIVE)).isEqualTo(recovery.after());
+        // one of the earlier, full one takes it back to a full snapshot: the earliest wins
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        assertThat(split.timestampForRecovery(LIVE)).isNull();
+    }
+
     // ---- what a recovery the sessions discarded still sends, and what still says the API took a request
 
     /** Live's first recovery, accepted, which the only session discarded while live was disabled; live enabled again. */
@@ -3491,6 +3572,8 @@ class RecoveryMachineTest {
         var split = splitFeed();
         split.bothUp(1);
         Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        // session 2 takes alives sent after the recovery completed: it has taken what it sent
+        split.runWithAlives(Duration.ofSeconds(40));
         split.clock.advance(Duration.ofSeconds(5));
         // both sessions have taken live messages since: the point is past where the recovery began
         split.live(1, LIVE, Duration.ZERO);

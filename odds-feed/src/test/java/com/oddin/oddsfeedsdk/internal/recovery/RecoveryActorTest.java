@@ -1310,6 +1310,10 @@ class RecoveryActorTest {
         awaitPast(later);
         high.processed(PRE, later, Stamp.of(later), 0);
         low.processed(PRE, later, Stamp.of(later), 0);
+        // while the low priority session is open its queue may still hold what the recovery sent, which keeps the
+        // point at the recovery's start; it closes while the feed runs, and no longer counts, with a discard its
+        // dispatcher admitted before still to come
+        low.closed();
         awaitTimestampForRecovery(held, Instant.ofEpochMilli(later)::equals, "the messages processed");
 
         // no time for what is queued when the close comes; the actor is held in a fact until the close begins,

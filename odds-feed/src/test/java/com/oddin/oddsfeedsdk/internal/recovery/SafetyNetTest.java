@@ -1591,6 +1591,35 @@ class SafetyNetTest {
     }
 
     @Test
+    void aLowPrioritySessionThatMayStillHoldARecoveryTheWindowClampedLagsInsteadOfBeingReset() {
+        Harness feed = new Harness(Harness.settings(), false, 60);
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        // session 2 takes alives sent after the first recoveries completed: it has taken what they sent
+        feed.runWithAlives(Duration.ofSeconds(30));
+        // both producers silent for longer than the window: their recoveries are clamped to it
+        feed.advance(Duration.ofMinutes(70));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        // session 2 takes messages sent since, with what the recoveries sent still ahead of them in its queue
+        feed.live(2, PRE, Duration.ZERO);
+        feed.live(2, LIVE, Duration.ZERO);
+        int before = feed.calls.size();
+
+        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before || feed.machine.lagging(2));
+
+        assertThat(feed.calls)
+                .as("a reset would drop what the recoveries sent from before the window's start")
+                .hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.lagging(2)).isTrue();
+    }
+
+    @Test
     void aLowPrioritySessionsResetAfterTheHighPriorityMarkerCompletedARecoveryAsksFromWhereThatRecoveryBegan() {
         Harness feed = new Harness();
         feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
