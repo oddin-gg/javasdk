@@ -196,7 +196,8 @@ class RecoveryClockTest {
         feed.machine.processed(1, PRE, producerNow + Duration.ofSeconds(10).toMillis(), feed.feedClock.stamp(), 0);
         feed.machine.processed(1, LIVE, producerNow + Duration.ofSeconds(10).toMillis(), feed.feedClock.stamp(), 0);
 
-        assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(producerNow));
+        // no later than the SDK's clock either: a wall clock stepped back reads a producer ahead of it
+        assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(Math.min(producerNow, feed.now())));
     }
 
     @ParameterizedTest
@@ -503,13 +504,15 @@ class RecoveryClockTest {
         feed.start();
         feed.alive(PRE);
         long requestedAt = ask(Request.SNAPSHOT, step);
-        assertThat(feed.machine.checkpoint(1, PRE)).as("before").isLessThan(requestedAt);
+        // the point a request is placed at is no later than the SDK's clock as it goes out either
+        long pointAt = Math.min(requestedAt, feed.now());
+        assertThat(feed.machine.checkpoint(1, PRE)).as("before").isLessThan(pointAt);
 
         feed.complete(feed.lastSnapshot(PRE), 1);
 
         assertThat(feed.machine.checkpoint(1, PRE))
-                .as("the snapshot is as of the request, by the producer's clock")
-                .isEqualTo(requestedAt);
+                .as("the snapshot is as of the request, by the producer's clock, no later than the SDK's")
+                .isEqualTo(pointAt);
     }
 
     @ParameterizedTest
