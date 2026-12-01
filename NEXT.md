@@ -727,7 +727,19 @@ and REST workers post facts to it; it decides and posts work out.
   inactivity - leaves every session missing what came after its last subscribed alive
   on the SDK's alive channel, which says everything before it was sent; the queues
   still hold what they had, so a slow session does not drag that recovery back. A
-  recovery starts from the oldest open gap: after a lost connection, the oldest
+  session that does not see a recovery's `snapshot_complete` - the low-priority one
+  next to a high-priority one, or one opened after the recovery was asked for - may
+  still hold what the recovery sent when its queue goes, though a live message taken
+  since moved its checkpoint past where the recovery began. Its lost queue - a lost
+  connection or channel, a safety-net reset - then misses everything from where that
+  recovery began: the one in flight, or a completed one until the session has taken
+  something stamped later than the producer's now at the completion by more than the
+  maximum inactivity, which queued behind all it sent. Older completed recoveries count
+  too, merged into the earliest start, however many there were. That costs no extra
+  recovery, since a lost queue asks for one anyway, only an earlier start for a loss
+  shortly after a recovery, or while the session lags behind one; a session that saw
+  the `snapshot_complete` has taken all it sent and starts at its checkpoint, as
+  before. A recovery starts from the oldest open gap: after a lost connection, the oldest
   checkpoint among the sessions that receive the producer. A gap keeps its start until
   a recovery that covers it completes. A client-supplied recovery-from timestamp
   (existing setter) seeds every session's checkpoint at `open()`; set once `open()` has
