@@ -129,6 +129,14 @@ public final class SessionDispatcher implements AutoCloseable {
     private volatile boolean closed;
     /** Whether a callback of the client's was admitted for the delivery handled now; the thread's own. */
     private boolean admitted;
+    /**
+     * The request ids of the latest recoveries a discarded message of was told to the actor, so one is told once;
+     * the thread's own. An id that fell out is told again, which the actor takes as the same fact.
+     */
+    private final long[] discardsTold = new long[8];
+
+    private int discardsNext;
+
     /** When the delivery handled now was taken, a {@link BusySince}; idle between deliveries; for the watchdog. */
     private volatile long busySince = BusySince.IDLE;
 
@@ -403,14 +411,7 @@ public final class SessionDispatcher implements AutoCloseable {
         }
         SessionFacts told = facts;
         if (!pipeline.producers().isProducerEnabled(producerId)) {
-            if (message instanceof OFSnapshotComplete complete) {
-                // the SDK's own protocol: a recovery of the producer still in flight is over, whether or not the client
-                // has it enabled now; of the producer's messages the client and the actor hear nothing else
-                admitControlFact();
-                if (told != null) {
-                    told.snapshotComplete(producerId, complete.getRequestId());
-                }
-            }
+            discarded(message, producerId, told);
             return;
         }
         var receipt = new Stamp(delivery.receivedAt().toEpochMilli(), delivery.receivedMono());
@@ -449,6 +450,42 @@ public final class SessionDispatcher implements AutoCloseable {
                 told.processed(producerId, message.getTimestamp(), mark, taken, requestId == null ? 0 : requestId);
             }
         }
+    }
+
+    /**
+     * A message of a producer the client has disabled is dropped, and the client, the checkpoints and the clock
+     * offsets hear nothing of it. A recovery's message that is dropped did not reach the client, so the recovery
+     * actor is told, and does not count that recovery as delivered to this session: once per request for its
+     * messages, and with every snapshot complete, which it then also hears as such. A live message carries no
+     * request id and tells nothing.
+     */
+    private void discarded(BasicMessage message, long producerId, @Nullable SessionFacts told) {
+        if (told == null) {
+            return;
+        }
+        if (message instanceof OFSnapshotComplete complete) {
+            admitControlFact();
+            told.recoveryDiscarded(producerId, complete.getRequestId());
+            told.snapshotComplete(producerId, complete.getRequestId());
+            return;
+        }
+        Long requestId = requestId(message);
+        if (requestId != null && !alreadyTold(requestId)) {
+            admitControlFact();
+            told.recoveryDiscarded(producerId, requestId);
+            discardsTold[discardsNext] = requestId;
+            discardsNext = (discardsNext + 1) % discardsTold.length;
+        }
+    }
+
+    /** Whether the recovery actor was told of a discarded message of the request, among the latest few. */
+    private boolean alreadyTold(long requestId) {
+        for (long told : discardsTold) {
+            if (told == requestId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void deliver(

@@ -221,7 +221,7 @@ public record FeedHealth(
      * @param failed producer recoveries the API did not accept, or that timed out
      * @param timedOut producer recoveries with no snapshot complete within the maximum recovery time
      * @param abandoned producer recoveries given up because what they would send was lost with a
-     *     queue
+     *     queue, or ended because a session discarded it while the client had the producer disabled
      * @param completed producer recoveries completed
      * @param unknownCompletions snapshot completes for no recovery in flight: another instance's, or
      *     one given up
@@ -230,7 +230,8 @@ public record FeedHealth(
      * @param eventRefused event recoveries the API did not accept, or too many in flight turned away
      * @param eventExpired event recoveries with no snapshot complete within the maximum recovery time
      * @param eventAbandoned event recoveries given up because their snapshot complete went with a
-     *     lost queue
+     *     lost queue, or ended as failed because a session discarded their snapshot while the client
+     *     had the producer disabled
      * @param eventCallerGone event recoveries not asked for because their caller had stopped waiting
      * @param eventStatusesDropped ended event recoveries whose status was forgotten before its five
      *     minutes, to keep at most 10,000

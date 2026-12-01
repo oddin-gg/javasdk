@@ -31,7 +31,8 @@ public record EventRecoveryStatus(
         /** Every session that awaits its snapshot has seen it complete. */
         COMPLETED,
         /**
-         * The API did not accept it, its snapshot went with a lost queue, or the feed closed first.
+         * The API did not accept it, its snapshot went with a lost queue, was discarded while the producer was
+         * disabled, or the feed closed first.
          * A producer going down for another reason fails none, since the snapshot can still come.
          */
         FAILED,

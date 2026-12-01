@@ -854,7 +854,8 @@ and REST workers post facts to it; it decides and posts work out.
   actor's, so nothing the caller chains to it can hold the actor up.
 - Each event recovery has a status by its request id, as in the Go SDK: pending from
   the request, then completed, failed or timed out. Failed means the API refused it, its
-  `snapshot_complete` went with a lost queue, or the feed closed first; timed out means
+  `snapshot_complete` went with a lost queue, a session discarded its snapshot while the client had
+  the producer disabled, or the feed closed first; timed out means
   nothing of its snapshot, nor of what queues ahead of it, came for five minutes after the
   API accepted it or after the last of it came. Unlike the Go
   SDK, a producer going down for another reason fails none, since its snapshot can still
@@ -1038,13 +1039,23 @@ and REST workers post facts to it; it decides and posts work out.
     any other gap is not put down for it, as before. A producer that is down for a lost queue - a reset,
     a lost channel or connection, a session that opened - and enabled comes up at the tick once
     nothing is missing, that is with no gap and no recovery in flight, connected and its first
-    recovery done: a recovery that completed while the client had it disabled raised no change to
-    bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the client was not told it up yet), once; the feed's closing, a gap or a
+    recovery done: a recovery that completed in the actor after the client disabled it - every session
+    had taken its `snapshot_complete` while it was enabled - raised no change to bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the client was not told it up yet), once; the feed's closing, a gap or a
     recovery in flight keep it down, and a processing delay, silence and a failed recovery have their
-    own ways back. A session's `snapshot_complete` of a recovery in flight reaches the actor whether or
-    not the producer is enabled at that moment, since it is the SDK's own message and the recovery
-    would otherwise stay in flight until its deadline; of a disabled producer the client and the
-    actor hear nothing else. A disabled producer's lanes keep no stale
+    own ways back. A recovery's messages that a session's dispatcher discards because the client has
+    the producer disabled are not delivered: a message that carries a request id (of an odds change,
+    bet stop, bet settlement, its rollback, bet cancel, its rollback or a fixture change) is told to the
+    actor once per request and session, and a `snapshot_complete` always, before the completion
+    itself; a live message, which carries none, tells nothing, and neither does a producer outside the
+    session's interest. The recovery in flight, or the event recovery, is then marked for that session.
+    When the last session has seen its `snapshot_complete` - the producer enabled at that moment or not -
+    the sessions that received it close their gaps and move their checkpoints as usual, and the session
+    that discarded keeps its gap, opened from where the recovery began if it had none, and keeps its
+    checkpoint: the attempt ends like a given-up one, with no failure counted and no backoff, the
+    producer is not up for it, and the gap asks for the recovery again at the first tick at which the
+    producer is enabled - at once when it is enabled already. An event recovery marked so ends as `FAILED`
+    with no completion reported; its caller still hears its request id, since the `snapshot_complete`
+    says the API took the request. A disabled producer's lanes keep no stale
     window, nor last age, and a sample taken before the tick that saw it disabled does not put
     them back. A session lags until none of its lanes is behind: its producer enabled, its offset
     fresh, and its stale window begun or its last age over the limit. The on-time sample of one

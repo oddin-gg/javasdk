@@ -49,7 +49,10 @@ public final class RecoveryCounters {
         return timedOut.get();
     }
 
-    /** Producer recoveries given up because what they would send was lost with a queue. */
+    /**
+     * Producer recoveries given up because what they would send was lost with a queue, or ended because a
+     * session discarded what they sent while the client had the producer disabled.
+     */
     public long abandoned() {
         return abandoned.get();
     }
@@ -82,7 +85,10 @@ public final class RecoveryCounters {
         return eventExpired.get();
     }
 
-    /** Event recoveries given up because their snapshot complete went with a lost queue. */
+    /**
+     * Event recoveries given up because their snapshot complete went with a lost queue, or ended as failed because
+     * a session discarded what they sent while the client had the producer disabled.
+     */
     public long eventAbandoned() {
         return eventAbandoned.get();
     }

@@ -110,6 +110,39 @@ class RecoveryActorTest {
     }
 
     @Test
+    void aRecoveryDiscardedWhileItsProducerWasDisabledIsAskedAgainOnceEnabledAndOnlyThatOneBringsItUp()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        assertThat(first.after()).isNull();
+
+        producers.setProducerState(PRE, false);
+        // a request this feed never asked for marks nothing; the discard of the one it did is queued once
+        session.recoveryDiscarded(PRE, first.requestId() + 1_000_000);
+        session.recoveryDiscarded(PRE, first.requestId());
+        session.recoveryDiscarded(PRE, first.requestId());
+        session.snapshotComplete(PRE, first.requestId());
+        producers.setProducerState(PRE, true);
+
+        Request second = api.next();
+        assertThat(second.requestId()).isNotEqualTo(first.requestId());
+        assertThat(second.after()).as("from where the first began").isNull();
+        assertThat(statuses).as("the discarded recovery brought nothing up").isEmpty();
+        assertThat(producers.isProducerDown(PRE)).isTrue();
+        assertThat(actor.counters().failed()).isZero();
+
+        session.snapshotComplete(PRE, second.requestId());
+        ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+        assertThat(producers.isProducerDown(PRE)).isFalse();
+    }
+
+    @Test
     void aWallClockSetBackStopsNeitherTheTicksNorTheTurns() throws InterruptedException {
         var clock = new MovableClock(Instant.now());
         var actor = new RecoveryActor(

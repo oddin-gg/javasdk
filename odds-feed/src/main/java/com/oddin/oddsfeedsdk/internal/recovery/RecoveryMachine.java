@@ -51,7 +51,11 @@ import org.slf4j.LoggerFactory;
  * that receives the producer and takes snapshot completions has seen its snapshot complete; a gap
  * opened later asks for one more. A loss that takes the recovery's own snapshot with it - the
  * connection, or the channel of a session that has not seen the snapshot complete yet - gives it up,
- * and a new one is asked for. So does a gap of the producer's, which may have lost the request: an
+ * and a new one is asked for. So does what a session's dispatcher discarded while the client had the producer
+ * disabled: that session's gap stays, its checkpoint does not move, and the recovery ends, uncounted, when
+ * the last session has seen its snapshot complete, so that the gap that stayed asks for it again once the
+ * producer is enabled; the sessions that got it close their gaps as usual, and an event recovery ends as
+ * failed. So does a gap of the producer's, which may have lost the request: an
  * alive still unsubscribed after the API accepted it, or no alive for too long; the next alive asks
  * again. A recovery is asked for only while an alive says the producer is there, the transport has
  * reported the connection up, and every session that receives the producer has a bound queue. One
@@ -873,6 +877,30 @@ final class RecoveryMachine {
         LOG.debug("Snapshot complete of producer {} for request {}, which is not in flight", producerId, requestId);
     }
 
+    /**
+     * A session's dispatcher discarded a message of the recovery, or its snapshot complete, because the client had
+     * the producer disabled: what the recovery sent did not reach the session. The recovery in flight, or the event
+     * recovery, is marked for the session, and what it does when it ends is decided there: see {@link #complete}
+     * and {@link #eventCompleted}. A request that is neither is ignored, as is a session that is being reset, whose
+     * recoveries are given up and asked for again.
+     */
+    void recoveryDiscarded(int id, long producerId, long requestId) {
+        Track track = known(producerId);
+        SessionState session = sessions.get(id);
+        if (track == null || session == null || session.underway != 0 || !session.lanes.containsKey(producerId)) {
+            return;
+        }
+        Active active = track.active;
+        if (active != null && active.requestId == requestId) {
+            active.discarded.add(id);
+            return;
+        }
+        EventRecovery event = eventRecoveries.get(requestId);
+        if (event != null && event.producerId == producerId) {
+            event.discarded.add(id);
+        }
+    }
+
     // ---- the REST workers and the client
 
     /** A request's outcome: accepted when {@code failure} is null. */
@@ -1381,6 +1409,13 @@ final class RecoveryMachine {
      * Every session has seen the snapshot complete: the gaps it covers are closed. With gaps left
      * that opened since, one more recovery; with none, the producer is up.
      *
+     * <p>A session that discarded part of what the recovery sent, because the client had the producer disabled,
+     * did not get it: its gap stays, opened from where this recovery began when it had none, and its checkpoint
+     * does not move, whether the producer is enabled now or not. The other sessions' gaps close as above. The
+     * attempt then ends as a given-up one does: nothing counts as failed, no backoff starts, the producer
+     * is not up for it and has not recovered, and the gap that stayed asks for the recovery again as soon as the
+     * producer can be asked for.
+     *
      * <p>A reset waiting for this recovery is cancelled, as for any recovery that ends before the
      * reset is made.
      */
@@ -1398,9 +1433,21 @@ final class RecoveryMachine {
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
+        boolean undelivered = false;
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             Gap gap = lane == null ? null : lane.gap;
+            if (lane != null && active.discarded.contains(session.info.id())) {
+                // it did not get what the recovery sent: its gap stays as it is, or begins where the recovery did, and
+                // so does its checkpoint
+                if (gap == null) {
+                    lane.gap = openGap(null, active.after, false);
+                } else {
+                    gap.pendingReset = false;
+                }
+                undelivered = true;
+                continue;
+            }
             // a session the transport is resetting keeps its gap: the reset drops what came since
             if (lane != null && gap != null && gap.seq <= active.covers && session.underway == 0) {
                 lane.gap = null;
@@ -1410,17 +1457,28 @@ final class RecoveryMachine {
                 lane.checkpoint = Math.max(lane.checkpoint, active.requestedAt);
             }
         }
+        // the API took the request, and a snapshot complete came: that says nothing against the next one
         track.failures = 0;
         track.retryAt = 0;
         track.capSpentAt = 0;
-        counters.completed.incrementAndGet();
-        track.everRecovered = true;
-        LOG.info(
-                "Recovery {} of producer {} completed in {} ms, for {}",
-                active.requestId,
-                track.id,
-                mono - active.issuedMono,
-                active.causes);
+        if (undelivered) {
+            counters.abandoned.incrementAndGet();
+            LOG.info(
+                    "Recovery {} of producer {} ended, for {}: a session discarded what it sent while the producer was"
+                            + " disabled, so it is asked for again once the producer can be",
+                    active.requestId,
+                    track.id,
+                    active.causes);
+        } else {
+            counters.completed.incrementAndGet();
+            track.everRecovered = true;
+            LOG.info(
+                    "Recovery {} of producer {} completed in {} ms, for {}",
+                    active.requestId,
+                    track.id,
+                    mono - active.issuedMono,
+                    active.causes);
+        }
         if (hasDownGaps(track)) {
             maybeRequest(track, mono);
             return;
@@ -1566,13 +1624,34 @@ final class RecoveryMachine {
         track.retryAt = 0;
     }
 
+    /**
+     * Every session that awaits the event recovery has seen its snapshot complete. It is completed unless a session
+     * discarded part of what it sent, with the producer disabled: it then ends as failed, with no completion
+     * reported, as the client has not got its payload. A session that closed since says nothing.
+     */
     private void eventCompleted(EventRecovery recovery) {
         eventRecoveries.remove(recovery.requestId);
-        ended(recovery, EventRecoveryStatus.State.COMPLETED, null);
+        boolean undelivered = recovery.discarded.stream().anyMatch(sessions::containsKey);
+        if (undelivered) {
+            ended(
+                    recovery,
+                    EventRecoveryStatus.State.FAILED,
+                    "its snapshot was discarded while the producer was disabled");
+            counters.eventAbandoned.incrementAndGet();
+        } else {
+            ended(recovery, EventRecoveryStatus.State.COMPLETED, null);
+        }
         CompletableFuture<@Nullable Long> reply = replies.remove(recovery.requestId);
         if (reply != null) {
             // its snapshot complete came before the API's answer, and says the API took it
             outbox.reply(reply, recovery.requestId);
+        }
+        if (undelivered) {
+            LOG.info(
+                    "Event recovery {} of {} ended, not completed: its snapshot was discarded while the producer was disabled",
+                    recovery.requestId,
+                    recovery.eventId);
+            return;
         }
         LOG.info("Event recovery {} of {} completed", recovery.requestId, recovery.eventId);
         events.eventRecoveryCompleted(recovery.producerId, recovery.eventId, recovery.requestId);
@@ -2189,9 +2268,11 @@ final class RecoveryMachine {
 
     /**
      * A producer that is down for a lost queue - a reset, a lost channel or connection, a session that
-     * opened - comes up at the tick once nothing is missing, however it got there: the recovery that
-     * would have brought it up may have completed while the client had it disabled, which no status
-     * change reaches. {@link #upIfNothingMissing} decides: connected, the first recovery done, no
+     * opened - comes up at the tick once nothing is missing, however it got there: its recovery may
+     * have completed here after the client disabled it, though every session had taken its snapshot
+     * complete while it was enabled, and no status change reaches a disabled producer. A snapshot
+     * complete a session discarded for a disabled producer is no such completion: its gap stays and
+     * the recovery is asked for again. {@link #upIfNothingMissing} decides: connected, the first recovery done, no
      * recovery in flight and no gap but a reset's not made yet, whose recoveries are in flight. A
      * reset with the transport and a channel to be opened again leave a gap, so they keep it down
      * too, and the feed's closing does, here. A cause that has its own way back stays: a processing
@@ -2595,6 +2676,8 @@ final class RecoveryMachine {
         final Set<Integer> awaited;
 
         final Set<Integer> seen = new HashSet<>();
+        /** The sessions that discarded a message of it, or its snapshot complete, with the producer disabled. */
+        final Set<Integer> discarded = new HashSet<>();
         /** Why it was asked for, and what joined it since. */
         final Set<StatusCause> causes = EnumSet.noneOf(StatusCause.class);
 
@@ -2649,6 +2732,8 @@ final class RecoveryMachine {
 
         final Set<Integer> awaited;
         final Set<Integer> seen = new HashSet<>();
+        /** The sessions that discarded a message of it, or its snapshot complete, with the producer disabled. */
+        final Set<Integer> discarded = new HashSet<>();
         /**
          * When the API accepted it, or a session that awaits it last took a message of it, or one
          * queued ahead of it.

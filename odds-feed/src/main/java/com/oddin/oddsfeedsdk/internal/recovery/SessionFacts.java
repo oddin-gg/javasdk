@@ -38,6 +38,14 @@ public interface SessionFacts {
     void snapshotComplete(long producerId, long requestId);
 
     /**
+     * The session discarded a message of a recovery, or its snapshot complete, because the client has
+     * the producer disabled: what the recovery sent did not reach the client. Posted once per request
+     * for its messages, and with every snapshot complete, which follows it; a live message, which
+     * carries no request id, is not told. A producer outside the session's interest is not told.
+     */
+    void recoveryDiscarded(long producerId, long requestId);
+
+    /**
      * The session's channel was lost on a live connection, so its queue lost what it held. Post it
      * when the loss is seen - where the transport learns the broker took the channel - and before the
      * new channel consumes: a message of the new channel handled first would move the session's
