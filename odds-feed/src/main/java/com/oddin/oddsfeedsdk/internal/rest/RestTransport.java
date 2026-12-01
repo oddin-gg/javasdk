@@ -25,8 +25,10 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
@@ -60,6 +62,10 @@ import org.slf4j.LoggerFactory;
  * status is final.
  * 401 and 403 are also reported as refused, because no retry of any call can succeed after them.
  *
+ * <p>A call can be given a {@link Cancellation}, which its maker uses to end it when nobody wants
+ * its request any more: it sends nothing more, and a pause before its next attempt ends at once.
+ * Closing the transport cancels every call under way the same way.
+ *
  * <p>Every attempt is reported to the feed's events, and logged at INFO when the configuration asks
  * for it, under the logger {@value #CALL_LOGGER}: a name of its own that a client can route to a file
  * of its own, and that stays when this class moves.
@@ -67,6 +73,9 @@ import org.slf4j.LoggerFactory;
  * <p>Safe for concurrent use.
  */
 public final class RestTransport implements AutoCloseable {
+
+    /** Why a cancelled call failed. */
+    private static final String GIVEN_UP = "the request was given up";
 
     /** The name of the API call log, documented for clients: never change it. */
     static final String CALL_LOGGER = "com.oddin.oddsfeedsdk.api-calls";
@@ -105,6 +114,9 @@ public final class RestTransport implements AutoCloseable {
     private final int maxBytes;
     private final int maxErrorBytes;
     private final CountDownLatch closing = new CountDownLatch(1);
+    /** The calls under way, which close() cancels, so that a pause between attempts ends at once. */
+    private final Set<Cancellation> underway = ConcurrentHashMap.newKeySet();
+
     private volatile boolean closed;
     /** Runs when the headers of an answer have arrived: for a test to act in the middle of an exchange. */
     private volatile Runnable headersArrived = () -> {};
@@ -158,7 +170,7 @@ public final class RestTransport implements AutoCloseable {
      * @throws ApiException when the call fails, or its answer cannot be read or says it is not OK
      */
     public <T> T get(Pool pool, String path, Class<T> type, Deadline deadline) {
-        Answer answer = call("GET", pool, path, true, true, deadline);
+        Answer answer = call("GET", pool, path, true, true, deadline, new Cancellation());
         T decoded;
         try {
             decoded = decoder.decode(answer.body(), type);
@@ -180,13 +192,23 @@ public final class RestTransport implements AutoCloseable {
      * @throws ApiException when the call fails
      */
     public void send(String method, Pool pool, String path, boolean idempotent, Deadline deadline) {
-        call(method, pool, path, idempotent, false, deadline);
+        send(method, pool, path, idempotent, deadline, new Cancellation());
+    }
+
+    /**
+     * As {@link #send(String, Pool, String, boolean, Deadline)}, and whoever holds {@code cancellation}
+     * can end the call: it sends nothing more and fails, at once when it is pausing between attempts.
+     */
+    public void send(
+            String method, Pool pool, String path, boolean idempotent, Deadline deadline, Cancellation cancellation) {
+        call(method, pool, path, idempotent, false, deadline, cancellation);
     }
 
     @Override
     public void close() {
         closed = true;
         closing.countDown();
+        underway.forEach(Cancellation::cancel);
         http.shutdownNow();
     }
 
@@ -196,7 +218,30 @@ public final class RestTransport implements AutoCloseable {
      *     done once the API answers with a success, whatever its body does afterwards
      */
     private Answer call(
-            String method, Pool pool, String path, boolean idempotent, boolean needsBody, Deadline deadline) {
+            String method,
+            Pool pool,
+            String path,
+            boolean idempotent,
+            boolean needsBody,
+            Deadline deadline,
+            Cancellation cancellation) {
+        // close() cancels what is under way; a call that registers after it sees the flag first
+        underway.add(cancellation);
+        try {
+            return attempts(method, pool, path, idempotent, needsBody, deadline, cancellation);
+        } finally {
+            underway.remove(cancellation);
+        }
+    }
+
+    private Answer attempts(
+            String method,
+            Pool pool,
+            String path,
+            boolean idempotent,
+            boolean needsBody,
+            Deadline deadline,
+            Cancellation cancellation) {
         URI uri = URI.create(base + path);
         Semaphore permit = switch (pool) {
             case PRODUCER -> producerPermits;
@@ -209,6 +254,9 @@ public final class RestTransport implements AutoCloseable {
             if (closed) {
                 throw last.failure(method, uri, "the feed is closed");
             }
+            if (cancellation.isCancelled()) {
+                throw last.failure(method, uri, GIVEN_UP);
+            }
             try {
                 if (!permit.tryAcquire(deadline.remaining().toNanos(), TimeUnit.NANOSECONDS)) {
                     throw last.failure(method, uri, late(deadline, "waiting for its turn"));
@@ -217,6 +265,11 @@ public final class RestTransport implements AutoCloseable {
                     // nothing is sent that could only fail, and might still be carried out
                     permit.release();
                     throw last.failure(method, uri, late(deadline, "waiting for its turn"));
+                }
+                if (closed || cancellation.isCancelled()) {
+                    // given up while it waited for its turn: nothing is sent that nobody wants
+                    permit.release();
+                    throw last.failure(method, uri, closed ? "the feed is closed" : GIVEN_UP);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -264,7 +317,7 @@ public final class RestTransport implements AutoCloseable {
                 if (!idempotent) {
                     throw last.failure(method, uri, broken.toString());
                 }
-                pause(method, uri, attempt, backoff(attempt), deadline, last);
+                pause(method, uri, attempt, backoff(attempt), deadline, last, cancellation);
                 continue;
             }
 
@@ -295,15 +348,22 @@ public final class RestTransport implements AutoCloseable {
             if (asked != null && asked.compareTo(wait) > 0) {
                 wait = asked;
             }
-            pause(method, uri, attempt, wait, deadline, last);
+            pause(method, uri, attempt, wait, deadline, last, cancellation);
         }
     }
 
     /**
      * Before the next attempt: gives up when there are no attempts left, or no time for the pause
-     * and something after it.
+     * and something after it, or when the call is cancelled or the transport closed before or during it.
      */
-    private void pause(String method, URI uri, int attempt, Duration wait, Deadline deadline, Last last) {
+    private void pause(
+            String method,
+            URI uri,
+            int attempt,
+            Duration wait,
+            Deadline deadline,
+            Last last,
+            Cancellation cancellation) {
         if (closed) {
             throw last.failure(method, uri, "the feed is closed");
         }
@@ -314,8 +374,9 @@ public final class RestTransport implements AutoCloseable {
             throw last.failure(method, uri, late(deadline, "before it could try again"));
         }
         try {
-            if (closedWithin(wait)) {
-                throw last.failure(method, uri, "the feed is closed");
+            // close() cancels every call under way, so this ends for either
+            if (cancellation.cancelledWithin(wait.toNanos())) {
+                throw last.failure(method, uri, closed ? "the feed is closed" : GIVEN_UP);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

@@ -8,6 +8,7 @@ import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.log.Throttle;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
+import com.oddin.oddsfeedsdk.internal.rest.Cancellation;
 import com.oddin.oddsfeedsdk.internal.rest.RecoveryRequests;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
 import java.time.Duration;
@@ -949,6 +950,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     /** The machine's work, handed to the workers. Called on the actor's thread. */
     private final class Work implements Outbox {
 
+        /**
+         * The calls on a worker, by request id: put when the request goes out, taken out by the
+         * worker when its call ends, or by the machine when it stops tracking the request.
+         */
+        private final Map<Long, Cancellation> calls = new ConcurrentHashMap<>();
+
         @Override
         public void request(Call call) {
             // remembered before it goes out, so its snapshot complete, which can only come after, is known
@@ -962,15 +969,27 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 // the facts the actor finishes as it closes: no answer would be taken any more
                 return;
             }
+            var cancellation = new Cancellation();
+            calls.put(call.requestId(), cancellation);
             try {
-                workers.execute(() -> send(call));
+                workers.execute(() -> send(call, cancellation));
             } catch (RuntimeException e) {
                 // turned away, or the workers broke: the request failed, and is asked for again
+                calls.remove(call.requestId(), cancellation);
                 postEssential(new Fact.Answered(call.requestId(), e));
             } catch (Error e) {
+                calls.remove(call.requestId(), cancellation);
                 post(
                         essential,
                         new Fact.Answered(call.requestId(), new IllegalStateException("the workers failed", e)));
+            }
+        }
+
+        @Override
+        public void cancel(long requestId) {
+            var cancellation = calls.remove(requestId);
+            if (cancellation != null) {
+                cancellation.cancel();
             }
         }
 
@@ -1038,23 +1057,25 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         }
 
         /** On a worker: the call, then its answer back to the actor, whatever came of it. */
-        private void send(Call call) {
+        private void send(Call call, Cancellation cancellation) {
             Exception failure = null;
             try {
                 switch (call) {
                     case Call.Snapshot snapshot ->
-                        api.postRecovery(snapshot.producer(), snapshot.requestId(), snapshot.after());
+                        api.postRecovery(snapshot.producer(), snapshot.requestId(), snapshot.after(), cancellation);
                     case Call.Event event
                     when event.stateful() ->
-                        api.postEventStatefulRecovery(event.producer(), event.eventId(), event.requestId());
+                        api.postEventStatefulRecovery(
+                                event.producer(), event.eventId(), event.requestId(), cancellation);
                     case Call.Event event ->
-                        api.postEventOddsRecovery(event.producer(), event.eventId(), event.requestId());
+                        api.postEventOddsRecovery(event.producer(), event.eventId(), event.requestId(), cancellation);
                 }
             } catch (RuntimeException e) {
                 failure = e;
             } catch (Error e) {
                 failure = new IllegalStateException("the request failed with an error", e);
             } finally {
+                calls.remove(call.requestId(), cancellation);
                 postEssential(new Fact.Answered(call.requestId(), failure));
             }
         }
