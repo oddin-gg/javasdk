@@ -3,6 +3,7 @@ package com.oddin.oddsfeedsdk.internal.rest;
 import com.oddin.oddsfeedsdk.api.ResponseWithCode;
 import com.oddin.oddsfeedsdk.config.OddsFeedConfiguration;
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
+import com.oddin.oddsfeedsdk.internal.AccessTokens;
 import com.oddin.oddsfeedsdk.internal.SdkVersion;
 import com.oddin.oddsfeedsdk.internal.xml.DecodeException;
 import com.oddin.oddsfeedsdk.internal.xml.RestDecoder;
@@ -368,14 +369,23 @@ public final class RestTransport implements AutoCloseable {
     }
 
     /**
-     * The client refuses a header value it cannot send, and quotes the value in its message: with
-     * the access token that is a credential. A token the builder would not have accepted can still
-     * arrive through 0.0.x's public constructor of the configuration, so the refusal says what it
-     * must in words of its own, and the client's exception, which holds the value, is not kept as
-     * the cause. It is no {@link ApiException}: no answer would be different the next time, so the
-     * start must not keep trying until its timeout.
+     * The HTTP client quotes a header value it refuses in its exception, and the access token is a
+     * credential. A token the builder would not have accepted can still arrive through 0.0.x's
+     * public constructor of the configuration, so the token is checked here, by the builder's own
+     * rule, before the client is handed it: a token that fails is refused in words of our own and
+     * the client never sees it, so no exception it creates, and no event a profiler records for
+     * one, can hold it. It is no {@link ApiException}: no answer would be different the next time,
+     * so the start must not keep trying until its timeout.
+     *
+     * <p>What else the client refuses is about the request: a host it cannot use, or a method it
+     * does not know. That failure keeps the client's exception as its cause, which is safe: the
+     * token is a valid header value by then, and the client quotes only a value it refuses.
      */
     private HttpRequest request(String method, URI uri, Deadline deadline) {
+        if (!AccessTokens.isVisibleAscii(accessToken)) {
+            throw new IllegalArgumentException("the request could not be built, a header value is not valid: "
+                    + "the access token must be visible ASCII characters only");
+        }
         try {
             return HttpRequest.newBuilder(uri)
                     .timeout(atLeastAMillisecond(deadline.remaining()))
@@ -386,8 +396,7 @@ public final class RestTransport implements AutoCloseable {
                     .method(method, HttpRequest.BodyPublishers.noBody())
                     .build();
         } catch (RuntimeException e) {
-            throw new IllegalArgumentException("the request could not be built, a header value is not valid: "
-                    + "the access token must be visible ASCII characters only");
+            throw new IllegalArgumentException("the request to the API could not be built, check the API host", e);
         }
     }
 
