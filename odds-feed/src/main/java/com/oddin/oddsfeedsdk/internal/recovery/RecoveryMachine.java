@@ -1324,6 +1324,7 @@ final class RecoveryMachine {
             cancelResetsAskedFor(track, active, mono, true, null);
         }
         track.active = null;
+        outbox.cancel(active.requestId);
         track.pausedUntil = mono;
         if (!active.accepted) {
             // the snapshot complete was quicker than the API's answer
@@ -1470,6 +1471,7 @@ final class RecoveryMachine {
      */
     private void ended(Track track, Active active, long mono) {
         track.active = null;
+        outbox.cancel(active.requestId);
         track.pausedUntil = mono;
         remember(track.ended, new Ended(active.requestId, active.seq));
     }
@@ -1509,6 +1511,7 @@ final class RecoveryMachine {
 
     /** The event recovery's status says it ended, now, in {@code state}. */
     private void ended(EventRecovery recovery, EventRecoveryStatus.State state, @Nullable String reason) {
+        outbox.cancel(recovery.requestId);
         statuses.ended(recovery.requestId, state, Instant.ofEpochMilli(wall()), reason, mono());
     }
 

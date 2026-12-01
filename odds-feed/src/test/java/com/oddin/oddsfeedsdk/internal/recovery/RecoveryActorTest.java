@@ -19,6 +19,7 @@ import com.oddin.oddsfeedsdk.internal.amqp.SessionTransport;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
+import com.oddin.oddsfeedsdk.internal.rest.Cancellation;
 import com.oddin.oddsfeedsdk.internal.rest.RecoveryRequests;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
@@ -3102,7 +3103,7 @@ class RecoveryActorTest {
         }
 
         @Override
-        public void postRecovery(String producer, long requestId, @Nullable Instant after) {
+        public void postRecovery(String producer, long requestId, @Nullable Instant after, Cancellation cancellation) {
             record(new Request(
                     producer,
                     "recovery",
@@ -3112,7 +3113,7 @@ class RecoveryActorTest {
         }
 
         @Override
-        public void postEventOddsRecovery(String producer, URN eventId, long requestId) {
+        public void postEventOddsRecovery(String producer, URN eventId, long requestId, Cancellation cancellation) {
             record(new Request(
                     producer,
                     "odds " + eventId,
@@ -3122,7 +3123,7 @@ class RecoveryActorTest {
         }
 
         @Override
-        public void postEventStatefulRecovery(String producer, URN eventId, long requestId) {
+        public void postEventStatefulRecovery(String producer, URN eventId, long requestId, Cancellation cancellation) {
             record(new Request(
                     producer,
                     "stateful " + eventId,

@@ -15,6 +15,13 @@ interface Outbox {
     void request(Call call);
 
     /**
+     * The machine no longer tracks this request - it completed, failed, was given up, timed out or
+     * the feed closed - so its call, if it still waits to be sent or between two attempts, ends
+     * without sending again. Does nothing for a call that ended, or for an id it never sent.
+     */
+    void cancel(long requestId);
+
+    /**
      * Replaces the session's channel; what its queue holds is dropped. Once done, the transport's
      * side reports it as {@link RecoveryMachine#resetDone} with the same number.
      */

@@ -248,26 +248,43 @@ public final class ApiClient implements RecoveryRequests, AutoCloseable {
     }
 
     @Override
-    public void postEventOddsRecovery(String producer, URN eventId, long requestId) {
+    public void postEventOddsRecovery(String producer, URN eventId, long requestId, Cancellation cancellation) {
         recover(
                 Pool.RECOVERY,
                 "/" + segment(producer) + "/odds/events/" + segment(eventId) + "/initiate_request",
                 requestId,
-                null);
+                null,
+                cancellation);
     }
 
     @Override
-    public void postEventStatefulRecovery(String producer, URN eventId, long requestId) {
+    public void postEventStatefulRecovery(String producer, URN eventId, long requestId, Cancellation cancellation) {
         recover(
                 Pool.RECOVERY,
                 "/" + segment(producer) + "/stateful_messages/events/" + segment(eventId) + "/initiate_request",
                 requestId,
-                null);
+                null,
+                cancellation);
     }
 
     @Override
+    public void postRecovery(String producer, long requestId, @Nullable Instant after, Cancellation cancellation) {
+        recover(Pool.PRODUCER, "/" + segment(producer) + "/recovery/initiate_request", requestId, after, cancellation);
+    }
+
+    /** {@link #postEventOddsRecovery(String, URN, long, Cancellation)} that nobody cancels. */
+    public void postEventOddsRecovery(String producer, URN eventId, long requestId) {
+        postEventOddsRecovery(producer, eventId, requestId, new Cancellation());
+    }
+
+    /** {@link #postEventStatefulRecovery(String, URN, long, Cancellation)} that nobody cancels. */
+    public void postEventStatefulRecovery(String producer, URN eventId, long requestId) {
+        postEventStatefulRecovery(producer, eventId, requestId, new Cancellation());
+    }
+
+    /** {@link #postRecovery(String, long, Instant, Cancellation)} that nobody cancels. */
     public void postRecovery(String producer, long requestId, @Nullable Instant after) {
-        recover(Pool.PRODUCER, "/" + segment(producer) + "/recovery/initiate_request", requestId, after);
+        postRecovery(producer, requestId, after, new Cancellation());
     }
 
     public RAReplaySetContent fetchReplaySetContent() {
@@ -324,12 +341,12 @@ public final class ApiClient implements RecoveryRequests, AutoCloseable {
     }
 
     /** A recovery request: a producer's goes through {@link Pool#PRODUCER}, an event's through {@link Pool#RECOVERY}. */
-    private void recover(Pool pool, String path, long requestId, @Nullable Instant after) {
+    private void recover(Pool pool, String path, long requestId, @Nullable Instant after, Cancellation cancellation) {
         var query = new Query()
                 .add("request_id", requestId)
                 .node(nodeId)
                 .add("after", after == null ? null : after.toEpochMilli());
-        transport.send("POST", pool, path + query, true, deadline());
+        transport.send("POST", pool, path + query, true, deadline(), cancellation);
     }
 
     private void replay(String method, String path) {

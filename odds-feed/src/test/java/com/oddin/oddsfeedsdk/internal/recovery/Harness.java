@@ -43,6 +43,9 @@ final class Harness {
     final RecoveryCounters counters = new RecoveryCounters();
     final EventRecoveryStatuses recoveryStatuses;
     final List<Outbox.Call> calls = new ArrayList<>();
+    /** The request ids the machine told the outbox it no longer tracks, in order. */
+    final List<Long> cancelled = new ArrayList<>();
+
     final List<Integer> resets = new ArrayList<>();
     final List<Long> resetNumbers = new ArrayList<>();
     /** The callers' futures the machine handed to the outbox, completed or failed, in that order. */
@@ -95,6 +98,11 @@ final class Harness {
             public void request(Call call) {
                 calls.add(call);
                 onRequest.accept(call);
+            }
+
+            @Override
+            public void cancel(long requestId) {
+                cancelled.add(requestId);
             }
 
             @Override
