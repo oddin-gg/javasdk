@@ -86,25 +86,39 @@ class RestTransportCancellationTest {
     }
 
     @Test
-    void aCallCancelledWhileItWaitsForItsTurnSendsNothingWhenItsTurnComes() throws Exception {
+    void callsCancelledWhileTheyWaitForTheirTurnSendNothingAndKeepNoPermit() throws Exception {
         fake.respond(ROUTE, 202, "");
         var release = new CountDownLatch(1);
         try {
             holdBothPermits(release);
-            var cancellation = new Cancellation();
-            var waiting = start(cancellation);
-            awaitStack(waiting.thread, "tryAcquire");
+            // as many waiting calls as the pool has permits: a permit kept by each would leave none
+            var cancellations = new Cancellation[RestTransport.PRODUCER_PERMITS];
+            var waiting = new Call[cancellations.length];
+            for (int i = 0; i < waiting.length; i++) {
+                cancellations[i] = new Cancellation();
+                waiting[i] = start(cancellations[i]);
+                awaitStack(waiting[i].thread, "tryAcquire");
+            }
             assertThat(fake.requests("POST", ROUTE))
                     .as("only the two that hold a permit")
                     .hasSize(2);
 
-            cancellation.cancel();
+            for (var cancellation : cancellations) {
+                cancellation.cancel();
+            }
             release.countDown();
 
-            assertThat(failureOf(waiting.result)).hasMessageContaining("given up");
+            for (var call : waiting) {
+                assertThat(failureOf(call.result)).hasMessageContaining("given up");
+            }
             assertThat(fake.requests("POST", ROUTE))
-                    .as("none for the one that waited")
+                    .as("none for the ones that waited")
                     .hasSize(2);
+
+            // every permit is back: a call nobody cancels gets its turn at once, not at its deadline
+            var next = start(new Cancellation());
+            assertThat(next.result.get(10, TimeUnit.SECONDS)).isNull();
+            assertThat(fake.requests("POST", ROUTE)).hasSize(3);
         } finally {
             release.countDown();
         }

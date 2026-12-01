@@ -147,8 +147,31 @@ class GivenUpRecoveryCallTest {
                     .extracting(r -> r.parameter("request_id"))
                     .as("the event request the machine gave up reached the API again after its Retry-After")
                     .containsExactly(requestId);
-            assertThat(reply.isDone()).isTrue();
+            // the caller hears the request was not accepted, once the reply thread has completed it
+            assertThat(reply.get(WAIT_SECONDS, TimeUnit.SECONDS)).isNull();
         }
+    }
+
+    @Test
+    @Timeout(value = 60, threadMode = SEPARATE_THREAD)
+    void aSnapshotRequestWaitingForItsRetryAfterIsNotSentAfterTheActorClosedWithTheClientOpen() throws Exception {
+        fake.respond(PRE_RECOVERY, Reply.of(429, "").withHeader("Retry-After", "2"), Reply.of(202, ""));
+        start();
+        long now = System.currentTimeMillis();
+        actor().alive(PRE, now, Stamp.of(now), true);
+        fake.awaitRequest("POST", PRE_RECOVERY);
+
+        // the client stays open, as the feed's shared REST client does when only the recovery stops
+        long closing = System.nanoTime();
+        assertThat(actor().close(System.nanoTime() + Duration.ofSeconds(5).toNanos()))
+                .as("the actor ended")
+                .isTrue();
+
+        assertThat(workers.awaitIdle()).as("the worker ended").isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - closing))
+                .as("from the close to the end of the worker, with 2 s of Retry-After to wait")
+                .isLessThan(Duration.ofSeconds(2));
+        assertThat(fake.requests("POST", PRE_RECOVERY)).as("no second request").hasSize(1);
     }
 
     @Test
