@@ -31,7 +31,9 @@ public enum StatusCause {
     /** The safety net replaced a session's channel that had fallen too far behind. */
     SAFETY_NET_RESET(true, ProducerStatusReason.PROCESSING_QUEUE_DELAY_VIOLATION, "a session too far behind was reset"),
     /** Recovery failed as many times in a row as the cap allows; it is tried again after the cool-down. */
-    RECOVERY_FAILED(true, ProducerStatusReason.OTHER, "recovery failed too often in a row");
+    RECOVERY_FAILED(true, ProducerStatusReason.OTHER, "recovery failed too often in a row"),
+    /** A session discarded a recovery's messages while the client had the producer disabled, so it misses what they sent. */
+    RECOVERY_DISCARDED(true, ProducerStatusReason.OTHER, "a recovery was dropped while the producer was disabled");
 
     private final boolean down;
     private final ProducerStatusReason reason;
@@ -73,6 +75,7 @@ public enum StatusCause {
             case SESSION_OPENED -> ProducerStatusCause.SESSION_OPENED;
             case SAFETY_NET_RESET -> ProducerStatusCause.SAFETY_NET_RESET;
             case RECOVERY_FAILED -> ProducerStatusCause.RECOVERY_FAILED;
+            case RECOVERY_DISCARDED -> ProducerStatusCause.RECOVERY_DISCARDED;
         };
     }
 }

@@ -1,5 +1,7 @@
 package com.oddin.oddsfeedsdk.internal.recovery;
 
+import static java.util.Objects.requireNonNull;
+
 import com.oddin.oddsfeedsdk.api.entities.Producer;
 import com.oddin.oddsfeedsdk.internal.clock.ClockOffset;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
@@ -51,13 +53,15 @@ import org.slf4j.LoggerFactory;
  * that receives the producer and takes snapshot completions has seen its snapshot complete; a gap
  * opened later asks for one more. A loss that takes the recovery's own snapshot with it - the
  * connection, or the channel of a session that has not seen the snapshot complete yet - gives it up,
- * and a new one is asked for. So does what a session's dispatcher discarded while the client had the producer
- * disabled: that session's gap stays, its checkpoint does not move, and the recovery ends, uncounted, when
- * the last session has seen its snapshot complete, so that the gap that stayed asks for it again once the
- * producer is enabled; the sessions that got it close their gaps as usual, and an event recovery ends as
- * failed. So does a gap of the producer's, which may have lost the request: an
+ * and a new one is asked for. So does a gap of the producer's, which may have lost the request: an
  * alive still unsubscribed after the API accepted it, or no alive for too long; the next alive asks
- * again. A recovery is asked for only while an alive says the producer is there, the transport has
+ * again. What a session's dispatcher discarded while the client had the producer disabled is acted on
+ * at once: the session leaves the recovery, which no longer waits for its snapshot complete, and has a
+ * gap of its own that no recovery in flight covers, so that it asks for the recovery again; the
+ * producer is down for that gap, with its own cause, and nothing discarded counts as recovered. A
+ * session that takes no snapshot completes, which the recovery does not wait for, gets the same gap,
+ * even when the recovery completed on the marker of another session already. An event recovery goes
+ * on with the sessions that remain, and ends as failed when none does. A recovery is asked for only while an alive says the producer is there, the transport has
  * reported the connection up, and every session that receives the producer has a bound queue. One
  * that fails, or times out - no snapshot complete within {@link
  * RecoverySettings#snapshotCompleteTimeout()} once nothing more of it comes, or within the maximum
@@ -833,14 +837,8 @@ final class RecoveryMachine {
                 active.seen.add(id);
                 PendingReset pending = session == null ? null : session.pending;
                 if (session != null && pending != null && pending.asked.containsKey(producerId)) {
-                    Long disabled = disabledAmongAsked(pending);
-                    if (disabled != null) {
-                        // a producer asked for is gone: that is what the reset is not made for, and it is reported
-                        resetNotMadeForDisabledProducer(session, disabled, mono());
-                    } else {
-                        // the session has what the recovery sent: a reset now would drop it
-                        cancelReset(session, mono(), true);
-                    }
+                    // the session has what the recovery sent: a reset now would drop it
+                    cancelResetQuietly(session, mono());
                 }
                 if (!active.accepted) {
                     // a snapshot complete says the API took the request, whatever it answers later
@@ -849,6 +847,10 @@ final class RecoveryMachine {
                 if (track.active == active && active.seen.containsAll(active.awaited)) {
                     complete(track, active, mono(), true);
                 }
+            } else if (!active.accepted && session != null) {
+                // a session taken out of the recovery, or one it never waited for, changes nothing for itself,
+                // but its marker still says the API took the request
+                accepted(track, active, mono());
             }
             return;
         }
@@ -879,25 +881,133 @@ final class RecoveryMachine {
 
     /**
      * A session's dispatcher discarded a message of the recovery, or its snapshot complete, because the client had
-     * the producer disabled: what the recovery sent did not reach the session. The recovery in flight, or the event
-     * recovery, is marked for the session, and what it does when it ends is decided there: see {@link #complete}
-     * and {@link #eventCompleted}. A request that is neither is ignored, as is a session that is being reset, whose
-     * recoveries are given up and asked for again.
+     * the producer disabled: what the recovery sent did not reach the session. It is acted on here, not when the
+     * recovery ends, so that no way a recovery ends needs to know of it.
+     *
+     * <p>A session the recovery waits for, and has not heard from, is taken out of it: see {@link
+     * #takeOutOfRecovery}. A session that takes no snapshot completes, which the recovery does not wait for, gets
+     * the gap that asks for the recovery again, whether the recovery is in flight or has completed on the marker of
+     * another session already: its payload may reach it after that. A session that has supplied its marker has
+     * what the request sent, and a duplicate dropped later says nothing against it. A request that ended without
+     * completing is asked for again anyway, and a session that is being reset has its recoveries given up and asked
+     * for again, as has a request that is neither.
      */
     void recoveryDiscarded(int id, long producerId, long requestId) {
         Track track = known(producerId);
         SessionState session = sessions.get(id);
-        if (track == null || session == null || session.underway != 0 || !session.lanes.containsKey(producerId)) {
+        if (track == null
+                || session == null
+                || requestId == 0
+                || session.underway != 0
+                || !session.lanes.containsKey(producerId)) {
             return;
         }
         Active active = track.active;
         if (active != null && active.requestId == requestId) {
-            active.discarded.add(id);
+            if (active.awaited.contains(id)) {
+                if (!active.seen.contains(id)) {
+                    takeOutOfRecovery(track, active, session);
+                }
+            } else if (!session.info.takesSnapshotComplete()) {
+                retryWhatWasDropped(track, session, recoveryStart(track, active));
+                downWhileDropped(track);
+            }
             return;
         }
         EventRecovery event = eventRecoveries.get(requestId);
-        if (event != null && event.producerId == producerId) {
-            event.discarded.add(id);
+        if (event != null) {
+            if (event.producerId == producerId && event.awaited.contains(id) && !event.seen.contains(id)) {
+                takeOutOfEventRecovery(event, id);
+            }
+            return;
+        }
+        Finished finished = finished(track, requestId);
+        if (finished != null && !session.info.takesSnapshotComplete()) {
+            retryWhatWasDropped(track, session, finished.from());
+            downWhileDropped(track);
+            maybeRequest(track, mono());
+        }
+    }
+
+    /**
+     * The session leaves the recovery: it has the gap that asks for the recovery again, and the recovery no longer
+     * waits for its snapshot complete. A marker of the session that follows is ignored, as it is no awaited
+     * session; a lost channel gives nothing up for it, as the recovery awaits nothing of it, and merges its loss
+     * into the gap; its checkpoint does not move; and a reset of its own that asked for the recovery is cancelled,
+     * as when it has what the recovery sent. The producer is down for the gap, with its own cause. When it was the
+     * last session awaited the recovery ends as it does when the last one closes, and counts no failure: the gap,
+     * which no recovery in flight covers, asks again.
+     */
+    private void takeOutOfRecovery(Track track, Active active, SessionState session) {
+        long mono = mono();
+        retryWhatWasDropped(track, session, recoveryStart(track, active));
+        active.awaited.remove(session.info.id());
+        active.tookOut = true;
+        PendingReset pending = session.pending;
+        if (pending != null && asks(pending, track, active)) {
+            cancelResetQuietly(session, mono);
+        }
+        downWhileDropped(track);
+        LOG.info(
+                "Recovery {} of producer {} did not reach session {}: the producer was disabled while it arrived;"
+                        + " asked for again once it is enabled",
+                active.requestId,
+                track.id,
+                session.info.id());
+        if (track.active == active
+                && active.seen.containsAll(active.awaited)
+                && (active.accepted || !active.seen.isEmpty())) {
+            complete(track, active, mono, true);
+        }
+    }
+
+    /**
+     * The session's lane has a gap that asks for the recovery again: from the earliest of where the recovery
+     * started, where the producer's gap started when the recovery covered it, and where the lane's own gap
+     * started, which a recovery that was asked for with a window's clamp may have moved on. The gap is merged with
+     * the lane's, so the earlier start is kept, and it has a new number, later than anything the recovery covers,
+     * so it stays open when the recovery ends. A mark of a reset not made yet is cleared: the gap stands for a
+     * recovery that is missing now.
+     */
+    private void retryWhatWasDropped(Track track, SessionState session, long from) {
+        Lane lane = requireNonNull(session.lanes.get(track.id));
+        Gap gap = openGap(lane.gap, from, false);
+        gap.dropped = true;
+        lane.gap = gap;
+    }
+
+    /** Where a recovery's messages begin: its start, or where the producer's gap it covered began, if earlier. */
+    private static long recoveryStart(Track track, Active active) {
+        Gap gap = track.gap;
+        return gap != null && gap.seq <= active.covers ? Math.min(active.after, gap.from) : active.after;
+    }
+
+    /**
+     * The event recovery leaves the session: the sessions still awaited go on, and with none left it ends as
+     * failed, as the client has not got its payload. The caller still hears its request id, which a message of the
+     * request says the API took.
+     */
+    private void takeOutOfEventRecovery(EventRecovery event, int id) {
+        event.awaited.remove(id);
+        if (event.awaited.isEmpty()) {
+            eventRecoveries.remove(event.requestId);
+            endedWithoutCompleting(event);
+            ended(
+                    event,
+                    EventRecoveryStatus.State.FAILED,
+                    "its snapshot was discarded while the producer was disabled");
+            counters.eventAbandoned.incrementAndGet();
+            CompletableFuture<@Nullable Long> reply = replies.remove(event.requestId);
+            if (reply != null) {
+                outbox.reply(reply, event.requestId);
+            }
+            LOG.info(
+                    "Event recovery {} of {} ended, not completed: its snapshot was discarded while the producer was"
+                            + " disabled",
+                    event.requestId,
+                    event.eventId);
+        } else if (event.seen.containsAll(event.awaited)) {
+            eventCompleted(event);
         }
     }
 
@@ -1056,6 +1166,7 @@ final class RecoveryMachine {
             }
             track.disabledNoticed = false;
             downWhileResetting(track);
+            downWhileDropped(track);
             Active active = track.active;
             if (active != null) {
                 if (mono - active.issuedMono > settings.maxRecoveryTime().toMillis()) {
@@ -1250,6 +1361,27 @@ final class RecoveryMachine {
         }
     }
 
+    /**
+     * A producer with a gap that stands for a recovery a session discarded is down for it, with its own cause,
+     * once it can be told: it was disabled when the gap opened, or it came up meanwhile. A processing delay
+     * does not lift it.
+     */
+    private void downWhileDropped(Track track) {
+        if ((!track.down || track.cause == StatusCause.PROCESSING_DELAY) && hasDroppedGap(track)) {
+            markDown(track, StatusCause.RECOVERY_DISCARDED);
+        }
+    }
+
+    private boolean hasDroppedGap(Track track) {
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && lane.gap != null && lane.gap.dropped) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Whether a lane of the producer has the gap of a safety net reset open. */
     private boolean hasAfterResetGap(Track track) {
         for (SessionState session : sessions.values()) {
@@ -1263,6 +1395,7 @@ final class RecoveryMachine {
 
     private void request(Track track, long mono) {
         downWhileResetting(track);
+        downWhileDropped(track);
         long wall = wall();
         long gapStart = oldestGap(track);
         long after = after(track, gapStart);
@@ -1406,15 +1539,13 @@ final class RecoveryMachine {
     }
 
     /**
-     * Every session has seen the snapshot complete: the gaps it covers are closed. With gaps left
+     * Every session that is awaited has seen the snapshot complete: the gaps it covers are closed. With gaps left
      * that opened since, one more recovery; with none, the producer is up.
      *
-     * <p>A session that discarded part of what the recovery sent, because the client had the producer disabled,
-     * did not get it: its gap stays, opened from where this recovery began when it had none, and its checkpoint
-     * does not move, whether the producer is enabled now or not. The other sessions' gaps close as above. The
-     * attempt then ends as a given-up one does: nothing counts as failed, no backoff starts, the producer
-     * is not up for it and has not recovered, and the gap that stayed asks for the recovery again as soon as the
-     * producer can be asked for.
+     * <p>A session taken out of the recovery because it discarded what it sent has a gap of its own that no
+     * recovery in flight covers, which stays, and its checkpoint does not move. When no session that remains saw
+     * the snapshot complete the recovery delivered nothing: it ends as a given-up one does, nothing counts as failed,
+     * no backoff starts, and the producer has not recovered.
      *
      * <p>A reset waiting for this recovery is cancelled, as for any recovery that ends before the
      * reset is made.
@@ -1430,24 +1561,14 @@ final class RecoveryMachine {
             producers.setRecoveryInfo(
                     track.id, new Recovery(active.after, active.issuedWall, active.requestId, settings.nodeId(), true));
         }
+        // sessions that take no snapshot completes may yet discard its payload: where it began is kept
+        remember(track.finished, new Finished(active.requestId, recoveryStart(track, active)));
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
-        boolean undelivered = false;
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             Gap gap = lane == null ? null : lane.gap;
-            if (lane != null && active.discarded.contains(session.info.id())) {
-                // it did not get what the recovery sent: its gap stays as it is, or begins where the recovery did, and
-                // so does its checkpoint
-                if (gap == null) {
-                    lane.gap = openGap(null, active.after, false);
-                } else {
-                    gap.pendingReset = false;
-                }
-                undelivered = true;
-                continue;
-            }
             // a session the transport is resetting keeps its gap: the reset drops what came since
             if (lane != null && gap != null && gap.seq <= active.covers && session.underway == 0) {
                 lane.gap = null;
@@ -1461,11 +1582,11 @@ final class RecoveryMachine {
         track.failures = 0;
         track.retryAt = 0;
         track.capSpentAt = 0;
-        if (undelivered) {
+        if (active.tookOut && active.seen.stream().noneMatch(sessions::containsKey)) {
             counters.abandoned.incrementAndGet();
             LOG.info(
-                    "Recovery {} of producer {} ended, for {}: a session discarded what it sent while the producer was"
-                            + " disabled, so it is asked for again once the producer can be",
+                    "Recovery {} of producer {} ended, for {}: every session it waited for discarded what it sent while"
+                            + " the producer was disabled",
                     active.requestId,
                     track.id,
                     active.causes);
@@ -1611,11 +1732,21 @@ final class RecoveryMachine {
         }
     }
 
-    private static void remember(ArrayDeque<Ended> ended, Ended one) {
-        ended.addFirst(one);
-        if (ended.size() > ENDED_REMEMBERED) {
-            ended.removeLast();
+    private static <T> void remember(ArrayDeque<T> remembered, T one) {
+        remembered.addFirst(one);
+        if (remembered.size() > ENDED_REMEMBERED) {
+            remembered.removeLast();
         }
+    }
+
+    /** The recovery of the producer that completed with this request id, if it is among the latest. */
+    private static @Nullable Finished finished(Track track, long requestId) {
+        for (Finished one : track.finished) {
+            if (one.requestId() == requestId) {
+                return one;
+            }
+        }
+        return null;
     }
 
     private void rearm(Track track) {
@@ -1624,34 +1755,13 @@ final class RecoveryMachine {
         track.retryAt = 0;
     }
 
-    /**
-     * Every session that awaits the event recovery has seen its snapshot complete. It is completed unless a session
-     * discarded part of what it sent, with the producer disabled: it then ends as failed, with no completion
-     * reported, as the client has not got its payload. A session that closed since says nothing.
-     */
     private void eventCompleted(EventRecovery recovery) {
         eventRecoveries.remove(recovery.requestId);
-        boolean undelivered = recovery.discarded.stream().anyMatch(sessions::containsKey);
-        if (undelivered) {
-            ended(
-                    recovery,
-                    EventRecoveryStatus.State.FAILED,
-                    "its snapshot was discarded while the producer was disabled");
-            counters.eventAbandoned.incrementAndGet();
-        } else {
-            ended(recovery, EventRecoveryStatus.State.COMPLETED, null);
-        }
+        ended(recovery, EventRecoveryStatus.State.COMPLETED, null);
         CompletableFuture<@Nullable Long> reply = replies.remove(recovery.requestId);
         if (reply != null) {
             // its snapshot complete came before the API's answer, and says the API took it
             outbox.reply(reply, recovery.requestId);
-        }
-        if (undelivered) {
-            LOG.info(
-                    "Event recovery {} of {} ended, not completed: its snapshot was discarded while the producer was disabled",
-                    recovery.requestId,
-                    recovery.eventId);
-            return;
         }
         LOG.info("Event recovery {} of {} completed", recovery.requestId, recovery.eventId);
         events.eventRecoveryCompleted(recovery.producerId, recovery.eventId, recovery.requestId);
@@ -2204,6 +2314,21 @@ final class RecoveryMachine {
     }
 
     /**
+     * Cancels the session's pending reset, with the net's backoff, for a reason that is no failure of the net's: the
+     * session has what the recovery sent, or took no part in it. A producer the net asked for that is disabled meanwhile
+     * is what the reset is not made for, and it is reported.
+     */
+    private void cancelResetQuietly(SessionState session, long mono) {
+        PendingReset pending = session.pending;
+        Long disabled = pending == null ? null : disabledAmongAsked(pending);
+        if (disabled != null) {
+            resetNotMadeForDisabledProducer(session, disabled, mono);
+        } else {
+            cancelReset(session, mono, true);
+        }
+    }
+
+    /**
      * A reset that will not be made: its gaps close, and the net waits before it tries again, unless
      * {@code backoff} is false, as for a loss.
      */
@@ -2268,22 +2393,21 @@ final class RecoveryMachine {
 
     /**
      * A producer that is down for a lost queue - a reset, a lost channel or connection, a session that
-     * opened - comes up at the tick once nothing is missing, however it got there: its recovery may
-     * have completed here after the client disabled it, though every session had taken its snapshot
-     * complete while it was enabled, and no status change reaches a disabled producer. A snapshot
-     * complete a session discarded for a disabled producer is no such completion: its gap stays and
-     * the recovery is asked for again. {@link #upIfNothingMissing} decides: connected, the first recovery done, no
-     * recovery in flight and no gap but a reset's not made yet, whose recoveries are in flight. A
-     * reset with the transport and a channel to be opened again leave a gap, so they keep it down
-     * too, and the feed's closing does, here. A cause that has its own way back stays: a processing
-     * delay lifts in {@link #checkDelay}, an unsubscribed or silent producer with its alive and the
-     * recovery of its gap, a failed one with its cool-down.
+     * opened - or for a recovery a session discarded comes up at the tick once
+     * nothing is missing, however it got there: its recovery may have completed here after the client
+     * disabled it, though every session had taken its snapshot complete while it was enabled, and no
+     * status change reaches a disabled producer. {@link #upIfNothingMissing} decides: connected, the
+     * first recovery done, no recovery in flight and no gap but a reset's not made yet, whose recoveries
+     * are in flight. A reset with the transport and a channel to be opened again leave a gap, so they
+     * keep it down too, and the feed's closing does, here. A cause that has its own way back stays: a
+     * processing delay lifts in {@link #checkDelay}, an unsubscribed or silent producer with its alive and
+     * the recovery of its gap, a failed one with its cool-down.
      */
     private void upIfNothingKeepsItDown(Track track) {
         if (track.down
                 && !closing
                 && switch (track.cause) {
-                    case SAFETY_NET_RESET, CHANNEL_LOST, CONNECTION_LOST, SESSION_OPENED -> true;
+                    case RECOVERY_DISCARDED, SAFETY_NET_RESET, CHANNEL_LOST, CONNECTION_LOST, SESSION_OPENED -> true;
                     default -> false;
                 }) {
             upIfNothingMissing(track);
@@ -2569,6 +2693,8 @@ final class RecoveryMachine {
          * an event recovery asked for later.
          */
         final ArrayDeque<Ended> endedEvents = new ArrayDeque<>();
+        /** Its last recoveries that completed, newest first, at most {@code ENDED_REMEMBERED}. */
+        final ArrayDeque<Finished> finished = new ArrayDeque<>();
         /** Samples taken up to this time are not the safety net's: a recovery was in flight. */
         long pausedUntil;
         /** When an alive made the clock offset fresh again after it was stale, monotonic; 0 before the first alive. */
@@ -2648,6 +2774,8 @@ final class RecoveryMachine {
         boolean pendingReset;
         /** Whether it is the gap of a reset handed to the transport, which the queue's replacement left open. */
         boolean afterReset;
+        /** Whether it stands for a recovery whose messages the session discarded, with the producer disabled. */
+        boolean dropped;
 
         Gap(long from, long seq, boolean pendingReset) {
             this.from = from;
@@ -2676,12 +2804,12 @@ final class RecoveryMachine {
         final Set<Integer> awaited;
 
         final Set<Integer> seen = new HashSet<>();
-        /** The sessions that discarded a message of it, or its snapshot complete, with the producer disabled. */
-        final Set<Integer> discarded = new HashSet<>();
         /** Why it was asked for, and what joined it since. */
         final Set<StatusCause> causes = EnumSet.noneOf(StatusCause.class);
 
         boolean accepted;
+        /** Whether a session was taken out of it for discarding what it sent, with the producer disabled. */
+        boolean tookOut;
         /** When the API accepted it, or a snapshot complete said so, on the monotonic clock. */
         long acceptedAt;
         /**
@@ -2732,8 +2860,6 @@ final class RecoveryMachine {
 
         final Set<Integer> awaited;
         final Set<Integer> seen = new HashSet<>();
-        /** The sessions that discarded a message of it, or its snapshot complete, with the producer disabled. */
-        final Set<Integer> discarded = new HashSet<>();
         /**
          * When the API accepted it, or a session that awaits it last took a message of it, or one
          * queued ahead of it.
@@ -2764,6 +2890,9 @@ final class RecoveryMachine {
 
     /** A recovery or an event recovery that ended without completing: its id, and its place in the order sent. */
     private record Ended(long requestId, long seq) {}
+
+    /** A recovery that completed: its id, and where its messages began. */
+    private record Finished(long requestId, long from) {}
 
     /** An event recovery waiting for a session's reset to be done. */
     private record DeferredEvent(

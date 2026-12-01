@@ -45,5 +45,10 @@ public enum ProducerStatusCause {
      * Down: recovery failed as many times in a row as the SDK tries; it tries again after a
      * cool-down, or at once when an alive comes after a gap. Reason {@code OTHER}.
      */
-    RECOVERY_FAILED
+    RECOVERY_FAILED,
+    /**
+     * Down: a session discarded a recovery's messages while the client had the producer disabled, so
+     * it still misses what they sent; the recovery is asked for again. Reason {@code OTHER}.
+     */
+    RECOVERY_DISCARDED
 }
