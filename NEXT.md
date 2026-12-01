@@ -739,13 +739,16 @@ and REST workers post facts to it; it decides and posts work out.
   recovery, since a lost queue asks for one anyway, only an earlier start for a loss
   shortly after a recovery, or while the session lags behind one; a session that saw
   the `snapshot_complete` has taken all it sent and starts at its checkpoint, as
-  before. A recovery starts from the oldest open gap: after a lost connection, the oldest
+  before. The same start is where the resume point (below) stays meanwhile, and what the
+  safety net's window check compares. A recovery starts from the oldest open gap: after a lost connection, the oldest
   checkpoint among the sessions that receive the producer. A gap keeps its start until
   a recovery that covers it completes. A client-supplied recovery-from timestamp
   (existing setter) seeds every session's checkpoint at `open()`; set once `open()` has
   begun, it is ignored with a warning (0.0.x took it until the first up). To resume after a
   restart, a client persists the producer's resume point, the oldest of its open gaps'
-  starts and its sessions' checkpoints, and passes it back through
+  starts and its sessions' checkpoints - for a session that does not see a recovery's
+  `snapshot_complete`, the recovery's start while its queue may still hold what it sent,
+  as above, so a restart then asks for that again - and passes it back through
   `setProducerRecoveryFromTimestamp`. `Producer.getTimestampForRecovery()` reports it
   once the feed is open, as the actor publishes it after each fact, and the client's own
   value before; 0.0.x reported the last alive, which can be ahead of both (KD-28).
@@ -1064,7 +1067,11 @@ and REST workers post facts to it; it decides and posts work out.
     window check below still holds. The reset drops the queue's messages, and a recovery repeats them only from the
     producer's stateful recovery window on: a session whose checkpoint of any enabled producer
     it receives lies before the start that request would be clamped to - it has lagged longer
-    than the window - is not reset. The start is
+    than the window - is not reset. The checkpoint here is where what the queue may still hold
+    begins: for a session that does not see a recovery's `snapshot_complete`, the start of a
+    completed recovery it has not been seen to take, which the reset drops too; one the window
+    clamped began before it, so such a session lags instead of being reset until it has taken
+    what came after. The start is
     moved on by a margin, ten minutes at most half the window, for the time from the last
     acceptance to the recovery asked into the new queue, which is clamped later: a margin for
     that time, not a proof that the checkpoint stays inside. It is reported lagging instead (once per episode, as with the cap
