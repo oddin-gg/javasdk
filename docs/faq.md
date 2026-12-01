@@ -129,7 +129,8 @@ sport whose tournaments cannot load fails the call under `THROW`, and is left ou
 `onProducerStatusChange` gives 0.0.x's reason; `onProducerCauseChange` gives the cause in detail:
 `UNSUBSCRIBED`, `ALIVE_INTERVAL_VIOLATION` (no alive for longer than the maximum inactivity, 20 s
 by default), `PROCESSING_QUEUE_DELAY_VIOLATION` (a session processes the producer too late),
-`CONNECTION_LOST`, `CHANNEL_LOST`, `SESSION_OPENED`, `SAFETY_NET_RESET`, `RECOVERY_FAILED`. It
+`CONNECTION_LOST`, `CHANNEL_LOST`, `SESSION_OPENED`, `SAFETY_NET_RESET`, `RECOVERY_FAILED`,
+`RECOVERY_DISCARDED` (a recovery arrived while you had the producer disabled, and is asked for again). It
 comes back up when the recovery completes.
 
 ### How long does a recovery take, and what if it fails?

@@ -2918,13 +2918,34 @@ class SafetyNetTest {
         assertThat(feed.resets).isEmpty();
     }
 
+    @Test
+    void aSessionTakenOutOfARecoveryItsResetWaitsForIsNotResetEvenWhenTheProducerIsEnabledAgain() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+
+        feed.producers.setProducerState(PRE, false);
+        feed.machine.recoveryDiscarded(1, PRE, pre.requestId());
+        feed.producers.setProducerState(PRE, true);
+        feed.accept(pre);
+        feed.accept(live);
+
+        assertThat(feed.resets)
+                .as("what prematch sent did not reach the session")
+                .isEmpty();
+        assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
+        assertThat(feed.failureReasons).containsExactly("producer disabled");
+    }
+
     // ---- a producer that is enabled again is brought up once nothing keeps it down
 
     // The recoveries here complete in the machine after the client disabled the producer, as they do when a session's
     // dispatcher took the snapshot complete while it was enabled and the actor handles the fact after the client
     // disabled it: the machine then has nothing to bring up, and no status change reaches the producer later. A
-    // snapshot complete the dispatcher discarded does not complete its recovery at all, which the machine's own tests
-    // show.
+    // snapshot complete a session discarded for a disabled producer is no such completion: the session has a gap that
+    // asks for the recovery again, which the machine's own tests show.
 
     /**
      * Live's recovery of a reset it was disabled through, asked for when it was enabled, and then completed
@@ -3110,6 +3131,37 @@ class SafetyNetTest {
             feed.advance(Duration.ofSeconds(1));
         }
         assertThat(feed.producers.isProducerDown(PRE)).isTrue();
+    }
+
+    @Test
+    void
+            aProducerDownForARecoveryASessionDiscardedIsBroughtUpOnceItIsEnabledAgainAfterTheRetryCompletedWhileDisabled() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        Outbox.Call.Snapshot recovered = feed.lastSnapshot(LIVE);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        Outbox.Call.Snapshot again = feed.lastSnapshot(LIVE);
+        assertThat(again.requestId()).isNotEqualTo(recovered.requestId());
+
+        // it completes after the client disabled the producer again, and nothing tells the producer up
+        feed.producers.setProducerState(LIVE, false);
+        feed.complete(again, 1);
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isZero();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+        assertThat(feed.snapshots(LIVE)).as("no further recovery was needed").hasSize(2);
     }
 
     @Test

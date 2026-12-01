@@ -1062,7 +1062,8 @@ and REST workers post facts to it; it decides and posts work out.
     passes, so an alive that comes before the tick does not send the recovery while the producer
     reports up, and at the tick for one whose request is still held back; a producer disabled for
     any other gap is not put down for it, as before. A producer that is down for a lost queue - a reset,
-    a lost channel or connection, a session that opened - and enabled comes up at the tick once
+    a lost channel or connection, a session that opened - or for a recovery a session discarded (below),
+    and enabled, comes up at the tick once
     nothing is missing, that is with no gap and no recovery in flight, connected and its first
     recovery done: a recovery that completed in the actor after the client disabled it - every session
     had taken its `snapshot_complete` while it was enabled - raised no change to bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the client was not told it up yet), once; the feed's closing, a gap or a
@@ -1072,15 +1073,23 @@ and REST workers post facts to it; it decides and posts work out.
     bet stop, bet settlement, its rollback, bet cancel, its rollback or a fixture change) is told to the
     actor once per request and session, and a `snapshot_complete` always, before the completion
     itself; a live message, which carries none, tells nothing, and neither does a producer outside the
-    session's interest. The recovery in flight, or the event recovery, is then marked for that session.
-    When the last session has seen its `snapshot_complete` - the producer enabled at that moment or not -
-    the sessions that received it close their gaps and move their checkpoints as usual, and the session
-    that discarded keeps its gap, opened from where the recovery began if it had none, and keeps its
-    checkpoint: the attempt ends like a given-up one, with no failure counted and no backoff, the
-    producer is not up for it, and the gap asks for the recovery again at the first tick at which the
-    producer is enabled - at once when it is enabled already. An event recovery marked so ends as `FAILED`
-    with no completion reported; its caller still hears its request id, since the `snapshot_complete`
-    says the API took the request. A disabled producer's lanes keep no stale
+    session's interest. The machine acts on it at once. A session the recovery in flight waits for,
+    and has not heard from, leaves it: the recovery no longer waits for its `snapshot_complete`, its
+    checkpoint does not move, a reset of its own that asked for the recovery is cancelled, and its
+    lane has a gap of its own that asks for the recovery again - from where the recovery began, or the
+    producer's gap it covered, or the lane's gap, whichever is earliest - and that no recovery in flight
+    covers, so it stays open when the recovery ends. The producer is down for that gap with the cause
+    `RECOVERY_DISCARDED`; a producer that is disabled at that moment is put down at the first tick
+    after it is enabled. When the session
+    was the last one awaited the recovery ends as it does when the last one closes, counted as
+    abandoned and not as failed, and the producer has not recovered; otherwise the sessions that
+    received it close their gaps and move their checkpoints as usual. A session that takes no
+    `snapshot_complete`, which the recovery does not wait for, gets the same gap when it discards the
+    payload, also after the recovery completed on the marker of another session, within the last eight
+    recoveries of the producer; one that ended without completing is asked for again anyway. An event
+    recovery goes on with the sessions that remain, and ends as `FAILED` with no completion reported
+    when none does; its caller still hears its request id, since a message of the request says the
+    API took it. A disabled producer's lanes keep no stale
     window, nor last age, and a sample taken before the tick that saw it disabled does not put
     them back. A session lags until none of its lanes is behind: its producer enabled, its offset
     fresh, and its stale window begun or its last age over the limit. The on-time sample of one
