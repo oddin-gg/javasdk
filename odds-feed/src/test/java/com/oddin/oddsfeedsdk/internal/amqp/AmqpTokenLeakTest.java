@@ -64,7 +64,7 @@ class AmqpTokenLeakTest {
     @ParameterizedTest
     @ValueSource(strings = {PLAIN, AWKWARD})
     @Timeout(value = 120, threadMode = SEPARATE_THREAD)
-    void aRefusedOpenFailsWithoutTheToken(String token) {
+    void aRefusedOpenFailsWithoutTheToken(String token) throws Exception {
         var seen = new Seen(token);
         try (var logs = LogCapture.of("com.oddin", Level.DEBUG);
                 var library = LogCapture.of("com.rabbitmq", Level.DEBUG)) {
@@ -171,7 +171,7 @@ class AmqpTokenLeakTest {
         }
 
         /** An open that must fail: what it throws, whole, is kept. */
-        void open(String why) {
+        void open(String why) throws InterruptedException {
             var events = new Recorded();
             try (var transport = transport(events)) {
                 var thrown = assertThatThrownBy(transport::open)
@@ -180,6 +180,8 @@ class AmqpTokenLeakTest {
                         .actual();
                 said.add(why + ", the exception as it prints: " + printed(thrown));
                 said.add(why + ", what the listener was told: " + String.join(" | ", events.told));
+                // the broker lists a connection until it has finished closing it, a moment after the open failed
+                await(() -> feed.openConnections().isEmpty());
                 assertThat(feed.openConnections())
                         .as("nothing is left open after " + why)
                         .isEmpty();
