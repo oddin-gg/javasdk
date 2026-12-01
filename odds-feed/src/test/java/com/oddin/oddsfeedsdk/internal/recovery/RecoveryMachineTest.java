@@ -3305,6 +3305,59 @@ class RecoveryMachineTest {
     }
 
     @Test
+    void aLaneThatTookMoreThanTheAliveChannelSawIsHeldUntilItsCheckpointPassesTheMarkToo() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        // the alive channel takes a subscribed alive, then none for longer than the margin, while session 2 takes
+        // live messages: its checkpoint is ahead of everything the alive channel saw
+        split.clock.advance(Duration.ofSeconds(55));
+        split.alive(LIVE);
+        long safePoint = split.now();
+        split.clock.advance(Duration.ofSeconds(25));
+        split.live(2, LIVE, Duration.ZERO);
+        long checkpoint = split.machine.checkpoint(2, LIVE);
+        assertThat(checkpoint)
+                .as("the lane's checkpoint is past the margin from the alive channel's marks")
+                .isGreaterThan(safePoint + split.settings.maxInactivity().toMillis());
+        // the producer's clock steps back to the safe point: its now and the last alive's mark lie there
+        split.machine.alive(LIVE, safePoint, split.feedClock.stamp(), true);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(Instant.ofEpochMilli(safePoint)).isAfter(recovery.after());
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("what session 2 took is before the mark: the recovery's payload may be queued behind it")
+                .isEqualTo(recovery.after());
+    }
+
+    @Test
+    void aRecoveryTheLowPrioritySessionPassedTheMarkOfIsNotAskedForAgainWithALaterOne() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, first.requestId());
+        // session 2 takes alives past the first one's mark
+        split.runWithAlives(Duration.ofSeconds(60));
+        assertThat(Instant.ofEpochMilli(split.machine.checkpoint(2, LIVE))).isAfter(first.after());
+        // a later recovery, whose mark session 2 has not passed
+        split.clock.advance(Duration.ofSeconds(5));
+        split.live(2, LIVE, Duration.ZERO);
+        split.unsubscribed(LIVE);
+        Outbox.Call.Snapshot second = split.lastSnapshot(LIVE);
+        assertThat(second.requestId()).isNotEqualTo(first.requestId());
+        assertThat(second.after()).isAfter(first.after());
+        split.complete(second, 1);
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("what session 2 took of the first is not in its queue any more")
+                .isEqualTo(second.after());
+    }
+
+    @Test
     void anAliveStampedBeforeTheProducerClockSteppedBackQueuedAheadOfTheRecoveryDoesNotPassTheMark() {
         Harness split = splitFeedRecoveringLivesOwnGap();
         Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
@@ -3498,6 +3551,26 @@ class RecoveryMachineTest {
 
         assertThat(split.timestampForRecovery(LIVE))
                 .as("nothing of it for longer than the snapshot complete timeout and the margin")
+                .isEqualTo(Instant.ofEpochMilli(split.machine.checkpoint(2, LIVE)));
+    }
+
+    @Test
+    void aRecoveryCompletedOnTheApisAnswerIsHeldJustPastTheSnapshotCompleteTimeoutAndTheMargin() {
+        Harness split = splitFeedWhoseHighPrioritySessionClosed();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.runWithAlives(Duration.ofMinutes(4));
+        // a message of its snapshot: it is still being published
+        split.machine.processed(2, LIVE, split.now(), split.feedClock.stamp(), recovery.requestId());
+        Duration wait = split.settings.snapshotCompleteTimeout().plus(split.settings.maxInactivity());
+
+        split.runWithAlives(wait.minusSeconds(10));
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("just inside the snapshot complete timeout and the margin")
+                .isEqualTo(recovery.after());
+
+        split.runWithAlives(Duration.ofSeconds(20));
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("just past it")
                 .isEqualTo(Instant.ofEpochMilli(split.machine.checkpoint(2, LIVE)));
     }
 
