@@ -825,9 +825,13 @@ and REST workers post facts to it; it decides and posts work out.
   held until the producer's clock has passed where it was and the margin: a longer hold, an
   earlier resume point and a larger recovery after a loss meanwhile, never a gap. A stamp
   given ahead by a bad value, less than a day, lengthens the holds that follow the same way
-  while it is the highest; one more than a day ahead does not count; and one queued ahead of
-  a recovery's payload and taken after its completion releases its hold: the feed's stamps
-  are trusted, as for the checkpoints. So one
+  while it is the highest; one more than a day ahead counts neither for the highest stamp nor
+  for what a session passes the mark with; and one less far ahead, queued ahead of a recovery's
+  payload and taken after its completion, releases its hold: the feed's stamps are trusted, as
+  for the checkpoints. A producer clock that steps back or jumps forward, as opposed to
+  running steadily ahead or behind, is not handled: points and holds assume the producer's
+  clock is monotonic, as the producers are services with synchronised clocks, and a step is
+  an operational fault. So one
   message or alive stamped in the producer's future, from a
   component's fast clock or a bad value, moves neither past what the producer has
   sent: a request is not refused for a start ahead of the producer, and a client does
