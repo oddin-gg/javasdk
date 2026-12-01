@@ -763,7 +763,10 @@ and REST workers post facts to it; it decides and posts work out.
   restart, a client persists the producer's resume point, the oldest of its open gaps'
   starts and its sessions' checkpoints - for a session that does not see a recovery's
   `snapshot_complete`, the recovery's start while its queue may still hold what it sent,
-  as above, so a restart then asks for that again - and passes it back through
+  as above, so a restart then asks for that again; right after the feed's first recovery,
+  a full snapshot, the point therefore stays a full snapshot until each such session has
+  taken something past that recovery's mark, the maximum inactivity after it completed at
+  least - and passes it back through
   `setProducerRecoveryFromTimestamp`. `Producer.getTimestampForRecovery()` reports it
   once the feed is open, as the actor publishes it after each fact, and the client's own
   value before; 0.0.x reported the last alive, which can be ahead of both (KD-28).
