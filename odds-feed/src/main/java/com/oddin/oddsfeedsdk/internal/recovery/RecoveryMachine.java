@@ -923,11 +923,15 @@ final class RecoveryMachine {
      * dispatcher gives the mark no later than the SDK's clock when the delivery arrived already, which is earlier,
      * so a delivery that arrived before the producer's clock stepped back and was taken after does not move the
      * checkpoint past the step. The stamp, as written, is what passes the mark of a completed recovery: see {@link
-     * #owedUntil}.
+     * #owedUntil}; one more than a day past the SDK's clock does not, as it does not count for the producer's highest
+     * stamp either.
      */
     private static void took(Lane lane, long generatedAt, long markAt, Stamp taken) {
         lane.checkpoint = Math.max(lane.checkpoint, Math.min(markAt, taken.wall()));
-        lane.stamped = Math.max(lane.stamped, generatedAt);
+        if (generatedAt - taken.wall() <= FAR_AHEAD) {
+            // a bad value, not a clock: it would pass every later mark, as it does not count for the highest stamp
+            lane.stamped = Math.max(lane.stamped, generatedAt);
+        }
     }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */

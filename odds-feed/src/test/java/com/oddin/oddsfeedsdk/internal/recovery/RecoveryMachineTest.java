@@ -3793,6 +3793,26 @@ class RecoveryMachineTest {
                 .isEqualTo(Instant.ofEpochMilli(split.now()));
     }
 
+    /**
+     * Low priority session 2 takes a live message stamped two days ahead, a bad value. A recovery then
+     * completes on session 1's marker, and session 2 takes a message sent before the completion: the hold
+     * stands. The stamp more than a day past the SDK's clock does not count for what session 2 passes the
+     * mark with either; counted, it would pass every later mark and release every later hold.
+     */
+    @Test
+    void aStampFarPastTheSdksClockTakenByALaneReleasesNoLaterHold() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        long farAhead = split.now() + Duration.ofDays(2).toMillis();
+        split.machine.processed(2, LIVE, farAhead, split.now(), split.feedClock.stamp(), 0);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        split.machine.processed(2, LIVE, split.now(), split.feedClock.stamp(), 0);
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("a message sent before the completion, after the bad stamp")
+                .isEqualTo(recovery.after());
+    }
+
     /** An alive of the live producer, on the SDK's clock, received {@code delay} after it was stamped. */
     private static void delayedAlive(Harness feed, long delay, boolean subscribed) {
         feed.machine.alive(LIVE, feed.now() - delay, feed.feedClock.stamp(), subscribed);
