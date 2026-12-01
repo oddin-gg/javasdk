@@ -5002,6 +5002,31 @@ class RecoveryMachineTest {
         }
     }
 
+    /**
+     * Two sessions await an event recovery; the one that saw its snapshot complete closes, then the
+     * other closes without one. A session got the snapshot: it completes.
+     */
+    @Test
+    void anEventRecoveryASessionSawBeforeItClosedCompletesWhenTheLastAwaitedCloses()
+            throws ExecutionException, InterruptedException {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        Outbox.Call event = feed.calls.getLast();
+        feed.accept(event);
+        feed.machine.snapshotComplete(1, LIVE, event.requestId());
+        feed.close(1);
+        assertThat(statusOf(event).state())
+                .as("session 2 still awaits it")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+        feed.close(2);
+        assertThat(done(reply)).isEqualTo(event.requestId());
+        assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+        assertThat(feed.events).containsExactly("event recovery " + event.requestId() + " of " + MATCH + " completed");
+    }
+
     private static void assertNotAwaited(EventRecoveryStatus status) {
         assertThat(status.state()).isEqualTo(EventRecoveryStatus.State.FAILED);
         assertThat(status.reason()).isEqualTo(EventRecoveryStatuses.NOT_AWAITED);
