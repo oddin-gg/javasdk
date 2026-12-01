@@ -1108,7 +1108,9 @@ and REST workers post facts to it; it decides and posts work out.
     recovery goes on with the sessions that remain, and ends as `FAILED` with no completion reported
     when none does; its caller still hears its request id, since a message of the request says the
     API took it, and the `snapshot_complete` of a session that left says so too while others are
-    still awaited, so a later failure of the API's answer changes nothing. A disabled producer's lanes keep no stale
+    still awaited, so a later failure of the API's answer changes nothing. A discard that comes after its session's
+    close at shutdown takes that session out of the recoveries it names all the same, so its marker, which follows,
+    completes none: an event recovery with no session left ends as `FAILED`. A disabled producer's lanes keep no stale
     window, nor last age, and a sample taken before the tick that saw it disabled does not put
     them back. A session lags until none of its lanes is behind: its producer enabled, its offset
     fresh, and its stale window begun or its last age over the limit. The on-time sample of one
