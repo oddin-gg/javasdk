@@ -30,7 +30,8 @@ import org.slf4j.LoggerFactory;
  * already moved when the message that needs the clamp is handled: the session's copy of that very
  * alive, or a message queued behind a callback while the alive dispatcher went on. Each producer
  * keeps the offsets of its alives over the window, in a small array that is replaced whole, so a
- * reader never waits for the alive dispatcher. Safe for concurrent use.
+ * reader never waits for the alive dispatcher. No mark is later than the SDK's own clock when the
+ * delivery arrived. Safe for concurrent use.
  */
 public final class ClockOffsets {
 
@@ -154,11 +155,17 @@ public final class ClockOffsets {
      * taken as none. A clamp is logged, once a minute per producer. What the client sees of the
      * message, and the live state, keep the stamp.
      *
+     * <p>The mark is no later than the SDK's own clock when the delivery arrived either: a producer's
+     * clock that runs ahead of the SDK's counts as the SDK's, so if it steps back, no mark taken while
+     * it ran ahead lies after what it sends next - also of a delivery that arrived before the step and
+     * is handled after it, before an alive has shown the step. That is not logged: it is the producer's
+     * own clock, not a stamp ahead of it.
+     *
      * @param generatedAt the message's timestamp, epoch millis by the producer's clock
      * @param received when the SDK received it, both readings of its clock
      */
     long mark(long producerId, long generatedAt, Stamp received) {
-        return clamp(producerId, generatedAt, producerNow(producerId, received), received);
+        return Math.min(clamp(producerId, generatedAt, producerNow(producerId, received), received), received.wall());
     }
 
     /**
@@ -203,7 +210,7 @@ public final class ClockOffsets {
                 }
             }
         }
-        return found ? smallest : clamp(producerId, generatedAt, now, received);
+        return Math.min(found ? smallest : clamp(producerId, generatedAt, now, received), received.wall());
     }
 
     /** The producer's now when the SDK received a message, by the most cautious offset kept. */

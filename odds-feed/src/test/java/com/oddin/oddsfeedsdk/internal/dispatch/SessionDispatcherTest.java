@@ -266,13 +266,17 @@ class SessionDispatcherTest {
                 .isEqualTo(ahead);
     }
 
+    /**
+     * A stamp within a second of the producer's now is not clamped to it, but no mark is later than the
+     * SDK's clock when the delivery arrived: a producer's clock ahead of the SDK's counts as the SDK's.
+     */
     @Test
-    void theRecoveryActorTakesAStampAheadByNoMoreThanASecondAsItIs() {
+    void theRecoveryActorTakesAStampAheadByNoMoreThanASecondNoLaterThanTheSdksClockAtReceipt() {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         long ahead = System.currentTimeMillis() + 500;
         handle(dispatcher, FeedMessages.stampedAt(Fixtures.read(BET_STOP), ahead));
         assertThat(lastReceived.toEpochMilli()).as("received before the stamp").isLessThan(ahead);
-        assertThat(facts.marks).containsExactly(ahead);
+        assertThat(facts.marks).containsExactly(lastReceived.toEpochMilli());
     }
 
     /** The first alive of a producer, stamped far ahead, has no offset before it: the channel's mark is the copy's. */

@@ -92,8 +92,11 @@ class ClockOffsetsTest {
     void beforeTheFirstAliveOfAProducerTheOffsetIsNoneAndTheSdksOwnClockClampsTheStamp() {
         assertThat(offsets.mark(2, 110_000 + TEN_MINUTES, Stamp.of(110_000))).isEqualTo(110_000);
         assertThat(offsets.mark(2, 110_000 + 1_000, Stamp.of(110_000)))
-                .as("within a second")
-                .isEqualTo(111_000);
+                .as("within a second, but no later than the SDK's clock at receipt")
+                .isEqualTo(110_000);
+        assertThat(offsets.mark(2, 110_000 - 1_000, Stamp.of(110_000)))
+                .as("behind it, as it is")
+                .isEqualTo(109_000);
     }
 
     /** The first alive of a producer has no offset before it, and is the only one after it. */
@@ -226,9 +229,33 @@ class ClockOffsetsTest {
 
         received = 180_000;
         offsets.alive(1, received + TEN_MINUTES, Stamp.of(received));
-        assertThat(offsets.mark(1, received + TEN_MINUTES, Stamp.of(received)))
-                .as("a minute after the first alive of the new clock, it is the producer's now")
-                .isEqualTo(received + TEN_MINUTES);
+        assertThat(offsets.mark(1, received + TEN_MINUTES - 1_000, Stamp.of(received)))
+                .as("a minute after the first alive of the new clock, it is the producer's now, but no later than"
+                        + " the SDK's clock at receipt")
+                .isEqualTo(received);
+        assertThat(offsets.mark(1, received - 1_000, Stamp.of(received)))
+                .as("a stamp behind the SDK's clock, by the new producer's clock, as it is")
+                .isEqualTo(received - 1_000);
+    }
+
+    /**
+     * The producer's clock runs ten minutes ahead, taken a minute on, and a message stamped by it arrives;
+     * the clock then steps back to the SDK's, and the session's dispatcher handles the message five seconds
+     * later, before an alive has shown the step. Its mark is no later than the SDK's clock when it arrived,
+     * not when it was handled: a checkpoint moved to the later time would pass what the producer sent after
+     * the step, which is still behind the message.
+     */
+    @Test
+    void aDeliveryOfAClockAheadHandledAfterTheClockSteppedBackIsMarkedNoLaterThanItsArrival() {
+        long received = 100_000;
+        for (int i = 0; i <= 7; i++) {
+            received = 100_000 + 10_000L * i;
+            offsets.alive(1, received + TEN_MINUTES, Stamp.of(received));
+        }
+        long arrived = received + 500;
+        assertThat(offsets.mark(1, arrived + TEN_MINUTES - 100, Stamp.of(arrived)))
+                .as("handled five seconds after the step, by when it arrived")
+                .isEqualTo(arrived);
     }
 
     @Test
@@ -238,12 +265,17 @@ class ClockOffsetsTest {
         // the wall clock then steps back an hour; the producer's clock does not
         long hour = Duration.ofHours(1).toMillis();
         var later = new Stamp(1_010_000 - hour, 510_000);
+        // the producer's now is 1 010 000 by the offset moved by the step; the SDK's clock reads an hour less, and
+        // a mark is no later than it: a producer's clock ahead of the SDK's counts as the SDK's
+        assertThat(offsets.mark(1, 1_010_000 - hour - 1_000, later))
+                .as("a stamp behind both, as it is: the step does not lower it")
+                .isEqualTo(1_010_000 - hour - 1_000);
         assertThat(offsets.mark(1, 1_010_000, later))
-                .as("not clamped an hour down")
-                .isEqualTo(1_010_000);
+                .as("the producer's now: no later than the SDK's clock")
+                .isEqualTo(1_010_000 - hour);
         assertThat(offsets.mark(1, 1_010_000 + TEN_MINUTES, later))
-                .as("still clamped to the producer's now")
-                .isEqualTo(1_010_000);
+                .as("still clamped, and no later than the SDK's clock")
+                .isEqualTo(1_010_000 - hour);
     }
 
     /** The age a message has, by its producer's clock, when the SDK's wall clock stepped by {@code step} millis. */
