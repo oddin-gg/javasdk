@@ -3024,6 +3024,33 @@ class RecoveryMachineTest {
         assertThat(split.producers.isProducerDown(LIVE)).isFalse();
     }
 
+    // ---- a discard at shutdown
+
+    @Test
+    void aDiscardOfALowPrioritySessionThatClosedAtShutdownStillTakesThePointBackToWhereTheRecoveryBegan() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        split.clock.advance(Duration.ofSeconds(5));
+        // both sessions have taken live messages since: the point is past where the recovery began
+        split.live(1, LIVE, Duration.ZERO);
+        split.live(2, LIVE, Duration.ZERO);
+        Instant processed = Instant.ofEpochMilli(split.now());
+        assertThat(split.timestampForRecovery(LIVE)).isEqualTo(processed);
+        assertThat(recovered.after()).isBefore(processed);
+
+        // the feed closes its sessions before it waits for their dispatchers: session 2's discard, admitted
+        // before the close, comes after its session closed
+        split.producers.setProducerState(LIVE, false);
+        split.machine.closing();
+        split.close(2);
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("what session 2 did not get is asked for at the next start")
+                .isEqualTo(recovered.after());
+    }
+
     // ---- event recoveries
 
     @Test

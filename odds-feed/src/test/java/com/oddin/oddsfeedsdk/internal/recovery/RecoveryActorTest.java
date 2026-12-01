@@ -1283,6 +1283,58 @@ class RecoveryActorTest {
                 .doesNotContain(StatusCause.CHANNEL_LOST);
     }
 
+    @Test
+    void aDiscardLeftQueuedWhenTheTimeToFinishRunsOutTakesThePointBackToWhereItsRecoveryBegan()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        SessionFacts low = actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), transport);
+        actor.start();
+        actor.up();
+        long lastSubscribed = System.currentTimeMillis();
+        actor.alive(PRE, lastSubscribed, Stamp.of(lastSubscribed), true);
+        actor.alive(LIVE, lastSubscribed, Stamp.of(lastSubscribed), true);
+        long recovered = 0;
+        for (Request first : List.of(api.next(), api.next())) {
+            assertThat(first.after()).as("a full snapshot").isNull();
+            high.snapshotComplete(producerOf(first), first.requestId());
+            if (producerOf(first) == PRE) {
+                recovered = first.requestId();
+            }
+        }
+        awaitUp(PRE);
+        Producer held = requireNonNull(producers.getProducer(PRE));
+        long later = lastSubscribed + 100;
+        // a point is never published past the producer's now
+        awaitPast(later);
+        high.processed(PRE, later, Stamp.of(later), 0);
+        low.processed(PRE, later, Stamp.of(later), 0);
+        awaitTimestampForRecovery(held, Instant.ofEpochMilli(later)::equals, "the messages processed");
+
+        // no time for what is queued when the close comes; the actor is held in a fact until the close begins,
+        // with the low priority session's discard of the completed recovery queued behind it
+        actor.finishWait = Duration.ZERO;
+        var entered = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Processed) {
+                entered.countDown();
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+                while (!actor.closeBegun() && System.nanoTime() - until < 0) {
+                    Thread.onSpinWait();
+                }
+            }
+        };
+        high.processed(PRE, later, Stamp.of(later), 0);
+        assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        low.recoveryDiscarded(PRE, recovered);
+        actor.close();
+
+        assertThat(actor.running()).isFalse();
+        assertThat(held.getTimestampForRecovery())
+                .as("a full snapshot, where the discarded recovery began, not the last subscribed alive")
+                .isNull();
+    }
+
     /**
      * Both producers up on the session, then a message of the prematch producer processed ten
      * seconds after their alives: returns those alives' time, the point now the message's.
