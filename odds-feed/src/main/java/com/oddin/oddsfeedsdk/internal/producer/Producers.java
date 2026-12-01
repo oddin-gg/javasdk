@@ -213,7 +213,8 @@ public final class Producers implements ProducerManager {
      * first up, and a client could set it just after {@code open()}.
      *
      * @throws IllegalArgumentException when it is further back than the producer's stateful recovery
-     *     window, with 0.0.x's message
+     *     window, with 0.0.x's message; so is any negative one, also near {@link Long#MIN_VALUE}, where
+     *     0.0.x's subtraction overflowed and let it through
      */
     @Override
     public void setProducerRecoveryFromTimestamp(long producerId, long timestamp) {
@@ -226,8 +227,11 @@ public final class Producers implements ProducerManager {
         try {
             if (timestamp != 0) {
                 int window = state.get().statefulRecoveryWindowInMinutes();
-                long requested = clock.millis() - timestamp;
-                if (requested > Duration.ofMinutes(window).toMillis()) {
+                // a negative one is further back than any window; for the rest both are at least 0, so
+                // the difference cannot overflow, as it would for one near Long.MIN_VALUE
+                if (timestamp < 0
+                        || clock.millis() - timestamp
+                                > Duration.ofMinutes(window).toMillis()) {
                     throw new IllegalArgumentException(String.format(
                             "Last received message timestamp can not be more than '%s' minutes ago, producerId:%s"
                                     + " timestamp:%s (max recovery = '%s' minutes ago)",
