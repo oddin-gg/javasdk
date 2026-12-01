@@ -91,6 +91,8 @@ final class SessionChannel implements SessionTransport {
     volatile Runnable beforeTaken = () -> {};
     /** A test's hook: runs in a callback that found its channel current, before it tells the loss. */
     volatile Runnable beforeTellingLost = () -> {};
+    /** A test's hook: the decode of a gzip body, which a test has fail the way a JVM can. */
+    volatile GzipDecoder gzipDecoder = GzipBodies::decode;
 
     /**
      * @param connection the transport's connection now, null while it has none
@@ -415,15 +417,26 @@ final class SessionChannel implements SessionTransport {
 
     /** What a delivery's body came to: the bytes to read, or none, and why when a gzip body gave none. */
     @SuppressWarnings("ArrayRecordComponent") // handed on, never compared or hashed
-    private record Read(
-            byte @Nullable [] body, int size, @Nullable String refusal) {}
+    record Read(byte @Nullable [] body, int size, @Nullable String refusal) {}
+
+    /** The decode of a gzip body, as {@link GzipBodies#decode(byte[], int)}. */
+    @FunctionalInterface
+    interface GzipDecoder {
+        byte[] decode(byte[] body, int max) throws GzipBodies.Refused;
+    }
 
     /**
      * The body as the rest of the SDK reads it. One over the maximum message size is refused before
      * anything is decoded, a gzip one is decoded to at most that size, and any other, an unknown
      * content encoding included, is the plain body.
+     *
+     * <p>Whatever else the decode throws is a refusal too, an {@link Error} such as an
+     * {@link OutOfMemoryError} on a body that decodes to near a large maximum included: it leaves
+     * nothing behind but the arrays of this one decode, which are free once it is unwound. Thrown on
+     * from here it would leave {@code handleDelivery} unacknowledged, the client only logs it, and the
+     * channel would be one prefetch credit short for good.
      */
-    private Read read(byte[] body, @Nullable String contentEncoding) {
+    Read read(byte[] body, @Nullable String contentEncoding) {
         if (body.length > maxMessageSize) {
             return new Read(null, body.length, null);
         }
@@ -431,10 +444,12 @@ final class SessionChannel implements SessionTransport {
             return new Read(body, body.length, null);
         }
         try {
-            var decoded = GzipBodies.decode(body, maxMessageSize);
+            var decoded = gzipDecoder.decode(body, maxMessageSize);
             return new Read(decoded, decoded.length, null);
         } catch (GzipBodies.Refused e) {
             return new Read(null, body.length, e.getMessage());
+        } catch (Throwable failed) {
+            return new Read(null, body.length, GzipBodies.failed(failed).getMessage());
         }
     }
 

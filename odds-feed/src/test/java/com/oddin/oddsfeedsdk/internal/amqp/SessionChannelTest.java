@@ -16,8 +16,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Which channel shutdowns are a lost channel. The broker's own close of a channel is seen against
@@ -127,6 +130,55 @@ class SessionChannelTest {
             assertThat(streak.sinceMono()).as("from its own first failure").isEqualTo(startedOnSecond);
         });
         assertThat(channel.refusals()).as("all of them counted").isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @MethodSource("whatTheDecodeCanThrow")
+    void aGzipBodyWhoseDecodeThrowsAnythingButARefusalIsRefusedSoItIsAcknowledged(Throwable failure) {
+        var channel = channelOn(new FakeConnection());
+        var body = new byte[40];
+        channel.gzipDecoder = (compressed, max) -> {
+            throw sneaky(failure);
+        };
+
+        SessionChannel.Read read;
+        try {
+            read = channel.read(body, "gzip");
+        } catch (Throwable escaped) {
+            // as the client sees it: the delivery would be left unacknowledged
+            throw new AssertionError("the decode's " + escaped.getClass().getName() + " left the read");
+        }
+
+        assertThat(read.body()).isNull();
+        assertThat(read.size()).as("as it arrived").isEqualTo(body.length);
+        assertThat(read.refusal())
+                .isEqualTo("a gzip body that cannot be decoded: its decoding failed with "
+                        + failure.getClass().getName());
+    }
+
+    @Test
+    void aPlainBodyAndOneOverTheMaximumNeverReachTheGzipDecoder() {
+        var channel = channelOn(new FakeConnection());
+        channel.gzipDecoder = (compressed, max) -> {
+            throw new AssertionError("decoded");
+        };
+
+        assertThat(channel.read(new byte[40], null).body()).hasSize(40);
+        assertThat(channel.read(new byte[40], "deflate").refusal()).isNull();
+        assertThat(channel.read(new byte[(1 << 20) + 1], "gzip").refusal()).isNull();
+    }
+
+    static Stream<Throwable> whatTheDecodeCanThrow() {
+        return Stream.of(
+                new OutOfMemoryError("Java heap space"),
+                new StackOverflowError(),
+                new ArrayIndexOutOfBoundsException(11),
+                new IllegalStateException("an ended inflater"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException sneaky(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     private final AtomicLong clockNanos = new AtomicLong(1_000);

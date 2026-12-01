@@ -215,6 +215,11 @@ final class GzipBodies {
                 | ((body[at + 3] & 0xFFL) << 24);
     }
 
+    /** The refusal for a decode that failed in a way of its own, an error of the JVM included; names only its class. */
+    static Refused failed(Throwable failure) {
+        return broken("its decoding failed with " + failure.getClass().getName());
+    }
+
     private static Refused broken(String why) {
         return new Refused("a gzip body that cannot be decoded: " + why);
     }
