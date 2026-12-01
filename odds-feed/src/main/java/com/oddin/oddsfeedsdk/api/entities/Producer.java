@@ -39,7 +39,7 @@ public interface Producer {
      * which a session has processed the producer's messages. It never runs ahead of what the
      * sessions' callbacks have finished, so messages queued but not processed are not lost across
      * a restart; it can lag a little behind them. A recovery's messages count as queued until the
-     * session has processed one sent after the recovery completed: for a session that does not take
+     * session has processed one sent after they were all published: for a session that does not take
      * the recovery's snapshot complete, as the low-priority one next to a high-priority one, the
      * point stays at where the recovery began until then, even when the session has processed live
      * messages stamped later. A session closed while the feed runs no longer
