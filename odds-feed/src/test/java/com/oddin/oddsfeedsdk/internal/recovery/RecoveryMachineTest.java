@@ -2984,6 +2984,46 @@ class RecoveryMachineTest {
         assertThat(feed.events).containsExactly("event recovery " + call.requestId() + " of " + MATCH + " completed");
     }
 
+    // ---- a discard told again
+
+    @Test
+    void aDiscardOfACompletedRecoveryToldAgainAsksForNothingMoreThanTheFirstTime() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+        assertThat(split.snapshots(LIVE)).hasSize(2);
+
+        // the dispatcher forgot it among eight others, and tells it again while the retry is in flight
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        split.complete(again, 1);
+        assertThat(split.snapshots(LIVE)).as("the retry covers both").hasSize(2);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+
+        // and once more after the retry completed
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        assertThat(split.snapshots(LIVE)).hasSize(2);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aDiscardToldWhileTheRecoveryWasInFlightAndAgainOnceItCompletedAsksForItOnce() {
+        var split = splitFeed();
+        split.alive(LIVE);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.accept(first);
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        split.machine.snapshotComplete(1, LIVE, first.requestId());
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+        assertThat(split.snapshots(LIVE)).hasSize(2);
+
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        split.complete(again, 1);
+        assertThat(split.snapshots(LIVE)).as("the retry covers both").hasSize(2);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
     // ---- event recoveries
 
     @Test

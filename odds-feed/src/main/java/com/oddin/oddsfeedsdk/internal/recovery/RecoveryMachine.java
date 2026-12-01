@@ -909,11 +909,13 @@ final class RecoveryMachine {
      * <p>A session the recovery waits for, and has not heard from, is taken out of it: see {@link
      * #takeOutOfRecovery}. A session that takes no snapshot completes, which the recovery does not wait for, gets
      * the gap that asks for the recovery again, whether the recovery is in flight or has completed on the marker of
-     * another session already: its payload may reach it after that. A session that has supplied its marker has
-     * what the request sent, and a duplicate dropped later says nothing against it. A request that ended without
-     * completing is asked for again anyway, as is a request that is neither. A session that is being reset is told
-     * the same: the gap its reset leaves starts at its checkpoint, which may be past where the discarded recovery
-     * began, and the recoveries the reset gives up are only those still in flight.
+     * another session already: its payload may reach it after that; once per request, so a discard told again, as
+     * a dispatcher does once it has forgotten the request, does not move the gap past the retry that covers it. A
+     * session that has supplied its marker has what the request sent, and a duplicate dropped later says nothing
+     * against it. A request that ended without completing is asked for again anyway, as is a request that is
+     * neither. A session that is being reset is told the same: the gap its reset leaves starts at its checkpoint,
+     * which may be past where the discarded recovery began, and the recoveries the reset gives up are only those
+     * still in flight.
      */
     void recoveryDiscarded(int id, long producerId, long requestId) {
         Track track = known(producerId);
@@ -927,7 +929,7 @@ final class RecoveryMachine {
                 if (!active.seen.contains(id)) {
                     takeOutOfRecovery(track, active, session);
                 }
-            } else if (!session.info.takesSnapshotComplete()) {
+            } else if (!session.info.takesSnapshotComplete() && active.discarded.add(id)) {
                 retryWhatWasDropped(track, session, recoveryStart(track, active));
                 downWhileDropped(track);
             }
@@ -941,7 +943,9 @@ final class RecoveryMachine {
             return;
         }
         Finished finished = finished(track, requestId);
-        if (finished != null && !session.info.takesSnapshotComplete()) {
+        if (finished != null
+                && !session.info.takesSnapshotComplete()
+                && finished.discarded().add(id)) {
             retryWhatWasDropped(track, session, finished.from());
             downWhileDropped(track);
             maybeRequest(track, mono());
@@ -1594,7 +1598,9 @@ final class RecoveryMachine {
         }
         // sessions that take no snapshot completes may yet discard its payload: where it began is kept. A session
         // taken out of it, or one that takes no snapshot completes, may still take what it sent, ahead of a later one
-        remember(track.finished, new Finished(active.requestId, active.seq, recoveryStart(track, active)));
+        remember(
+                track.finished,
+                new Finished(active.requestId, active.seq, recoveryStart(track, active), active.discarded));
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
@@ -2857,6 +2863,11 @@ final class RecoveryMachine {
         boolean accepted;
         /** Whether a session was taken out of it for discarding what it sent, with the producer disabled. */
         boolean tookOut;
+        /**
+         * The sessions it does not wait for that discarded what it sent: one told again, as a dispatcher does once
+         * it has forgotten the request, has its gap already, or the retry that covers it.
+         */
+        final Set<Integer> discarded = new HashSet<>();
         /** When the API accepted it, or a snapshot complete said so, on the monotonic clock. */
         long acceptedAt;
         /**
@@ -2938,8 +2949,11 @@ final class RecoveryMachine {
     /** A recovery or an event recovery that ended without completing: its id, and its place in the order sent. */
     private record Ended(long requestId, long seq) {}
 
-    /** A recovery that completed: its id, its place in the order sent, and where its messages began. */
-    private record Finished(long requestId, long seq, long from) {}
+    /**
+     * A recovery that completed: its id, its place in the order sent, where its messages began, and the sessions it
+     * did not wait for that discarded them, which a discard told again tells nothing new.
+     */
+    private record Finished(long requestId, long seq, long from, Set<Integer> discarded) {}
 
     /** An event recovery waiting for a session's reset to be done. */
     private record DeferredEvent(
