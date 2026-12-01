@@ -903,17 +903,14 @@ final class RecoveryMachine {
      * the gap that asks for the recovery again, whether the recovery is in flight or has completed on the marker of
      * another session already: its payload may reach it after that. A session that has supplied its marker has
      * what the request sent, and a duplicate dropped later says nothing against it. A request that ended without
-     * completing is asked for again anyway, and a session that is being reset has its recoveries given up and asked
-     * for again, as has a request that is neither.
+     * completing is asked for again anyway, as is a request that is neither. A session that is being reset is told
+     * the same: the gap its reset leaves starts at its checkpoint, which may be past where the discarded recovery
+     * began, and the recoveries the reset gives up are only those still in flight.
      */
     void recoveryDiscarded(int id, long producerId, long requestId) {
         Track track = known(producerId);
         SessionState session = sessions.get(id);
-        if (track == null
-                || session == null
-                || requestId == 0
-                || session.underway != 0
-                || !session.lanes.containsKey(producerId)) {
+        if (track == null || session == null || requestId == 0 || !session.lanes.containsKey(producerId)) {
             return;
         }
         Active active = track.active;
