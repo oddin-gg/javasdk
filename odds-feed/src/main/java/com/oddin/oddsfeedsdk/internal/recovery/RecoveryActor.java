@@ -141,6 +141,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * same one again meanwhile would change nothing, and is not queued twice.
      */
     private final Set<Fact.SnapshotComplete> completesQueued = ConcurrentHashMap.newKeySet();
+    /** The discards queued and not handled yet, so a request's discard is queued once per session. */
+    private final Set<Fact.RecoveryDiscarded> discardsQueued = ConcurrentHashMap.newKeySet();
     /** How many ended ids {@link #issued} keeps. */
     private final int issuedKept;
     /** The node id the feed's requests carry, which says in the log what a stray completion means. */
@@ -366,6 +368,19 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 var complete = new Fact.SnapshotComplete(id, producerId, requestId);
                 if (completesQueued.add(complete) && !postEssential(complete)) {
                     completesQueued.remove(complete);
+                }
+            }
+
+            @Override
+            public void recoveryDiscarded(long producerId, long requestId) {
+                // never dropped, as the completion it belongs to: a recovery counted as delivered is wrong. One of
+                // a request this feed never asked for marks nothing, and the completion counts that
+                if (!issued.contains(requestId)) {
+                    return;
+                }
+                var discarded = new Fact.RecoveryDiscarded(id, producerId, requestId);
+                if (discardsQueued.add(discarded) && !postEssential(discarded)) {
+                    discardsQueued.remove(discarded);
                 }
             }
 
@@ -837,6 +852,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     completesQueued.remove(fact);
                     machine.snapshotComplete(session, producer, requestId);
                 }
+                case Fact.RecoveryDiscarded(var session, var producer, var requestId) -> {
+                    discardsQueued.remove(fact);
+                    machine.recoveryDiscarded(session, producer, requestId);
+                }
                 case Fact.ChannelLost(var session) -> machine.channelLost(session);
                 case Fact.ChannelReopened(var session) -> machine.channelReopened(session);
                 case Fact.Connection(var up) -> {
@@ -1229,6 +1248,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 implements Fact {}
 
         record SnapshotComplete(int session, long producerId, long requestId) implements Fact {}
+
+        record RecoveryDiscarded(int session, long producerId, long requestId) implements Fact {}
 
         record ChannelLost(int session) implements Fact {}
 

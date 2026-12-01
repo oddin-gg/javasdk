@@ -85,6 +85,11 @@ class ConnectionTeeTest {
             }
 
             @Override
+            public void recoveryDiscarded(long producerId, long requestId) {
+                told.add("recoveryDiscarded");
+            }
+
+            @Override
             public void channelLost() {
                 told.add("lost");
             }

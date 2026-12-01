@@ -80,6 +80,9 @@ class SessionDispatcherTest {
     private static final long WAIT_SECONDS = 10;
     private static final String ODDS_CHANGE = "feed/odds_change/odds_change_markets_only.xml";
     private static final String WITH_STATUS = "feed/odds_change/odds_change_closed_with_winner.xml";
+    /** The request id the odds change fixture carries. */
+    private static final long ODDS_CHANGE_REQUEST = 2049987833L;
+
     private static final String BET_STOP = "feed/bet_stop/bet_stop_all_groups.xml";
     private static final String FIXTURE_CHANGE = "feed/fixture_change/fixture_change.xml";
     private static final String SUMMARY = "/v1/sports/en/sport_events/" + MATCH + "/summary";
@@ -377,7 +380,7 @@ class SessionDispatcherTest {
     }
 
     @Test
-    void aSnapshotCompleteOfADisabledProducerReachesTheRecoveryActorAndNothingElse() {
+    void aSnapshotCompleteOfADisabledProducerTellsTheRecoveryActorItWasDiscardedAndThenCompletesAndNothingElse() {
         world.producers.setProducerState(2, false);
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(dispatcher, Fixtures.read(BET_STOP));
@@ -385,13 +388,79 @@ class SessionDispatcherTest {
         handle(dispatcher, FeedMessages.snapshotComplete(2, 712));
 
         assertThat(facts.facts)
-                .as("the completion of a recovery the actor has in flight, and no alive or message of the producer")
-                .containsExactly("snapshotComplete 2 712");
+                .as("the recovery was not delivered, and then its completion: no alive or message of the producer")
+                .containsExactly("recoveryDiscarded 2 712", "snapshotComplete 2 712");
         assertThat(facts.marks).as("no checkpoint is taken from it").isEmpty();
         assertThat(listener.messages)
                 .as("the client hears nothing of a disabled producer")
                 .isEmpty();
         assertThat(transport.acked).hasSize(3);
+    }
+
+    @Test
+    void theSnapshotMessagesOfARecoveryDiscardedWhileTheProducerIsDisabledAreToldOnceAndTheClientHearsNoneOfThem() {
+        world.producers.setProducerState(2, false);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        for (int message = 0; message < 3; message++) {
+            handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+        }
+
+        assertThat(facts.facts).containsExactly("recoveryDiscarded 2 " + ODDS_CHANGE_REQUEST);
+        assertThat(facts.marks).isEmpty();
+        assertThat(listener.messages).isEmpty();
+        assertThat(transport.acked).as("each delivery is acknowledged").hasSize(3);
+    }
+
+    @Test
+    void theSnapshotMessagesOfSeveralRecoveriesDiscardedTogetherAreToldOncePerRecovery() {
+        world.producers.setProducerState(2, false);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String other = Fixtures.read(ODDS_CHANGE).replace(String.valueOf(ODDS_CHANGE_REQUEST), "4242");
+        for (int round = 0; round < 3; round++) {
+            handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+            handle(dispatcher, other);
+        }
+
+        assertThat(facts.facts)
+                .containsExactly("recoveryDiscarded 2 " + ODDS_CHANGE_REQUEST, "recoveryDiscarded 2 4242");
+    }
+
+    @Test
+    void aLiveMessageOfADisabledProducerTellsTheRecoveryActorNothing() {
+        world.producers.setProducerState(2, false);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        handle(dispatcher, FeedMessages.alive(2, true));
+
+        assertThat(facts.facts).isEmpty();
+        assertThat(transport.acked).hasSize(2);
+    }
+
+    @Test
+    void aSnapshotMessageDiscardedBeforeTheProducerWasEnabledAgainIsToldAndTheOnesAfterItAreProcessed() {
+        world.producers.setProducerState(2, false);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+        world.producers.setProducerState(2, true);
+        handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+        handle(dispatcher, FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST));
+
+        assertThat(facts.facts)
+                .containsExactly(
+                        "recoveryDiscarded 2 " + ODDS_CHANGE_REQUEST,
+                        "processed 2 1777832981632 request=" + ODDS_CHANGE_REQUEST,
+                        "snapshotComplete 2 " + ODDS_CHANGE_REQUEST);
+    }
+
+    @Test
+    void aMessageOfAProducerOutsideTheSessionsInterestTellsNothingWhenDisabled() {
+        SessionDispatcher prematch = dispatcher(MessageInterest.PREMATCH_ONLY);
+        world.producers.setProducerState(2, false);
+        handle(prematch, Fixtures.read(ODDS_CHANGE));
+        handle(prematch, FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST));
+
+        assertThat(facts.facts).as("producer 2 is live only").isEmpty();
+        assertThat(transport.acked).hasSize(2);
     }
 
     @Test
@@ -1483,6 +1552,12 @@ class SessionDispatcherTest {
         public void snapshotComplete(long producerId, long requestId) {
             beforePost.run();
             facts.add("snapshotComplete " + producerId + " " + requestId);
+        }
+
+        @Override
+        public void recoveryDiscarded(long producerId, long requestId) {
+            beforePost.run();
+            facts.add("recoveryDiscarded " + producerId + " " + requestId);
         }
 
         @Override

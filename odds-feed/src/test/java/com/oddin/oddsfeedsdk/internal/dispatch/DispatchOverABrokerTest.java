@@ -251,6 +251,9 @@ class DispatchOverABrokerTest {
         public void snapshotComplete(long producerId, long requestId) {}
 
         @Override
+        public void recoveryDiscarded(long producerId, long requestId) {}
+
+        @Override
         public void channelLost() {}
 
         @Override

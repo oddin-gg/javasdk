@@ -2345,6 +2345,236 @@ class RecoveryMachineTest {
                 .isFalse();
     }
 
+    // ---- a recovery the dispatcher discarded because the client had the producer disabled
+
+    /** The first recovery of the live producer asked for and accepted, its session's queue to receive it. */
+    private Outbox.Call.Snapshot liveFirstRecoveryInFlight(int... sessions) {
+        for (int session : sessions) {
+            feed.open(session, MessageInterest.ALL);
+        }
+        feed.start();
+        feed.alive(LIVE);
+        Outbox.Call.Snapshot first = feed.lastSnapshot(LIVE);
+        feed.accept(first);
+        return first;
+    }
+
+    @Test
+    void aSnapshotCompleteOfAProducerDisabledAtTheMarkerEndsTheRecoveryWithItsGapKeptAndItIsAskedAgainOnceEnabled() {
+        Outbox.Call.Snapshot first = liveFirstRecoveryInFlight(1);
+        long checkpoint = feed.machine.checkpoint(1, LIVE);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        feed.machine.snapshotComplete(1, LIVE, first.requestId());
+
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("the attempt is over")
+                .isZero();
+        assertThat(feed.counters.completed()).as("not a completion").isZero();
+        assertThat(feed.counters.abandoned()).isEqualTo(1);
+        assertThat(feed.counters.failed()).isZero();
+        assertThat(feed.machine.checkpoint(1, LIVE)).as("the checkpoint stays").isEqualTo(checkpoint);
+        assertThat(feed.statuses(LIVE))
+                .as("no failure and no status of any kind")
+                .isEmpty();
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.snapshots(LIVE)).as("disabled: not asked for").hasSize(1);
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.snapshots(LIVE))
+                .as("at the first tick after, with no backoff")
+                .hasSize(2);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from where the first began")
+                .isEqualTo(first.after());
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("not up for the one that was discarded")
+                .isTrue();
+
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+        assertThat(feed.counters.completed()).isEqualTo(1);
+        assertThat(feed.counters.failed()).isZero();
+    }
+
+    @Test
+    void aSnapshotMessageDiscardedWhileDisabledEndsTheRecoveryTheSameWayWhenTheProducerIsEnabledAgainBeforeItsMarker() {
+        Outbox.Call.Snapshot first = liveFirstRecoveryInFlight(1);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        feed.producers.setProducerState(LIVE, true);
+        feed.machine.snapshotComplete(1, LIVE, first.requestId());
+
+        assertThat(feed.counters.completed()).isZero();
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.snapshots(LIVE)).as("at once, nothing holding it back").hasSize(2);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(feed.counters.completed()).isEqualTo(1);
+    }
+
+    @Test
+    void aRecoveryOfAProducerThatWasNeverDisabledCompletesAsBefore() {
+        Outbox.Call.Snapshot first = liveFirstRecoveryInFlight(1);
+        feed.machine.snapshotComplete(1, LIVE, first.requestId());
+        assertThat(feed.counters.completed()).isEqualTo(1);
+        assertThat(feed.counters.abandoned()).isZero();
+        assertThat(feed.snapshots(LIVE)).hasSize(1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aDiscardOfARequestNotInFlightMarksNothingOfTheNextRecovery() {
+        Outbox.Call.Snapshot first = liveFirstRecoveryInFlight(1);
+        feed.machine.snapshotComplete(1, LIVE, first.requestId());
+        // late, and of a request that is over: and of one that never was
+        feed.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        feed.machine.recoveryDiscarded(1, LIVE, 999);
+        feed.machine.recoveryDiscarded(1, 9, 999);
+        feed.machine.recoveryDiscarded(5, LIVE, 999);
+
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot second = feed.lastSnapshot(LIVE);
+        assertThat(second.requestId()).isNotEqualTo(first.requestId());
+        feed.complete(second, 1);
+        assertThat(feed.counters.completed()).isEqualTo(2);
+        assertThat(feed.counters.abandoned()).isZero();
+    }
+
+    @Test
+    void withTwoSessionsOnlyTheOneThatDiscardedKeepsItsGapAndItsCheckpoint() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.clock.advance(Duration.ofSeconds(10));
+        // session 2 has taken a live message since, session 1 nothing: their checkpoints differ
+        feed.live(2, LIVE, Duration.ZERO);
+        long late = feed.machine.checkpoint(2, LIVE);
+        long early = feed.machine.checkpoint(1, LIVE);
+        assertThat(late).isGreaterThan(early);
+        // time passes, so that the request is later than what session 2 took
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.alive(LIVE);
+        feed.alive(PRE);
+
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+        Outbox.Call.Snapshot first = feed.lastSnapshot(LIVE);
+        assertThat(first.after()).as("from the older checkpoint").isEqualTo(Instant.ofEpochMilli(early));
+        feed.accept(first);
+        feed.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        feed.machine.snapshotComplete(1, LIVE, first.requestId());
+        feed.machine.snapshotComplete(2, LIVE, first.requestId());
+
+        assertThat(feed.machine.checkpoint(1, LIVE)).as("it got the snapshot").isGreaterThan(early);
+        assertThat(feed.machine.checkpoint(2, LIVE)).as("it did not").isEqualTo(late);
+        assertThat(feed.snapshots(LIVE))
+                .as("the first recovery, the one after the loss, and again")
+                .hasSize(3);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("asked again from the checkpoint of session 2 alone, whose gap stayed")
+                .isEqualTo(Instant.ofEpochMilli(late));
+        assertThat(feed.counters.completed())
+                .as("the first two, not the live one after the loss")
+                .isEqualTo(2);
+        assertThat(feed.counters.abandoned()).isEqualTo(1);
+    }
+
+    @Test
+    void aSessionThatHadNoGapOfItsOwnGetsOneWhereTheDiscardedRecoveryBegan() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.alive(LIVE);
+        // only session 1 lost its channel: session 2 has no gap, and the recovery is session 1's
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot first = feed.lastSnapshot(LIVE);
+        feed.accept(first);
+        feed.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        feed.machine.snapshotComplete(1, LIVE, first.requestId());
+        feed.machine.snapshotComplete(2, LIVE, first.requestId());
+
+        assertThat(feed.snapshots(LIVE)).as("session 2 missed what it sent").hasSize(3);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+    }
+
+    @Test
+    void anEventRecoveryWhoseSnapshotWasDiscardedWhileTheProducerWasDisabledEndsAsFailedAndIsNotReportedCompleted()
+            throws ExecutionException, InterruptedException {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        var call = (Outbox.Call.Event) feed.calls.getLast();
+        feed.accept(call);
+        assertThat(done(reply)).isEqualTo(call.requestId());
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(1, LIVE, call.requestId());
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+
+        assertThat(feed.events).as("no completion reported").isEmpty();
+        EventRecoveryStatus status = statusOf(call);
+        assertThat(status.state()).isEqualTo(EventRecoveryStatus.State.FAILED);
+        assertThat(status.reason()).isEqualTo("its snapshot was discarded while the producer was disabled");
+        assertThat(feed.counters.eventAbandoned()).isEqualTo(1);
+    }
+
+    @Test
+    void anEventRecoveryWhoseSnapshotCompleteCameBeforeTheApiAnswerAndWasDiscardedStillAnswersItsCaller()
+            throws ExecutionException, InterruptedException {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        var call = feed.calls.getLast();
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(1, LIVE, call.requestId());
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+
+        assertThat(done(reply))
+                .as("the API took it, as the snapshot complete says")
+                .isEqualTo(call.requestId());
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.FAILED);
+        assertThat(feed.events).isEmpty();
+    }
+
+    @Test
+    void anEventRecoveryOfAnotherSessionsDiscardIsFailedOnlyOnceEverySessionHasSeenItsMarker() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        assertThat(feed.recoverEvent(LIVE)).isNotDone();
+        var call = feed.calls.getLast();
+        feed.accept(call);
+        feed.machine.recoveryDiscarded(2, LIVE, call.requestId());
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
+        feed.machine.snapshotComplete(2, LIVE, call.requestId());
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.FAILED);
+        assertThat(feed.events).isEmpty();
+    }
+
+    @Test
+    void anEventRecoveryWhoseDiscardingSessionClosedBeforeItsMarkerCompletes() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        assertThat(feed.recoverEvent(LIVE)).isNotDone();
+        var call = feed.calls.getLast();
+        feed.accept(call);
+        feed.machine.recoveryDiscarded(2, LIVE, call.requestId());
+        feed.close(2);
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+    }
+
     // ---- event recoveries
 
     @Test
