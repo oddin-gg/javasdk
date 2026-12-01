@@ -1626,6 +1626,39 @@ class SafetyNetTest {
     }
 
     @Test
+    void aConnectionLostWhileAResetWaitsForItsRecoveriesAsksFromWhatTheSessionsTookNotFromWhereTheNetAsked() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        int before = feed.calls.size();
+        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("the net's recovery, asked from session 2's checkpoint, not accepted yet")
+                .isEqualTo(live.requestId());
+        assertThat(feed.resets).isEmpty();
+
+        // both sessions take live messages sent after the net asked, queued ahead of the rest of what it sends:
+        // session 2 has taken every message the recovery would repeat
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.live(2, LIVE, Duration.ZERO);
+        long taken = Math.min(feed.machine.checkpoint(1, LIVE), feed.machine.checkpoint(2, LIVE));
+        assertThat(Instant.ofEpochMilli(taken)).isAfter(live.after());
+
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+
+        assertThat(feed.lastSnapshot(LIVE).requestId()).isNotEqualTo(live.requestId());
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("the reset was not made: the queues miss only what came after what the sessions took")
+                .isEqualTo(Instant.ofEpochMilli(taken));
+    }
+
+    @Test
     void aDiscardOfARecoveryToldAfterTheResetWentBackToWhereItBeganAsksForNothingMore() {
         Harness feed = new Harness();
         feed.open(1, MessageInterest.HI_PRIORITY_ONLY);

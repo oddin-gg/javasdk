@@ -738,8 +738,10 @@ and REST workers post facts to it; it decides and posts work out.
   recovery that completed without one, on the API's answer, as when the high-priority
   session closed, counts as published in full once nothing of it has come for the
   snapshot-complete timeout, as its own deadline counts. So the mark is something stamped
-  later than the producer's now at the completion - or than the session's checkpoint then,
-  if later, as after the producer's clock stepped back - by more than the maximum
+  later than the producer's now at the completion - or, if later, as after the producer's
+  clock stepped back, than the session's checkpoint then or the highest mark the
+  producer's alive channel showed, which a message sent before the step, and queued
+  ahead of the recovery, does not pass by the margin - by more than the maximum
   inactivity, a margin for the alive the producer's now is read by, and by the
   snapshot-complete timeout too without a `snapshot_complete`; a message of the recovery
   the session takes after it moves the mark on, and without a `snapshot_complete` so does
