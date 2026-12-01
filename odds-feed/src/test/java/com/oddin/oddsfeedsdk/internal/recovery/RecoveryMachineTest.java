@@ -3128,6 +3128,44 @@ class RecoveryMachineTest {
                 .isEqualTo(recovered.after());
     }
 
+    @Test
+    void aSnapshotCompleteAfterTheDiscardOfASessionThatClosedAtShutdownDoesNotCompleteAnEventRecovery() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        assertThat(feed.recoverEvent(LIVE)).isNotDone();
+        var call = feed.calls.getLast();
+        feed.accept(call);
+
+        // the dispatcher admitted the discard and the marker before the close and posts both after it
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.closing();
+        feed.close(1);
+        feed.machine.recoveryDiscarded(1, LIVE, call.requestId());
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+
+        EventRecoveryStatus status = statusOf(call);
+        assertThat(status.state()).isEqualTo(EventRecoveryStatus.State.FAILED);
+        assertThat(status.reason()).isEqualTo("its snapshot was discarded while the producer was disabled");
+        assertThat(feed.events).as("no completion reported").isEmpty();
+        assertThat(feed.counters.eventAbandoned()).isEqualTo(1);
+    }
+
+    @Test
+    void aSnapshotCompleteAfterTheDiscardOfASessionThatClosedAtShutdownCompletesNoRecoveryAndBringsNoProducerUp() {
+        Outbox.Call.Snapshot recovery = liveFirstRecoveryInFlight(1);
+        int told = feed.statuses.size();
+
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.closing();
+        feed.close(1);
+        feed.machine.recoveryDiscarded(1, LIVE, recovery.requestId());
+        feed.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        assertThat(feed.counters.completed()).as("completions").isZero();
+        assertThat(feed.producers.isProducerDown(LIVE)).as("never recovered").isTrue();
+        assertThat(feed.statuses).as("status changes").hasSize(told);
+    }
+
     // ---- event recoveries
 
     @Test

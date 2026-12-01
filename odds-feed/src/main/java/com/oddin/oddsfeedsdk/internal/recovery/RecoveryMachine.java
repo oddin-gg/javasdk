@@ -920,7 +920,11 @@ final class RecoveryMachine {
             discardedAtClose(track, requestId);
         }
         SessionState session = sessions.get(id);
-        if (session == null || !session.lanes.containsKey(producerId)) {
+        if (session == null) {
+            discardedByLeftSession(track, id, requestId);
+            return;
+        }
+        if (!session.lanes.containsKey(producerId)) {
             return;
         }
         Active active = track.active;
@@ -949,6 +953,27 @@ final class RecoveryMachine {
             retryWhatWasDropped(track, session, finished.from());
             downWhileDropped(track);
             maybeRequest(track, mono());
+        }
+    }
+
+    /**
+     * A discard of a session that has left, which a dispatcher posts after its session's close when the feed is
+     * closing: the session was not taken out of the recoveries it still awaits, as a close at shutdown leaves them,
+     * so it is now, and its marker, which follows, completes nothing. An event recovery with no session left ends
+     * as failed, as any whose snapshot was discarded; a recovery of the producer goes on without the session and is
+     * not completed here, as a close at shutdown completes none.
+     */
+    private void discardedByLeftSession(Track track, int id, long requestId) {
+        Active active = track.active;
+        if (active != null && active.requestId == requestId) {
+            if (!active.seen.contains(id) && active.awaited.remove(id)) {
+                active.tookOut = true;
+            }
+            return;
+        }
+        EventRecovery event = eventRecoveries.get(requestId);
+        if (event != null && event.producerId == track.id && event.awaited.contains(id) && !event.seen.contains(id)) {
+            takeOutOfEventRecovery(event, id);
         }
     }
 
