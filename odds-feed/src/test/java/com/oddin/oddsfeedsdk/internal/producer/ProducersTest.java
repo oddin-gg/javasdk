@@ -262,6 +262,18 @@ class ProducersTest {
                 .as("a rejected start leaves the saved one")
                 .isEqualTo(Instant.ofEpochMilli(insideTheWindow));
 
+        // a negative start is refused, however far below 0, where how far back it lies would overflow
+        for (long negative : new long[] {-1, Long.MIN_VALUE + NOW.toEpochMilli(), Long.MIN_VALUE + 1, Long.MIN_VALUE}) {
+            assertThatThrownBy(() -> producers.setProducerRecoveryFromTimestamp(1L, negative))
+                    .as("start " + negative)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Last received message timestamp can not be more than '4320' minutes ago,"
+                            + " producerId:1 timestamp:" + negative + " (max recovery = '4320' minutes ago)");
+        }
+        assertThat(producer(producers, 1L).getTimestampForRecovery())
+                .as("a negative start leaves the saved one")
+                .isEqualTo(Instant.ofEpochMilli(insideTheWindow));
+
         // 0 clears the start
         long saved = NOW.minus(Duration.ofHours(1)).toEpochMilli();
         producers.setProducerRecoveryFromTimestamp(2L, saved);
