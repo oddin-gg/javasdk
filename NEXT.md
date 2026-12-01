@@ -467,8 +467,9 @@ because the health event itself would queue behind the wedge.
   what the odds feed API sends, a Unix time in seconds, which is the moment the request may be
   repeated (`0` when it is allowed). A number above one year of seconds cannot be a wait, so it is
   a Unix time; one that is not ahead of the client's clock adds no wait, and the backoff applies.
-  A client clock that is wrong by hours makes the time look past, so the backoff alone decides,
-  or far ahead, so the call fails at once as for any wait longer than the time left.
+  A client clock that is ahead of the API by hours makes the time look past, so the backoff alone
+  decides; one that is behind it makes the wait look long, so the call fails at once as for any wait
+  longer than the time left.
   Replay control uses the data pool, so it cannot hold up recovery.
 - Partial failure in a parallel fan-out: `THROW` fails the getter with the first error;
   `CATCH` returns null for the whole collection. Never a short list. A member list

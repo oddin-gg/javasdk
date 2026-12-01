@@ -28,6 +28,18 @@ class RestTransportRetryAfterTest {
     private static final long YEAR = RestTransport.LONGEST_WAIT.toSeconds();
 
     @Test
+    void theLongestWaitIsOneYearOfSeconds() {
+        assertThat(RestTransport.LONGEST_WAIT.toSeconds()).isEqualTo(31_536_000L);
+        assertThat(retryAfter("31536000"))
+                .as("the longest wait")
+                .extracting(Duration::toSeconds)
+                .isEqualTo(31_536_000L);
+        assertThat(retryAfter("31536001"))
+                .as("one more is a Unix time, long past")
+                .isEqualTo(Duration.ZERO);
+    }
+
+    @Test
     void secondsAreTakenAsTheyAre() {
         assertThat(retryAfter("5")).isEqualTo(Duration.ofSeconds(5));
         assertThat(retryAfter("0")).isEqualTo(Duration.ZERO);
