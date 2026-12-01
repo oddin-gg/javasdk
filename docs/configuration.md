@@ -11,7 +11,7 @@ bounds in its message. [Integration guide](integration-guide.md) - [Health and l
 |---|---|
 | `selectProduction()`, `selectIntegration()`, `selectTest()`, each with an optional `Region` (`DEFAULT`, `AP_SOUTHEAST_1`) | The environment: broker and API hosts. |
 | `selectEnvironment(messagingHost, apiHost[, port])` | The same with hosts you name; the broker port is 5672 unless given. |
-| `setAccessToken(String)` | Your token. It is the API credential and the broker login (see [Logging](health-and-logging.md#logging)). |
+| `setAccessToken(String)` | Your token. It is the API credential and the broker login (see [Logging](health-and-logging.md#logging)). Visible ASCII only: a space, a line break (a trailing one from a secret file, say), any other control character or a character beyond ASCII throws `IllegalArgumentException`, and the token is not trimmed for you. |
 
 `build()` throws `IllegalArgumentException` without an environment or a token.
 

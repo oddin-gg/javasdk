@@ -108,7 +108,7 @@ Differences that stop compilation or change a type, from [`odds-feed/src/test/re
 
 ## 5. Check the behaviour
 
-The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system-tests/KNOWN-DIFFERENCES.md) (KD-1 to KD-44; KD-8 and KD-10 were withdrawn), summarized in each release's notes and, one line each, in the table below. The ones most clients meet:
+The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system-tests/KNOWN-DIFFERENCES.md) (KD-1 to KD-45; KD-8 and KD-10 were withdrawn), summarized in each release's notes and, one line each, in the table below. The ones most clients meet:
 
 - **Start with the API down (KD-36).** 0.0.x's start fetched whoami once and failed within seconds when the API was down. 1.0's start fetches whoami and the producer list, and tries again, a second apart, until both answered or the startup deadline passed: three HTTP timeouts, **90 seconds by default**. A first manager call or a readiness check that failed fast now waits up to 90 s, and so does each retry, because a failed start keeps nothing. If you want a quick failure, set `setStartupTimeout(Duration.ofSeconds(10))`; it also rides out only an outage that short. A feed you give up on must be closed: its events thread and watchdog stay until `close()`.
 - **`open()` is one-shot (KD-34).** After a failure, `close()` and build a new `OddsFeed`.
@@ -119,6 +119,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 - **Fixture changes** are delivered once per feed within an hour, as in 0.0.x; a replay run again within the hour has them dropped.
 - **Recovery** is stricter and visible: the stale-message safety net, backoff, a status per event recovery. Producers can come up later than in 0.0.x (KD-37).
 - **A negative initial snapshot interval (KD-44).** `setInitialSnapshotRecoveryInterval` throws `IllegalArgumentException` for a negative `Duration` and keeps its old value; 0.0.x took it and asked from a time in the future. If you compute the interval, check it is not negative. Zero is as before.
+- **An access token with a character HTTP cannot carry (KD-45).** `setAccessToken` throws `IllegalArgumentException` unless the token is visible ASCII only, so a trailing newline from a secret file or an environment value is refused when you set it, with a message that does not quote the token; 0.0.x took it and failed at the start with an exception that did. The token is never trimmed for you: trim it where you read it.
 - **A step of the wall clock (KD-43).** A host clock corrected by more than the maximum inactivity, or a virtual machine that resumes, took every producer down in 0.0.x. In 1.0 it takes none down. Do not rely on either.
 
 ### Every behaviour difference, one line each
@@ -167,6 +168,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 | 42 | A message stamped 0 or less does not move the last processed timestamp. | Nothing. |
 | 43 | A step of the wall clock does not move the recovery's deadlines. | Nothing. |
 | 44 | A negative initial snapshot interval is refused. | Do not pass one. |
+| 45 | A token that is not visible ASCII (a trailing newline, a space, a control or non-ASCII character) is refused by `setAccessToken`. | Trim what you read from a file or the environment. |
 
 Then use the new things: node ids and the other [onboarding checklist](integration-guide.md#onboarding-checklist) items, `getHealth()` (it has a part for the API, which reads `STALLED` when the API refuses the access token), `onHealthEvent`, the eager preload, `Tournament.getIconPath()`, `Tournament.getCompetitorIds()` and `Sport.getTournamentIds()`, and the [examples](../examples/odds-feed-1.0).
 

@@ -100,8 +100,17 @@ public final class OddsFeedConfigurationBuilder {
         return selectEnvironment(messagingHost, apiHost, DEFAULT_MESSAGING_PORT);
     }
 
+    /**
+     * The access token: the API credential, sent as a request header, and the broker login.
+     *
+     * @throws IllegalArgumentException unless it is one or more visible ASCII characters (U+0021 to
+     *     U+007E). A space, a line break or any other control character, and anything beyond ASCII,
+     *     is refused, a trailing newline from a secret file or an environment value included: the
+     *     token is never trimmed, since that would change a credential without a word. The message
+     *     never holds the token, nor any part of it.
+     */
     public OddsFeedConfigurationBuilder setAccessToken(String accessToken) {
-        this.accessToken = requireNonNull(accessToken, "accessToken");
+        this.accessToken = visibleAscii(requireNonNull(accessToken, "accessToken"));
         return this;
     }
 
@@ -533,6 +542,15 @@ public final class OddsFeedConfigurationBuilder {
     public OddsFeedConfigurationBuilder setTimelyMessageAge(Duration age) {
         this.timelyMessageAge = positive(age, "timely message age");
         return this;
+    }
+
+    /** The message is fixed on purpose: a token that is refused is still a credential. */
+    private static String visibleAscii(String token) {
+        if (token.isEmpty() || !token.chars().allMatch(c -> c >= '!' && c <= '~')) {
+            throw new IllegalArgumentException("the access token must be one or more visible ASCII characters, "
+                    + "without a space, a line break or any other control or non-ASCII character");
+        }
+        return token;
     }
 
     private static Locale language(Locale locale, String what) {

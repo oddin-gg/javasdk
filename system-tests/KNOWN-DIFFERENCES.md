@@ -865,3 +865,23 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
 - **Pinned by:** none in the system tests; the unit tests pin it (`OddsFeedConfigurationBuilderTest`'s
   `aNegativeInitialSnapshotRecoveryIntervalIsRefusedAndChangesNothing`).
 - **Found:** by reading the source of both lines, for the review of 1.0 against 0.0.58.
+
+## KD-45 An access token that HTTP cannot carry is refused when it is set
+
+- **0.0.x:** `setAccessToken` takes any string. A token with a character that is not allowed in an HTTP
+  header value, such as the line break at the end of a secret read from a file, is accepted; the start
+  then fails inside the JDK's HTTP client, whose exception quotes the token.
+- **1.0:** `setAccessToken` throws `IllegalArgumentException` unless the token is one or more visible
+  ASCII characters (U+0021 to U+007E), and keeps the token it had. A space, a tab, a line break or any
+  other control character, a character beyond ASCII and the empty string are refused, and a token is
+  never trimmed. The message is fixed and holds no part of the token. The REST transport, which a token
+  from 0.0.x's public configuration constructor can still reach, throws an `IllegalArgumentException`
+  of its own wording for a header value the HTTP client refuses, with the client's exception left out.
+- **Why:** The refusal comes at the call that is wrong, not as a start that fails, and the token
+  never reaches an exception message, a stack trace or a log. A client that logs the stack trace of a
+  failed start used to write the credential into its logs. A token is a generated string without
+  spaces or control characters, so a client that is refused has a misconfigured value, usually a
+  trailing newline, to fix.
+- **Pinned by:** none in the system tests; the unit tests pin it (`OddsFeedConfigurationBuilderTest`'s
+  `aTokenThatIsNotVisibleAsciiIsRefusedWithoutBeingQuoted` and `AccessTokenLeakTest`).
+- **Found:** by starting a feed with a token that ends in a newline and reading the exception and the log.
