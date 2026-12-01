@@ -64,8 +64,9 @@ class EventRecoveryStatusTest {
         assertThat(completed.reason()).isNull();
     }
 
+    /** Nothing says its snapshot reached the client: it fails, as the API takes it, with its own reason. */
     @Test
-    void oneNoSessionTakesSnapshotCompletesForCompletesWhenTheApiAcceptsIt() {
+    void oneNoSessionTakesSnapshotCompletesForFailsWhenTheApiAcceptsIt() {
         feed.open(new SessionInfo(1, MessageInterest.LOW_PRIORITY_ONLY, false));
         feed.start();
         CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE);
@@ -75,8 +76,11 @@ class EventRecoveryStatusTest {
         CompletableFuture<EventRecoveryStatus.State> read =
                 reply.thenApply(id -> status(call).state());
         feed.accept(call);
-        assertThat(read).isCompletedWithValue(COMPLETED);
-        assertThat(status(call).state()).isEqualTo(COMPLETED);
+        assertThat(reply).isCompletedWithValue(call.requestId());
+        assertThat(read).isCompletedWithValue(FAILED);
+        assertThat(status(call).state()).isEqualTo(FAILED);
+        assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.NOT_AWAITED);
+        assertThat(feed.events).as("no completion").isEmpty();
     }
 
     @Test

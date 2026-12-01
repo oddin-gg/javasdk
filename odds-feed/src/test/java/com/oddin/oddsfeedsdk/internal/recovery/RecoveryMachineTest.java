@@ -4777,8 +4777,14 @@ class RecoveryMachineTest {
         assertThat(feed.calls).hasSize(1);
     }
 
+    /**
+     * A recovery of the producer no session takes snapshot completes for completes when the API
+     * accepts it, since nothing else would ever complete it. An event recovery is the client's own:
+     * nothing says its snapshot reached the client, so it is not reported completed. It is asked for,
+     * and its caller hears its request id, as in 0.0.x; it ends as failed, with no completion.
+     */
     @Test
-    void aRecoveryNoSessionTakesSnapshotCompletesForCompletesWhenTheApiAcceptsIt()
+    void aRecoveryNoSessionTakesSnapshotCompletesForCompletesWhenTheApiAcceptsItAnEventRecoveryFails()
             throws ExecutionException, InterruptedException {
         feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
         feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
@@ -4793,9 +4799,82 @@ class RecoveryMachineTest {
 
         CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
         Outbox.Call event = feed.calls.getLast();
+        assertThat(event).isInstanceOf(Outbox.Call.Event.class);
         feed.accept(event);
         assertThat(done(reply)).isEqualTo(event.requestId());
-        assertThat(feed.events).containsExactly("event recovery " + event.requestId() + " of " + MATCH + " completed");
+        assertThat(feed.events).as("no completion").isEmpty();
+        assertNotAwaited(statusOf(event));
+        assertThat(feed.counters.eventAbandoned()).isEqualTo(1);
+    }
+
+    /**
+     * A live-only feed: the prematch producer is disabled, as the open disables it when no session
+     * asks for it, and no session receives it. An event recovery of it is asked for, and its caller
+     * hears its request id, as in 0.0.x; no session can receive its snapshot, so it ends as failed,
+     * with no completion.
+     */
+    @Test
+    void anEventRecoveryNoSessionReceivesIsAskedForAndAnsweredButNeverCompleted()
+            throws ExecutionException, InterruptedException {
+        feed.producers.setProducerState(PRE, false);
+        feed.open(1, MessageInterest.LIVE_ONLY);
+        feed.start();
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.snapshots(PRE))
+                .as("no recovery of the disabled producer")
+                .isEmpty();
+
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE);
+        Outbox.Call event = feed.calls.getLast();
+        assertThat(event).isInstanceOf(Outbox.Call.Event.class);
+        assertThat(event.producerId()).isEqualTo(PRE);
+        assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
+        feed.accept(event);
+        assertThat(done(reply)).as("the caller's answer").isEqualTo(event.requestId());
+        assertThat(feed.events).as("no completion").isEmpty();
+        assertNotAwaited(statusOf(event));
+        assertThat(feed.machine.inFlight(event.requestId())).as("it ended").isFalse();
+    }
+
+    /**
+     * The only session an event recovery awaited closes before its snapshot complete, after the API
+     * accepted it, or before the API's answer: no session saw its snapshot complete, and none is left
+     * to, so it ends as failed, with no completion, and its caller hears its request id once the API
+     * accepts it.
+     */
+    @Test
+    void anEventRecoveryWhoseOnlyAwaitedSessionClosesBeforeItsSnapshotCompleteFails()
+            throws ExecutionException, InterruptedException {
+        for (boolean answeredFirst : new boolean[] {true, false}) {
+            var feed = new Harness();
+            feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+            feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+            feed.start();
+            feed.bothUp(1);
+            CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+            Outbox.Call event = feed.calls.getLast();
+            if (answeredFirst) {
+                feed.accept(event);
+                assertThat(done(reply)).isEqualTo(event.requestId());
+            }
+            feed.close(1);
+            if (!answeredFirst) {
+                feed.accept(event);
+                assertThat(done(reply)).isEqualTo(event.requestId());
+            }
+            assertThat(feed.events)
+                    .as("no completion, answered first: " + answeredFirst)
+                    .isEmpty();
+            assertNotAwaited(requireNonNull(feed.recoveryStatuses.get(event.requestId())));
+        }
+    }
+
+    private static void assertNotAwaited(EventRecoveryStatus status) {
+        assertThat(status.state()).isEqualTo(EventRecoveryStatus.State.FAILED);
+        assertThat(status.reason()).isEqualTo(EventRecoveryStatuses.NOT_AWAITED);
+        assertThat(status.endedAt()).isNotNull();
     }
 
     @Test
@@ -4846,8 +4925,9 @@ class RecoveryMachineTest {
         assertThat(feed.events).as("refused").isEmpty();
         feed.accept(acceptedCall);
         assertThat(done(accepted)).isEqualTo(acceptedCall.requestId());
-        assertThat(feed.events)
-                .containsExactly("event recovery " + acceptedCall.requestId() + " of " + MATCH + " completed");
+        // the only session it awaited closed: nothing says its snapshot reached the client
+        assertThat(feed.events).as("accepted").isEmpty();
+        assertNotAwaited(statusOf(acceptedCall));
     }
 
     @Test

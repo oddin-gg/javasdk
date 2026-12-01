@@ -64,7 +64,10 @@ import org.slf4j.LoggerFactory;
  * producer is down for that gap, with its own cause, and nothing discarded counts as recovered. A
  * session that takes no snapshot completes, which the recovery does not wait for, gets the same gap,
  * even when the recovery completed on the marker of another session already. An event recovery goes
- * on with the sessions that remain, and ends as failed when none does. A recovery is asked for only while an alive says the producer is there, the transport has
+ * on with the sessions that remain, and ends as failed when none does. One that no session that remains
+ * saw complete - none took snapshot completes of its producer, as one no session receives, or the last
+ * that did closed - ends as failed too, once the API took it: nothing says its snapshot reached the
+ * client. A recovery is asked for only while an alive says the producer is there, the transport has
  * reported the connection up, and every session that receives the producer has a bound queue. One
  * that fails, or times out - no snapshot complete within {@link
  * RecoverySettings#snapshotCompleteTimeout()} once nothing more of it comes, or within the maximum
@@ -306,7 +309,7 @@ final class RecoveryMachine {
                 recovery.seen.remove(id);
                 boolean answered = !replies.containsKey(recovery.requestId);
                 if (recovery.seen.containsAll(recovery.awaited) && (answered || seenAny)) {
-                    eventCompleted(recovery);
+                    awaitsNoMore(recovery);
                 }
             }
         }
@@ -995,7 +998,7 @@ final class RecoveryMachine {
                 boolean first = event.seen.add(id);
                 if (event.seen.containsAll(event.awaited)) {
                     // its status ends before a caller still waiting hears the API took it
-                    eventCompleted(event);
+                    awaitsNoMore(event);
                 } else {
                     if (first) {
                         event.heardAt = mono();
@@ -1238,7 +1241,7 @@ final class RecoveryMachine {
                     event.requestId,
                     event.eventId);
         } else if (event.seen.containsAll(event.awaited)) {
-            eventCompleted(event);
+            awaitsNoMore(event);
         }
     }
 
@@ -1304,9 +1307,9 @@ final class RecoveryMachine {
             event.heardAt = mono;
         }
         if (event != null && event.awaited.isEmpty()) {
-            // no session takes snapshot completes: nothing would ever complete it. Its
+            // no session takes snapshot completes: nothing will say it arrived, so it ends here. Its
             // status ends first: a caller that reads it once the future completes sees it ended
-            eventCompleted(event);
+            awaitsNoMore(event);
         }
         outbox.reply(reply, requestId);
     }
@@ -2016,6 +2019,38 @@ final class RecoveryMachine {
         track.failures = 0;
         track.capSpentAt = 0;
         track.retryAt = 0;
+    }
+
+    /**
+     * No session the event recovery awaits is left without its snapshot complete: it ends. It completed
+     * when a session that remains saw the snapshot complete; with none - no session took snapshot
+     * completes of its producer when it was asked for, as a producer no session receives, or the last
+     * one awaited closed before it - nothing says its snapshot reached the client, and it ends as
+     * failed, with no completion reported. The API took it, as the caller hears.
+     */
+    private void awaitsNoMore(EventRecovery recovery) {
+        if (recovery.seen.isEmpty()) {
+            notAwaited(recovery);
+        } else {
+            eventCompleted(recovery);
+        }
+    }
+
+    private void notAwaited(EventRecovery recovery) {
+        eventRecoveries.remove(recovery.requestId);
+        // what it sent may still reach a session that takes no snapshot completes, ahead of a later one
+        endedWithoutCompleting(recovery);
+        ended(recovery, EventRecoveryStatus.State.FAILED, EventRecoveryStatuses.NOT_AWAITED);
+        counters.eventAbandoned.incrementAndGet();
+        CompletableFuture<@Nullable Long> reply = replies.remove(recovery.requestId);
+        if (reply != null) {
+            outbox.reply(reply, recovery.requestId);
+        }
+        LOG.info(
+                "Event recovery {} of {} ended, not completed: {}",
+                recovery.requestId,
+                recovery.eventId,
+                EventRecoveryStatuses.NOT_AWAITED);
     }
 
     private void eventCompleted(EventRecovery recovery) {

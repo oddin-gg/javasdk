@@ -231,7 +231,7 @@ public record FeedHealth(
      * @param eventExpired event recoveries with no snapshot complete within the maximum recovery time
      * @param eventAbandoned event recoveries given up because their snapshot complete went with a
      *     lost queue, or ended as failed because a session discarded their snapshot while the client
-     *     had the producer disabled
+     *     had the producer disabled, or because no session awaited their snapshot complete
      * @param eventCallerGone event recoveries not asked for because their caller had stopped waiting
      * @param eventStatusesDropped ended event recoveries whose status was forgotten before its five
      *     minutes, to keep at most 10,000
