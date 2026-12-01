@@ -738,11 +738,15 @@ and REST workers post facts to it; it decides and posts work out.
   recovery that completed without one, on the API's answer, as when the high-priority
   session closed, counts as published in full once nothing of it has come for the
   snapshot-complete timeout, as its own deadline counts. So the mark is something stamped
-  later than the producer's now at the completion by more than the maximum inactivity, a
-  margin for the alive the producer's now is read by, and by the snapshot-complete
-  timeout too without a `snapshot_complete`; a message of the recovery the session takes
-  after it moves the mark on, and without a `snapshot_complete` so does one any session
-  takes. What the session takes once a reset is with the transport may come from the new
+  later than the producer's now at the completion - or than the session's checkpoint then,
+  if later, as after the producer's clock stepped back - by more than the maximum
+  inactivity, a margin for the alive the producer's now is read by, and by the
+  snapshot-complete timeout too without a `snapshot_complete`; a message of the recovery
+  the session takes after it moves the mark on, and without a `snapshot_complete` so does
+  one any session takes, but never for a session that saw the `snapshot_complete` of the
+  recovery or of a later one, which took all it sent, whenever the actor handles the
+  message - an essential fact like the `snapshot_complete` can be handled before a message
+  the dispatcher took ahead of it. What the session takes once a reset is with the transport may come from the new
   queue: the reset's gap takes the start as the reset is handed over. Older completed recoveries count
   too, merged into the earliest start, however many there were. That costs no extra
   recovery, since a lost queue asks for one anyway, only an earlier start for a loss
@@ -1141,7 +1145,8 @@ and REST workers post facts to it; it decides and posts work out.
     payload, also after the recovery completed on the marker of another session, within the last eight
     recoveries of the producer, once per recovery: told again, as a dispatcher does once it has forgotten the
     request, it changes nothing, so the retry already asked for still covers it; one told after the session's
-    lost queue already went back to where the recovery began asks for nothing more either, but the gap then
+    lost queue already went back to where the recovery began - a reset's gap, fixed as the reset was handed over,
+    included - asks for nothing more either, but the gap then
     stands for the discard, so the producer is down for it, also once it is enabled after a loss told while it
     was disabled; one that ended without
     completing is asked for again anyway. A session
