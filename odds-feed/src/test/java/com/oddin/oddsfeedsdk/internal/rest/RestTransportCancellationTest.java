@@ -23,6 +23,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A call its maker cancels sends nothing more and ends: at once when it pauses between attempts,
@@ -69,6 +71,36 @@ class RestTransportCancellationTest {
         assertThat(failureOf(call.result)).hasMessageContaining("given up");
         assertThat(Duration.ofNanos(System.nanoTime() - cancelled))
                 .as("from the cancel to the end of the call, with 20 s to wait")
+                .isLessThan(Duration.ofSeconds(5));
+        assertThat(fake.requests("POST", ROUTE)).as("no second attempt").hasSize(1);
+    }
+
+    /**
+     * The cancel lands while the attempt is on the wire - its headers are in, its body is not - and the
+     * answer is one that is retried: the call gives up at once, with no pause and no second send.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {429, 503})
+    void aCallCancelledDuringAnAttemptThatIsThenRetryableGivesUpAtOnce(int status) throws Exception {
+        fake.respond(
+                ROUTE,
+                Reply.of(status, "<error/>").withHeader("Retry-After", "20").stallingMidBody(Duration.ofSeconds(30)),
+                Reply.of(202, ""));
+        var headers = new CountDownLatch(1);
+        transport.onHeaders(headers::countDown);
+        var cancellation = new Cancellation();
+        var call = start(cancellation);
+        assertThat(headers.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the headers are in")
+                .isTrue();
+
+        cancellation.cancel();
+        long answered = System.nanoTime();
+        fake.releaseStalls();
+
+        assertThat(failureOf(call.result, 5)).hasMessageContaining("given up");
+        assertThat(Duration.ofNanos(System.nanoTime() - answered))
+                .as("from the answer to the end of the call, with 20 s of Retry-After to wait")
                 .isLessThan(Duration.ofSeconds(5));
         assertThat(fake.requests("POST", ROUTE)).as("no second attempt").hasSize(1);
     }

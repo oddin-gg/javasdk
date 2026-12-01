@@ -26,7 +26,9 @@ import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducers;
 import java.time.Duration;
 import java.time.InstantSource;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -87,6 +89,8 @@ class GivenUpRecoveryCallTest {
             // the machine gives the request up: its snapshot would have gone with the channel
             session.channelLost();
             awaitLine(log, "given up");
+            // the machine cancels the call before it tells it gave up: what was sent so far was sent before
+            int sentBefore = fake.requests("POST", PRE_RECOVERY).size();
 
             assertThat(workers.awaitIdle())
                     .as("the worker of the request ended")
@@ -94,7 +98,8 @@ class GivenUpRecoveryCallTest {
             assertThat(fake.requests("POST", PRE_RECOVERY))
                     .extracting(r -> r.parameter("request_id"))
                     .as("the request the machine gave up reached the API again after its Retry-After")
-                    .containsExactly(requestId);
+                    .hasSize(sentBefore)
+                    .containsOnly(requestId);
         }
     }
 
@@ -111,6 +116,8 @@ class GivenUpRecoveryCallTest {
 
             actor().down("test: the connection was lost");
             awaitLine(log, "given up");
+            // the machine cancels the call before it tells it gave up: what was sent so far was sent before
+            int sentBefore = fake.requests("POST", PRE_RECOVERY).size();
 
             assertThat(workers.awaitIdle())
                     .as("the worker of the request ended")
@@ -118,7 +125,8 @@ class GivenUpRecoveryCallTest {
             assertThat(fake.requests("POST", PRE_RECOVERY))
                     .extracting(r -> r.parameter("request_id"))
                     .as("the request the machine gave up reached the API again after its Retry-After")
-                    .containsExactly(requestId);
+                    .hasSize(sentBefore)
+                    .containsOnly(requestId);
         }
     }
 
@@ -141,12 +149,15 @@ class GivenUpRecoveryCallTest {
 
             session.channelLost();
             awaitLine(log, "given up");
+            // the machine cancels the call before it tells it gave up: what was sent so far was sent before
+            int sentBefore = fake.requests("POST", LIVE_EVENT_ODDS).size();
 
             assertThat(workers.awaitIdle()).as("the workers ended").isTrue();
             assertThat(fake.requests("POST", LIVE_EVENT_ODDS))
                     .extracting(r -> r.parameter("request_id"))
                     .as("the event request the machine gave up reached the API again after its Retry-After")
-                    .containsExactly(requestId);
+                    .hasSize(sentBefore)
+                    .containsOnly(requestId);
             // the caller hears the request was not accepted, once the reply thread has completed it
             assertThat(reply.get(WAIT_SECONDS, TimeUnit.SECONDS)).isNull();
         }
@@ -197,6 +208,33 @@ class GivenUpRecoveryCallTest {
 
     @Test
     @Timeout(value = 60, threadMode = SEPARATE_THREAD)
+    void aSnapshotRequestGivenUpBeforeItsWorkerStartsIsNeverSent() throws Exception {
+        fake.respond(PRE_RECOVERY, 202, "");
+        // a full worker pool: the request waits for a thread, and the machine gives it up meanwhile
+        var held = new Held(workers);
+        var session = start(held);
+        try (var log = LogCapture.of(RecoveryMachine.class, Level.INFO)) {
+            long now = System.currentTimeMillis();
+            actor().alive(PRE, now, Stamp.of(now), true);
+            assertThat(held.arrived.tryAcquire(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the request waits for a worker")
+                    .isTrue();
+
+            session.channelLost();
+            awaitLine(log, "given up");
+            held.release();
+
+            assertThat(workers.awaitIdle()).as("the worker ended").isTrue();
+            assertThat(fake.requests("POST", PRE_RECOVERY))
+                    .as("the request given up before its worker started")
+                    .isEmpty();
+        } finally {
+            held.release();
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, threadMode = SEPARATE_THREAD)
     void aRequestWaitingForItsRetryAfterStillGoesOutWhileTheMachineTracksIt() throws Exception {
         fake.respond(PRE_RECOVERY, Reply.of(429, "").withHeader("Retry-After", "0"), Reply.of(202, ""));
         var session = start();
@@ -234,6 +272,10 @@ class GivenUpRecoveryCallTest {
     // ---- the doubles
 
     private SessionFacts start() {
+        return start(workers);
+    }
+
+    private SessionFacts start(Executor executor) {
         var configuration = OddsFeed.getOddsFeedConfigurationBuilder()
                 .selectEnvironment("mq.invalid", fake.apiHost())
                 .setAccessToken("token")
@@ -242,7 +284,7 @@ class GivenUpRecoveryCallTest {
                 .build();
         // the fake has set the JVM's default TLS, which the public constructor takes
         api = new ApiClient(configuration, ApiEvents.NONE);
-        actor = new RecoveryActor(producers, Harness.settings(), api, new RecoveryEvents() {}, workers, CLOCK);
+        actor = new RecoveryActor(producers, Harness.settings(), api, new RecoveryEvents() {}, executor, CLOCK);
         var session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), channel);
         actor.start();
         actor.up();
@@ -306,6 +348,31 @@ class GivenUpRecoveryCallTest {
         /** Whether every task begun so far ended within the wait. */
         boolean awaitIdle() throws InterruptedException {
             return ended.tryAcquire(started.get(), WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Takes the tasks and runs none of them until {@link #release}: a worker pool with no free thread. */
+    private static final class Held implements Executor {
+        final Semaphore arrived = new Semaphore(0);
+        private final Queue<Runnable> held = new ConcurrentLinkedQueue<>();
+        private final Executor workers;
+
+        Held(Executor workers) {
+            this.workers = workers;
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            held.add(task);
+            arrived.release();
+        }
+
+        /** Hands every task held to the workers. */
+        void release() {
+            Runnable task;
+            while ((task = held.poll()) != null) {
+                workers.execute(task);
+            }
         }
     }
 
