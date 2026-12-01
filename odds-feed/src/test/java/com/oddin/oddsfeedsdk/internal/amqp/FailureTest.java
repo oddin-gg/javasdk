@@ -9,8 +9,11 @@ import com.rabbitmq.client.AuthenticationFailureException;
 import com.rabbitmq.client.PossibleAuthenticationFailureException;
 import com.rabbitmq.client.ShutdownSignalException;
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.ConnectException;
 import java.time.Duration;
+import java.util.List;
 import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.Test;
 
@@ -76,6 +79,39 @@ class FailureTest {
                 .contains("refused for user '<access token>'");
         assertThat(Failure.redacted(refused, "secret-token").getMessage()).doesNotContain("secret-token");
         assertThat(Failure.redacted(refused, "secret-token").getStackTrace()).isEqualTo(refused.getStackTrace());
+    }
+
+    /**
+     * The broker, and the client library with it, put the user in more places than the reply text: in
+     * a message of the exception that wraps it, in a cause, in a suppressed one. What the SDK hands
+     * on is a copy with one message and no cause, so none of them gets through.
+     */
+    @Test
+    void theTokenInAnyPartOfAFailureIsNotInWhatTheSdkHandsOn() {
+        var token = "dummy-secret-7Qx9.*+[](){}$^|";
+        var close = new AMQP.Connection.Close.Builder()
+                .replyCode(AMQP.NOT_ALLOWED)
+                .replyText("NOT_ALLOWED - access to vhost '/oddinfeed/53' refused for user '" + token + "' (" + token
+                        + ")")
+                .build();
+        var wrapped = new IOException("could not log in as " + token, new IOException(token, new IOException(token)));
+        wrapped.addSuppressed(new IOException("also " + token));
+        var failures = List.<Throwable>of(
+                new AuthenticationFailureException("ACCESS_REFUSED - Login was refused for " + token),
+                new PossibleAuthenticationFailureException(new ShutdownSignalException(false, false, close, null)),
+                new IOException(new ShutdownSignalException(false, false, close, null)),
+                new ShutdownSignalException(false, false, close, null),
+                wrapped,
+                new IOException(null, new IOException(token)),
+                new IllegalStateException(token));
+        for (Throwable failure : failures) {
+            var out = new StringWriter();
+            Failure.redacted(failure, token).printStackTrace(new PrintWriter(out));
+            assertThat(out.toString())
+                    .as("%s as it prints", failure.getClass().getSimpleName())
+                    .doesNotContain(token);
+            assertThat(Failure.describe(failure, token)).doesNotContain(token);
+        }
     }
 
     @Test
