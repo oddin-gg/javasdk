@@ -76,9 +76,8 @@ import org.slf4j.LoggerFactory;
  * an alive arrives after a gap.
  *
  * <p><b>The safety net.</b> A message's age is the time it was taken against its timestamp, with the
- * producer's clock offset measured on its own alives, on their marks, as the producer's now a recovery
- * is stamped with is read: an alive stamped ahead makes no message on time look old. When a session's
- * live messages of a producer
+ * producer's clock offset measured on its own last alive: two readings of one clock, so nothing on
+ * time looks late for a clock that runs ahead. When a session's live messages of a producer
  * stay older than the limit for the window, the net asks for a recovery of every enabled producer
  * of the session, and only once the API has accepted them all has the session's channel replaced.
  * It starts only when every one of those producers can be asked for now: none has a recovery in
@@ -129,7 +128,11 @@ import org.slf4j.LoggerFactory;
  * compares with a producer's own timestamps - the clock offset, a message's age, the cap at the
  * producer's now - is wall time. The monotonic side is at least 1, as 0 stands for "never" here.
  * A step of the wall clock after an offset was measured would read as age, so the offset is moved
- * by the step where it is read: see {@link #offsetAt}.
+ * by the step where it is read: see {@link #offsetAt}. The points the machine places - a recovery's
+ * time, the checkpoints, a recovery's start, the resume point, the client's start - are placed no
+ * later than the producer's now as the alives of the last minute show it and no later than the
+ * SDK's own clock: see {@link #pointNow}. Ages, and what was sent before a request, read the
+ * producer's clock as its last alive shows it: see {@link #producerNow}.
  *
  * <p>Not safe for concurrent use: the recovery actor's thread is the only one that calls it.
  */
@@ -640,20 +643,21 @@ final class RecoveryMachine {
      */
     private static long heldFrom(Lane lane) {
         Owed owed = lane.owed;
-        return owed != null && lane.checkpoint < owed.until()
-                ? Math.min(lane.checkpoint, owed.from())
-                : lane.checkpoint;
+        return owed != null && lane.taken < owed.until() ? Math.min(lane.checkpoint, owed.from()) : lane.checkpoint;
     }
 
     /**
      * The mark past which a lane that took something the producer sent has taken all a completed recovery sent:
-     * the latest of the producer's now, the marks of its alive channel's highest subscribed alive and of its last
-     * alive, and the lane's checkpoint, plus the maximum inactivity, and for a recovery no snapshot complete says is
-     * published in full, the snapshot complete timeout too. See {@link Lane#owed}.
+     * the latest of the producer's now as the alive dispatcher reads it, the marks of its alive channel's highest
+     * subscribed alive and of its last alive, and what the lane has taken, plus the maximum inactivity, and for a
+     * recovery no snapshot complete says is published in full, the snapshot complete timeout too. See {@link
+     * Lane#owed}. All of them are uncapped, on the scale of the marks as the dispatcher gives them, not held at the
+     * SDK's clock as the points are: a checkpoint held there would never pass the mark of a producer whose clock
+     * runs ahead of it.
      *
      * <p>After the producer's clock stepped back, its now lies behind stamps it gave before. A message sent before
      * the step, and so queued ahead of what the recovery sent, carries such a stamp, which a mark counted from the
-     * producer's now could lie behind: the lane's checkpoint covers what the lane took before the completion, the
+     * producer's now could lie behind: what the lane has taken covers what it took before the completion, the
      * alive channel's marks what the producer sent up to its last alive before the step, and the margin - more than
      * an alive interval with the defaults - what it sent between that alive and the step. After a step back, the
      * session is held until the producer's clock has caught up with where it was, and the margin.
@@ -661,8 +665,8 @@ final class RecoveryMachine {
     private long owedUntil(Track track, Lane lane, boolean marked) {
         long allowance = settings.maxInactivity().toMillis()
                 + (marked ? 0 : settings.snapshotCompleteTimeout().toMillis());
-        long sent =
-                Math.max(Math.max(producerNow(track), lane.checkpoint), Math.max(track.safePoint, track.lastAliveMark));
+        long sent = Math.max(
+                Math.max(markedNow(track), lane.taken), Math.max(track.markedSafePoint, track.lastAliveMarked));
         return sent + allowance;
     }
 
@@ -670,7 +674,7 @@ final class RecoveryMachine {
     private static void owe(Lane lane, long from, long until) {
         Owed owed = lane.owed;
         // what the session has taken of earlier ones is owed no more
-        lane.owed = owed == null || lane.checkpoint >= owed.until()
+        lane.owed = owed == null || lane.taken >= owed.until()
                 ? new Owed(from, until)
                 : new Owed(Math.min(owed.from(), from), Math.max(owed.until(), until));
     }
@@ -730,13 +734,12 @@ final class RecoveryMachine {
      * positive timestamp is ignored: as the producer's clock it would put the producer's now at or
      * before the epoch, and every recovery and resume point capped at it with it.
      *
-     * @param markAt the stamp the safe point is taken from: {@code generatedAt}, or the producer's
-     *     now at receipt when the alive is stamped ahead of it. The offset is measured from it too, so
-     *     the producer's now the machine reads - the time a recovery is stamped with, which a
-     *     completed recovery moves the checkpoints to, the cap of the resume points and of a
-     *     recovery's start, a sample's age - is this mark plus the time since, as the alive
-     *     dispatcher takes the producer's now to be: an alive stamped ahead moves none of them past
-     *     it by itself
+     * @param markAt {@code generatedAt}, or the producer's now at receipt when the alive is stamped
+     *     ahead of it, by the most cautious offset of the alives of the last minute: the alive
+     *     dispatcher's reading of the producer's clock. The points are placed by it, no later than the
+     *     SDK's clock (see {@link #pointNow}): the safe point is this mark, or the SDK's clock at
+     *     receipt if that is earlier. The offset ages are read by is measured from {@code
+     *     generatedAt} as it is
      * @param received when the SDK received it: the wall reading is compared with the producer's
      *     clock and published, the monotonic one measures the alive interval and orders it against
      *     the recovery's acceptance
@@ -770,9 +773,12 @@ final class RecoveryMachine {
             track.aliveInterval += (measured - track.aliveInterval) / 4;
         }
         track.lastAliveAt = received.mono();
-        track.lastAliveMark = markAt;
-        // from the mark, not the stamp: an alive stamped ahead would put the producer's now ahead with it
-        track.offset = received.wall() - markAt;
+        long point = Math.min(markAt, received.wall());
+        track.lastAliveMark = point;
+        track.lastAliveMarked = markAt;
+        // ages read the producer's clock as this alive shows it; the points as the alives of the minute show it
+        track.offset = received.wall() - generatedAt;
+        track.markOffset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
         if (first) {
             capSeeds(track);
@@ -784,9 +790,10 @@ final class RecoveryMachine {
             rearm(track);
         }
         if (subscribed) {
-            track.safePoint = Math.max(track.safePoint, markAt);
+            track.safePoint = Math.max(track.safePoint, point);
+            track.markedSafePoint = Math.max(track.markedSafePoint, markAt);
         } else {
-            openProducerGap(track, markAt);
+            openProducerGap(track, point);
             Active active = track.active;
             if (active != null && active.accepted && received.mono() >= active.acceptedAt) {
                 // still unsubscribed after the producer took the request: it lost it, restarting say,
@@ -812,8 +819,9 @@ final class RecoveryMachine {
      * snapshot complete.
      *
      * @param markAt the stamp the session's checkpoint is taken from: {@code generatedAt}, or the
-     *     producer's now at receipt when the message is stamped ahead of it. What is published and
-     *     compared with the request is the message's own stamp
+     *     producer's now at receipt when the message is stamped ahead of it; no later than the SDK's
+     *     clock at {@code taken}. What is published and compared with the request is the message's
+     *     own stamp
      * @param taken when the session's dispatcher took it: the wall reading is published and
      *     compared with the producer's clock, the monotonic one orders it against the recovery that
      *     ended and times the safety net's window
@@ -843,7 +851,7 @@ final class RecoveryMachine {
         producers.setLastProcessedMessageGenTimestamp(producerId, generatedAt);
         heard(track, id, generatedAt, requestId);
         if (requestId == 0) {
-            lane.checkpoint = Math.max(lane.checkpoint, markAt);
+            took(lane, markAt, taken);
             sample(session, lane, track, generatedAt, taken);
         }
     }
@@ -874,9 +882,19 @@ final class RecoveryMachine {
         lane.lastAt = taken.mono();
         heard(track, id, generatedAt, 0);
         if (subscribed) {
-            lane.checkpoint = Math.max(lane.checkpoint, markAt);
+            took(lane, markAt, taken);
         }
         sample(session, lane, track, generatedAt, taken);
+    }
+
+    /**
+     * The session took something of the producer marked {@code markAt}: its checkpoint moves to the mark,
+     * no later than the SDK's clock when it was taken (see {@link #pointNow}), and what it took of the
+     * producer's clock, uncapped, says what it has passed of a completed recovery: see {@link Lane#owed}.
+     */
+    private static void took(Lane lane, long markAt, Stamp taken) {
+        lane.checkpoint = Math.max(lane.checkpoint, Math.min(markAt, taken.wall()));
+        lane.taken = Math.max(lane.taken, markAt);
     }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
@@ -1656,7 +1674,8 @@ final class RecoveryMachine {
         long gapStart = oldestGap(track);
         long after = after(track, gapStart);
         long requestId = ids.next(this::inFlight);
-        var active = new Active(requestId, ++sentSeq, after, wall, mono, producerNow(track), gapSeq, awaited(track));
+        var active = new Active(
+                requestId, ++sentSeq, after, wall, mono, producerNow(track), pointNow(track), gapSeq, awaited(track));
         active.causes.add(track.cause);
         track.active = active;
         track.lastRequestId = requestId;
@@ -1733,24 +1752,48 @@ final class RecoveryMachine {
     }
 
     /**
-     * {@code point}, but no later than the producer's now - the SDK's, corrected by the offset of
-     * the producer's last alive: a timestamp from the producer's future, a component's fast clock
-     * or a bad value, moves neither a recovery nor a resume point past what the producer has sent.
-     * A point of 0, a full snapshot, or none stays as it is.
+     * {@code point}, but no later than the producer's now as a point may be placed at it ({@link
+     * #pointNow}): a timestamp from the producer's future, a component's fast clock or a bad value,
+     * moves neither a recovery nor a resume point past what the producer has sent. A point of 0, a
+     * full snapshot, or none stays as it is.
      */
     private long capped(Track track, long point) {
-        return point > 0 ? Math.min(point, producerNow(track)) : point;
+        return point > 0 ? Math.min(point, pointNow(track)) : point;
     }
 
     /**
-     * The producer's clock now: the SDK's wall clock less the offset, as of this moment. The offset is
-     * measured on the last alive's mark, so this is that mark plus the time since: not ahead of the
-     * alive dispatcher's own reading of the producer's now by more than the second of jitter it lets a
-     * stamp be ahead, as it clamps an alive stamped further ahead.
+     * The producer's clock now as its last alive shows it: the SDK's wall clock less that alive's
+     * offset, as of this moment. Two readings of one clock, for what is compared with the producer's
+     * own timestamps: a message's age, whether a message was sent before a request, the stateful
+     * recovery window, a checkpoint after the producer's clock. Points are placed by {@link #pointNow}.
      */
     private long producerNow(Track track) {
         var now = clock.stamp();
         return now.wall() - offsetAt(track, now);
+    }
+
+    /**
+     * The producer's clock now as the alive dispatcher reads it: the last alive's mark plus the time
+     * since, so the earliest of the producer's clock as the alives of the last minute show it, within the
+     * second of jitter the dispatcher lets a stamp be ahead. One alive stamped ahead does not move it.
+     */
+    private long markedNow(Track track) {
+        var now = clock.stamp();
+        return now.wall() - corrected(track, track.markOffset, now);
+    }
+
+    /**
+     * The producer's now as a point may be placed at it, as far as the SDK has evidence: {@link
+     * #markedNow}, and no later than the SDK's own clock. What a recovery's time is, which a completed
+     * recovery moves the checkpoints of the sessions that saw it to, what caps a recovery's start, the
+     * resume point and the client's start, and what a mark is held at. An alive stamped ahead moves none of
+     * them past it, and a producer's clock that runs ahead of the SDK's counts as the SDK's: it may step
+     * back, and then nothing placed by it lies after what the producer sends next. The cost, for a producer
+     * whose clock is really ahead, is that each recovery repeats up to that lead.
+     */
+    private long pointNow(Track track) {
+        var now = clock.stamp();
+        return Math.min(now.wall() - corrected(track, track.markOffset, now), now.wall());
     }
 
     /**
@@ -1759,10 +1802,14 @@ final class RecoveryMachine {
      * the first alive there is no measure to correct.
      */
     private static long offsetAt(Track track, Stamp at) {
+        return corrected(track, track.offset, at);
+    }
+
+    private static long corrected(Track track, long offset, Stamp at) {
         if (track.lastAliveAt == 0) {
-            return track.offset;
+            return offset;
         }
-        return ClockOffset.corrected(track.offset, track.skew, at);
+        return ClockOffset.corrected(offset, track.skew, at);
     }
 
     private void accepted(Track track, Active active, long mono) {
@@ -1840,7 +1887,7 @@ final class RecoveryMachine {
             }
             if (lane != null && active.seen.contains(session.info.id())) {
                 // the snapshot is as of the request, and what came after was in the queue before it
-                lane.checkpoint = Math.max(lane.checkpoint, active.requestedAt);
+                lane.checkpoint = Math.max(lane.checkpoint, active.pointAt);
                 // and so was everything an earlier recovery sent
                 lane.owed = null;
                 lane.markedSeq = Math.max(lane.markedSeq, active.seq);
@@ -2127,7 +2174,8 @@ final class RecoveryMachine {
 
     /**
      * Where the producer's recovery would start now, for a session that opens: its resume point,
-     * else, with no session to have one, the last subscribed alive, else the client's start.
+     * else, with no session to have one, the last subscribed alive, else the client's start. Each is
+     * placed no later than {@link #pointNow}, so this is too.
      */
     private long recoveryPoint(Track track) {
         long point = resumePoint(track);
@@ -2210,7 +2258,7 @@ final class RecoveryMachine {
      * then, is capped the same: lowered, it only makes a recovery larger.
      */
     private void capSeeds(Track track) {
-        long now = producerNow(track);
+        long now = pointNow(track);
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
@@ -3019,15 +3067,27 @@ final class RecoveryMachine {
         /** When the last alive arrived, on the monotonic clock; 0 before the first. */
         long lastAliveAt;
 
-        /** The last alive's mark: where a gap starts for a producer that has no safe point. */
-        long lastAliveMark;
-        /** The last subscribed alive's mark: the producer has sent everything before it. */
-        long safePoint;
         /**
-         * The SDK's wall clock minus the producer's, measured on the last alive's mark: its stamp, or the
-         * producer's now at receipt when the stamp is ahead of it.
+         * The last alive's mark, no later than the SDK's clock when it came: where a gap starts for a producer that
+         * has no safe point.
          */
+        long lastAliveMark;
+        /**
+         * The highest subscribed alive's mark, no later than the SDK's clock when it came: the producer has sent
+         * everything before it.
+         */
+        long safePoint;
+        /** The last alive's mark as the dispatcher gave it, uncapped: what a completed recovery's mark counts from. */
+        long lastAliveMarked;
+        /** The highest subscribed alive's mark as the dispatcher gave it, uncapped: as {@link #lastAliveMarked}. */
+        long markedSafePoint;
+        /** The SDK's wall clock minus the producer's, measured on the last alive's stamp: what ages are read by. */
         long offset;
+        /**
+         * The same, measured on the last alive's mark: its stamp, or the producer's now at receipt by the
+         * most cautious offset of the last minute when the stamp is ahead of it. What points are placed by.
+         */
+        long markOffset;
         /** The SDK's wall clock minus its monotonic one, at the reading the offset was measured on. */
         long skew;
         /** How often the producer sends an alive, in millis, a moving average. */
@@ -3124,8 +3184,13 @@ final class RecoveryMachine {
 
     /** One session's view of one producer. */
     private static final class Lane {
-        /** The running maximum of what it finished; epoch millis, 0 for nothing. */
+        /**
+         * The running maximum of what it finished, each mark no later than the SDK's clock when it was taken;
+         * epoch millis, 0 for nothing.
+         */
         long checkpoint;
+        /** The running maximum of the marks it took, uncapped: what passes {@link #owed}; 0 for nothing. */
+        long taken;
 
         @Nullable
         Gap gap;
@@ -3136,14 +3201,16 @@ final class RecoveryMachine {
          * when a session sees the recovery's snapshot complete; a recovery that completed without one, on the
          * API's answer, may still be published after it, and is taken to be published in full once nothing of
          * it has come for the snapshot complete timeout, as the recovery's own deadline takes it. So the mark
-         * is a checkpoint past the producer's now at the completion, or past the lane's checkpoint then if that is
+         * is a point past the producer's now at the completion, or past what the lane had taken then if that is
          * later, as after the producer's clock stepped back, plus that timeout for a recovery without a snapshot
          * complete, and moved on whenever a session takes a message of it: the session that takes it still held
          * it, and, without a snapshot complete, every session may still get its part - but never a session that
          * saw the snapshot complete of the recovery or of a later one: see {@link #markedSeq}.
          *
-         * <p>The producer's now is read by the offset of its last alive, which counts the alive's delivery:
-         * the snapshot complete can have been sent that much later. The maximum inactivity is the margin for
+         * <p>The producer's now and what the session has taken are read as the alive dispatcher reads them,
+         * uncapped ({@link #taken}): a checkpoint held at the SDK's clock would never pass the now of a producer
+         * whose clock runs ahead of it. The producer's now is read by the mark of its last alive, which counts
+         * the alive's delivery: the snapshot complete can have been sent that much later. The maximum inactivity is the margin for
          * it, a margin and no proof: an alive channel whose delivery grows by more than that at once leaves the
          * producer silent for the machine first. What the session takes once a reset is with the transport may
          * come from the new queue and says nothing of the old one: the reset's gap takes where the old queue's
@@ -3201,8 +3268,13 @@ final class RecoveryMachine {
         final long issuedWall;
         /** When it was asked for, on the monotonic clock: what its deadlines count from. */
         final long issuedMono;
-        /** When it was asked for, by the producer's clock. */
+        /** When it was asked for, by the producer's clock as its last alive shows it: what comes before it. */
         final long requestedAt;
+        /**
+         * When it was asked for, as a point may be placed ({@link #pointNow}): where the checkpoint of a
+         * session that sees its snapshot complete moves to.
+         */
+        final long pointAt;
         /** The number of the last gap it covers. */
         final long covers;
         /** The sessions whose snapshot complete it waits for. */
@@ -3236,6 +3308,7 @@ final class RecoveryMachine {
                 long issuedWall,
                 long issuedMono,
                 long requestedAt,
+                long pointAt,
                 long covers,
                 Set<Integer> awaited) {
             this.requestId = requestId;
@@ -3244,6 +3317,7 @@ final class RecoveryMachine {
             this.issuedWall = issuedWall;
             this.issuedMono = issuedMono;
             this.requestedAt = requestedAt;
+            this.pointAt = pointAt;
             this.covers = covers;
             this.awaited = awaited;
             this.heardAt = issuedMono;
