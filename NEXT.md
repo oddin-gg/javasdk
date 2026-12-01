@@ -831,7 +831,10 @@ and REST workers post facts to it; it decides and posts work out.
   minutes after it was asked for, or after a session that awaits it last took a message
   of its snapshot, or one the snapshot queues behind - a message or an alive sent before
   the request, a message of one of the producer's last eight recoveries that failed or
-  were given up, or of an event recovery asked for before it. An event recovery asked
+  were given up, or of its last eight that completed - a session taken out of one for
+  what it discarded takes the rest of it once the producer is enabled again - or of an
+  event recovery asked for before it. An event recovery's deadline is put off the same way
+  by a recovery of the producer asked for before it. An event recovery asked
   for since does not count: one after another, they would keep the producer down for
   the maximum recovery time. A slow session is not given up while its snapshot is
   still coming; a lost

@@ -756,12 +756,14 @@ final class RecoveryMachine {
      * Whether what a session took says the recovery in flight is still on its way to it: a message
      * of its snapshot, or one the snapshot and its snapshot complete queue behind - a live message or
      * an alive sent before the request, or a snapshot message of an earlier recovery of the producer
-     * that failed or was given up, or of an event recovery asked for before it, in flight or ended
-     * without completing. Any of them puts off the deadline for its snapshot complete. An event
+     * that failed, was given up or completed - a session taken out of it for what it discarded takes
+     * the rest of it once the producer is enabled again - or of an event recovery asked for before it,
+     * in flight or ended without completing. Any of them puts off the deadline for its snapshot complete. An event
      * recovery asked for since does not: one after another, they would hold a recovery whose
      * snapshot complete is lost for the maximum recovery time. An event recovery's deadline is put
-     * off the same way, by its own snapshot and by what queues ahead of it: a recovery or an event
-     * recovery asked for before it, in flight or ended without completing. Before is the order the
+     * off the same way, by its own snapshot and by what queues ahead of it: a recovery asked for before
+     * it, in flight or ended, or an event recovery asked for before it, in flight or ended without
+     * completing. Before is the order the
      * requests were sent in, {@link #sentSeq}: two sent at one clock reading are still one before the
      * other.
      */
@@ -786,8 +788,8 @@ final class RecoveryMachine {
     /**
      * Whether what a session took is the event recovery's own snapshot, or queued ahead of it: a
      * live message or an alive generated before it was asked for, or a snapshot message of a
-     * recovery or an event recovery of the producer asked for before it, in flight still or ended
-     * without completing.
+     * recovery of the producer asked for before it, in flight still or ended, or of an event recovery
+     * of the producer asked for before it, in flight still or ended without completing.
      */
     private boolean ahead(Track track, EventRecovery event, long generatedAt, long requestId) {
         if (requestId == 0) {
@@ -803,6 +805,10 @@ final class RecoveryMachine {
         EventRecovery other = eventRecoveries.get(requestId);
         if (other != null) {
             return other.producerId == track.id && other.seq < event.seq;
+        }
+        Finished finished = finished(track, requestId);
+        if (finished != null) {
+            return finished.seq() < event.seq;
         }
         return askedBefore(track.ended, requestId, event.seq) || askedBefore(track.endedEvents, requestId, event.seq);
     }
@@ -826,8 +832,9 @@ final class RecoveryMachine {
         if (event != null) {
             return event.producerId == track.id && event.seq < active.seq;
         }
-        // what ended before the one in flight was asked for: the one in flight is the only one at a time
+        // what ended or completed before the one in flight was asked for: the one in flight is the only one at a time
         return track.ended.stream().anyMatch(one -> one.requestId() == requestId)
+                || finished(track, requestId) != null
                 || askedBefore(track.endedEvents, requestId, active.seq);
     }
 
@@ -1570,8 +1577,9 @@ final class RecoveryMachine {
             producers.setRecoveryInfo(
                     track.id, new Recovery(active.after, active.issuedWall, active.requestId, settings.nodeId(), true));
         }
-        // sessions that take no snapshot completes may yet discard its payload: where it began is kept
-        remember(track.finished, new Finished(active.requestId, recoveryStart(track, active)));
+        // sessions that take no snapshot completes may yet discard its payload: where it began is kept. A session
+        // taken out of it, or one that takes no snapshot completes, may still take what it sent, ahead of a later one
+        remember(track.finished, new Finished(active.requestId, active.seq, recoveryStart(track, active)));
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
@@ -2708,7 +2716,11 @@ final class RecoveryMachine {
          * an event recovery asked for later.
          */
         final ArrayDeque<Ended> endedEvents = new ArrayDeque<>();
-        /** Its last recoveries that completed, newest first, at most {@code ENDED_REMEMBERED}. */
+        /**
+         * Its last recoveries that completed, newest first, at most {@code ENDED_REMEMBERED}: a session that takes no
+         * snapshot completes may yet discard what they sent, and one taken out of them may still take it, ahead of a
+         * later recovery.
+         */
         final ArrayDeque<Finished> finished = new ArrayDeque<>();
         /** Samples taken up to this time are not the safety net's: a recovery was in flight. */
         long pausedUntil;
@@ -2906,8 +2918,8 @@ final class RecoveryMachine {
     /** A recovery or an event recovery that ended without completing: its id, and its place in the order sent. */
     private record Ended(long requestId, long seq) {}
 
-    /** A recovery that completed: its id, and where its messages began. */
-    private record Finished(long requestId, long from) {}
+    /** A recovery that completed: its id, its place in the order sent, and where its messages began. */
+    private record Finished(long requestId, long seq, long from) {}
 
     /** An event recovery waiting for a session's reset to be done. */
     private record DeferredEvent(
