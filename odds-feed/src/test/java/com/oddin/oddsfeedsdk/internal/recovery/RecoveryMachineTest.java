@@ -2853,6 +2853,57 @@ class RecoveryMachineTest {
                 .hasSize(2);
     }
 
+    // ---- what a recovery the sessions discarded still sends, and what still says the API took a request
+
+    /** Live's first recovery, accepted, which the only session discarded while live was disabled; live enabled again. */
+    private Outbox.Call.Snapshot liveFirstRecoveryDiscardedByItsOnlySession() {
+        feed.open(1, MessageInterest.LIVE_ONLY);
+        feed.start();
+        feed.alive(LIVE);
+        Outbox.Call.Snapshot first = feed.lastSnapshot(LIVE);
+        feed.accept(first);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        assertThat(feed.counters.abandoned()).isEqualTo(1);
+        feed.producers.setProducerState(LIVE, true);
+        return first;
+    }
+
+    @Test
+    void theRestOfARecoveryEverySessionDiscardedPutsOffTheDeadlineOfTheOneAskedForAgain() {
+        Outbox.Call.Snapshot first = liveFirstRecoveryDiscardedByItsOnlySession();
+        feed.advance(Duration.ofSeconds(1));
+        Outbox.Call.Snapshot again = feed.lastSnapshot(LIVE);
+        assertThat(again.requestId()).isNotEqualTo(first.requestId());
+        feed.accept(again);
+        // the producer is enabled, so the session now takes the rest of what the first sent, which the retry
+        // queues behind
+        for (int minute = 1; minute <= 6; minute++) {
+            feed.runWithAlives(Duration.ofMinutes(1));
+            feed.machine.processed(1, LIVE, feed.now(), Stamp.of(feed.now()), first.requestId());
+        }
+        assertThat(feed.counters.timedOut()).as("six minutes in, still coming").isZero();
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isEqualTo(again.requestId());
+        feed.complete(again, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void theRestOfARecoveryEverySessionDiscardedPutsOffTheDeadlineOfAnEventRecoveryAskedForAfterIt() {
+        Outbox.Call.Snapshot first = liveFirstRecoveryDiscardedByItsOnlySession();
+        assertThat(feed.recoverEvent(LIVE)).isNotDone();
+        var event = (Outbox.Call.Event) feed.calls.getLast();
+        feed.accept(event);
+        for (int minute = 1; minute <= 6; minute++) {
+            feed.runWithAlives(Duration.ofMinutes(1));
+            feed.machine.processed(1, LIVE, feed.now(), Stamp.of(feed.now()), first.requestId());
+        }
+        assertThat(feed.counters.eventExpired())
+                .as("six minutes in, still coming")
+                .isZero();
+        assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
+    }
+
     // ---- event recoveries
 
     @Test
