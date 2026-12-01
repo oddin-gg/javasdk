@@ -386,22 +386,26 @@ class RecoveryMachineTest {
             long producerNow = feed.now() - offset;
             // one message stamped an hour ahead: a component's fast clock, or a bad value
             long ahead = producerNow + Duration.ofHours(1).toMillis();
-            feed.machine.processed(1, PRE, ahead, Stamp.of(feed.now()), 0);
+            long takenAt = feed.now();
+            feed.machine.processed(1, PRE, ahead, Stamp.of(takenAt), 0);
             assertThat(feed.machine.checkpoint(1, PRE))
-                    .as("the checkpoint keeps it")
-                    .isEqualTo(ahead);
+                    .as("the checkpoint keeps it, no later than the SDK's clock")
+                    .isEqualTo(takenAt);
+            // a producer's clock ahead of the SDK's counts as the SDK's
             assertThat(feed.timestampForRecovery(PRE))
                     .as("the resume point, with an offset of " + offset + " ms")
-                    .isEqualTo(Instant.ofEpochMilli(producerNow));
+                    .isEqualTo(Instant.ofEpochMilli(Math.min(producerNow, feed.now())));
 
             feed.machine.connectionDown();
             feed.clock.advance(Duration.ofSeconds(10));
             feed.machine.connectionUp();
             feed.machine.alive(PRE, feed.now() - offset, Stamp.of(feed.now()), true);
+            // from the checkpoint the SDK's clock held, or the producer's now if that is earlier
+            long from = Math.min(takenAt, Math.min(feed.now() - offset, feed.now()));
             assertThat(feed.lastSnapshot(PRE).after())
                     .as("the recovery, with an offset of " + offset + " ms")
-                    .isEqualTo(Instant.ofEpochMilli(feed.now() - offset));
-            assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(feed.now() - offset));
+                    .isEqualTo(Instant.ofEpochMilli(from));
+            assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(from));
         }
     }
 
@@ -413,6 +417,7 @@ class RecoveryMachineTest {
         feed.machine.alive(PRE, ahead, Stamp.of(feed.now()), true);
         // the next alive is on time again: the offset is back to none
         feed.clock.advance(Duration.ofSeconds(10));
+        long onTime = feed.now();
         feed.alive(PRE);
         feed.clock.advance(Duration.ofSeconds(1));
         // the producer stopped sending: every session misses what came after its last subscribed alive
@@ -420,8 +425,8 @@ class RecoveryMachineTest {
         feed.unsubscribed(PRE);
         assertThat(feed.snapshots(PRE)).hasSize(before + 1);
         assertThat(feed.lastSnapshot(PRE).after())
-                .as("not the alive an hour ahead")
-                .isEqualTo(Instant.ofEpochMilli(feed.now()));
+                .as("not the alive an hour ahead: the last one on time")
+                .isEqualTo(Instant.ofEpochMilli(onTime));
     }
 
     @Test
@@ -883,6 +888,106 @@ class RecoveryMachineTest {
                     .as("the recovery after a loss, " + which)
                     .isEqualTo(Instant.ofEpochMilli(requestedAt));
         }
+    }
+
+    /**
+     * The producer's clock runs an hour ahead of the SDK's for longer than the alive dispatcher's
+     * minute, so its alives and messages are marked as stamped. A recovery completes, then the
+     * producer's clock steps back to the SDK's, and its queue is lost a few seconds later: the
+     * recovery after the loss asks from no later than the step, since nothing placed while the clock
+     * ran ahead lies after the SDK's clock. Placed at the producer's clock, the checkpoint would be an
+     * hour ahead, and what the producer sent between the step and the loss would never be asked for.
+     */
+    @Test
+    void aProducersClockAheadOfTheSdksThatStepsBackLeavesNothingUncovered() {
+        long lead = Duration.ofHours(1).toMillis();
+        var feed = Harness.upWith(MessageInterest.ALL);
+        for (int i = 0; i < 3; i++) {
+            feed.clock.advance(Duration.ofSeconds(10));
+            long ahead = feed.now() + lead;
+            feed.machine.alive(PRE, ahead, ahead, Stamp.of(feed.now()), true);
+            feed.machine.processed(1, PRE, ahead, ahead, Stamp.of(feed.now()), 0);
+            feed.machine.sessionAlive(1, PRE, ahead, ahead, Stamp.of(feed.now()), true);
+        }
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("a mark no later than the SDK's clock")
+                .isEqualTo(feed.now());
+        assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(feed.now()));
+        feed.machine.connectionDown();
+        feed.clock.advance(Duration.ofSeconds(2));
+        feed.machine.connectionUp();
+        var first = feed.lastSnapshot(PRE);
+        long requestedAt = feed.now();
+        assertThat(first.after()).isEqualTo(Instant.ofEpochMilli(requestedAt - 2_000));
+        feed.complete(first, 1);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("the request's time, no later than the SDK's clock")
+                .isEqualTo(requestedAt);
+
+        // the producer's clock steps back to the SDK's
+        feed.clock.advance(Duration.ofSeconds(10));
+        long steppedAt = feed.now();
+        feed.alive(PRE);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.machine.connectionDown();
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.machine.connectionUp();
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the recovery after the loss, the clock stepped back at " + Instant.ofEpochMilli(steppedAt))
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(steppedAt));
+    }
+
+    /**
+     * The producer's clock is ten minutes behind the SDK's, and one of its alives is stamped an hour
+     * ahead: the alive dispatcher marks it at the producer's now by the alives of the last minute. It
+     * moves neither the safe point nor a recovery's time, so neither the checkpoint a completed
+     * recovery sets nor the resume point passes the producer's clock: capped at the SDK's clock alone,
+     * they would be ten minutes ahead of it.
+     */
+    @Test
+    void oneAliveStampedAheadOfAProducerBehindTheSdkMovesNoPoint() {
+        long behind = Duration.ofMinutes(10).toMillis();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.machine.alive(PRE, feed.now() - behind, Stamp.of(feed.now()), true);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.clock.advance(Duration.ofSeconds(10));
+        long producerNow = feed.now() - behind;
+        feed.machine.alive(PRE, feed.now() + Duration.ofHours(1).toMillis(), producerNow, Stamp.of(feed.now()), true);
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+        var recovery = feed.lastSnapshot(PRE);
+        feed.complete(recovery, 1);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("the checkpoint the recovery set")
+                .isEqualTo(producerNow);
+        assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(producerNow));
+
+        // the producer stops sending: its gap starts at the last subscribed alive, as marked
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.machine.alive(PRE, feed.now() - behind, Stamp.of(feed.now()), false);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the recovery after the unsubscribed alive")
+                .isEqualTo(Instant.ofEpochMilli(producerNow));
+    }
+
+    /**
+     * The producer's clock runs an hour ahead for longer than the alive dispatcher's minute, and
+     * session 1 takes its messages, marked as stamped. A session opened later starts no later than
+     * the SDK's clock.
+     */
+    @Test
+    void aSessionOpenedLaterStartsNoLaterThanTheSdksClock() {
+        long lead = Duration.ofHours(1).toMillis();
+        var feed = Harness.upWith(MessageInterest.ALL);
+        feed.clock.advance(Duration.ofSeconds(10));
+        long ahead = feed.now() + lead;
+        feed.machine.alive(PRE, ahead, ahead, Stamp.of(feed.now()), true);
+        feed.machine.processed(1, PRE, ahead, ahead, Stamp.of(feed.now()), 0);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.open(2, MessageInterest.ALL);
+        assertThat(feed.machine.checkpoint(2, PRE)).isLessThanOrEqualTo(feed.now());
+        assertThat(feed.timestampForRecovery(PRE)).isBeforeOrEqualTo(Instant.ofEpochMilli(feed.now()));
     }
 
     @Test
@@ -3375,6 +3480,48 @@ class RecoveryMachineTest {
         split.machine.channelReopened(2);
 
         assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+    }
+
+    /**
+     * The live producer's clock runs an hour ahead of the SDK's, for longer than the alive dispatcher's
+     * minute, so its alives and messages are marked as stamped. A low priority session takes an alive
+     * sent past a completed recovery's mark: it has taken what the recovery sent, and a later loss of its
+     * queue starts at its checkpoint. Its checkpoint is held at the SDK's clock, which never passes the
+     * mark counted by the producer's clock; what passes the mark is what it took as marked.
+     */
+    @Test
+    void aLowPrioritySessionPassesTheMarkOfAProducerWhoseClockRunsAheadOfTheSdks() {
+        long lead = Duration.ofHours(1).toMillis();
+        var split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.alive(PRE);
+        aheadAlive(split, lead, true);
+        split.complete(split.lastSnapshot(PRE), 1);
+        split.complete(split.lastSnapshot(LIVE), 1);
+        split.clock.advance(Duration.ofSeconds(5));
+        split.machine.processed(2, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), 0);
+        aheadAlive(split, lead, false);
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.complete(recovery, 1);
+
+        split.clock.advance(Duration.ofSeconds(30));
+        aheadAlive(split, lead, true);
+        split.machine.sessionAlive(2, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), true);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(LIVE).requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("the recovery after session 2's loss: from its checkpoint, not where the completed one began")
+                .isEqualTo(Instant.ofEpochMilli(split.now()));
+    }
+
+    /** An alive of the live producer, stamped and marked {@code lead} ahead of the SDK's clock. */
+    private static void aheadAlive(Harness feed, long lead, boolean subscribed) {
+        long stamp = feed.now() + lead;
+        feed.machine.alive(LIVE, stamp, stamp, feed.feedClock.stamp(), subscribed);
     }
 
     @Test

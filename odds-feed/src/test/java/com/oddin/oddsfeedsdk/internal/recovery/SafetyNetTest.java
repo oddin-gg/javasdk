@@ -88,29 +88,25 @@ class SafetyNetTest {
     }
 
     /**
-     * The producer's alives are stamped an hour ahead, and its messages on time by the SDK's clock:
-     * the alive dispatcher marks each alive at the producer's now, as its minute of offsets has none
-     * that far ahead. The ages are read by the offset the recoveries are stamped with, the one the
-     * marks give, so the messages are not an hour old, and the net neither asks for a recovery nor
-     * resets the session.
+     * The producer's clock runs an hour ahead of the SDK's, and its alives and messages are marked as
+     * stamped. Its points are placed no later than the SDK's clock, but ages read the producer's clock
+     * as its last alive shows it: messages three minutes old by that clock are old, and the net acts on
+     * them after the window, as for a producer on the SDK's clock.
      */
     @Test
-    void alivesStampedAheadOfTheProducerMakeNoMessageOnTimeStale() {
-        Harness feed = Harness.upWith(MessageInterest.ALL);
+    void agesOfAProducerWhoseClockRunsAheadOfTheSdksAreReadByItsOwnClock() {
+        preSkew = -Duration.ofHours(1).toMillis();
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        aliveBoth(feed);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         int before = feed.calls.size();
-        for (int second = 1; second <= Duration.ofMinutes(3).toSeconds(); second++) {
-            feed.clock.advance(Duration.ofSeconds(1));
-            long now = feed.now();
-            if (second % 10 == 0) {
-                feed.machine.alive(PRE, now + Duration.ofHours(1).toMillis(), now, Stamp.of(now), true);
-                feed.machine.alive(LIVE, now, Stamp.of(now), true);
-            }
-            feed.machine.processed(1, PRE, now - FRESH.toMillis(), Stamp.of(now), 0);
-            feed.machine.tick();
-        }
-        assertThat(feed.calls).as("requests").hasSize(before);
-        assertThat(feed.resets).isEmpty();
-        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+        long seconds = stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        assertThat(seconds)
+                .as("seconds to the first request: the window after the first stale sample")
+                .isEqualTo(61);
     }
 
     @Test

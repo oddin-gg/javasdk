@@ -2461,14 +2461,17 @@ class RecoveryActorTest {
         SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
         actor.start();
         actor.up();
-        bothUp(actor, session);
+        // the producers' clocks run 200 s behind the SDK's, so the flood's stamps, each a millisecond
+        // apart, lie after the first alives and before the SDK's clock, where points are placed at most
+        long behind = 200_000;
+        bothUp(actor, session, behind);
 
         // the actor held in a status change of the live producer, and a flood of prematch alives
         wedging.set(true);
         long now = System.currentTimeMillis();
-        actor.alive(LIVE, now, Stamp.of(now), false);
+        actor.alive(LIVE, now - behind, Stamp.of(now), false);
         assertThat(wedged.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
-        long base = now + 1_000;
+        long base = now - behind + 1_000;
         for (int i = 0; i < 100_000; i++) {
             actor.alive(PRE, base + i, Stamp.of(now), i != 50_000);
         }
@@ -2486,9 +2489,14 @@ class RecoveryActorTest {
 
     /** Both producers brought up, each by its first recovery. */
     private void bothUp(RecoveryActor actor, SessionFacts session) throws InterruptedException {
+        bothUp(actor, session, 0);
+    }
+
+    /** As above, with the producers' clocks {@code behind} the SDK's, in millis. */
+    private void bothUp(RecoveryActor actor, SessionFacts session, long behind) throws InterruptedException {
         long now = System.currentTimeMillis();
-        actor.alive(PRE, now, Stamp.of(now), true);
-        actor.alive(LIVE, now, Stamp.of(now), true);
+        actor.alive(PRE, now - behind, Stamp.of(now), true);
+        actor.alive(LIVE, now - behind, Stamp.of(now), true);
         for (Request first : List.of(api.next(), api.next())) {
             session.snapshotComplete(producerOf(first), first.requestId());
         }
