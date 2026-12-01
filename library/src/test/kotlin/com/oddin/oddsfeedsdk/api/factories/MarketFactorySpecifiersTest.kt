@@ -217,6 +217,38 @@ class MarketFactorySpecifiersTest {
         assertEquals(setOf(1, 1000, 2000, 3000, 4000), calls.toSet())
     }
 
+    // Nothing is logged in the loop: a log appender that takes a lock on every event would order the
+    // calls and hide a count that loses updates, so the count is read from the call after the loop.
+    @Test(timeout = 120_000)
+    fun aCountOfCallsFromManyThreadsWithoutLoggingLosesNoCall() {
+        val factory = factory()
+        val threads = 8
+        val perThread = 50_000
+        val start = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(threads)
+        log.level = Level.OFF
+        try {
+            val done = (1..threads).map {
+                pool.submit {
+                    start.await()
+                    repeat(perThread) { build("a=1|junk", factory) }
+                }
+            }
+            start.countDown()
+            done.forEach { it.get(100, TimeUnit.SECONDS) }
+        } finally {
+            start.countDown()
+            pool.shutdownNow()
+            log.level = Level.DEBUG
+        }
+        assertTrue(logged().isEmpty())
+
+        build("a=1|junk", factory)
+
+        val last = logged().single().formattedMessage
+        assertTrue(last, last.endsWith("(call ${threads * perThread + 1} with malformed specifiers)"))
+    }
+
     @Test
     fun twoFactoriesShareTheCount() {
         build("a=1|junk", factory())
