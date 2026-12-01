@@ -809,9 +809,8 @@ final class RecoveryMachine {
         track.offset = received.wall() - generatedAt;
         track.markOffset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
-        if (first) {
-            capSeeds(track);
-        }
+        // the producer's clock as this alive tells it: no point stored before lies after it
+        lowerPoints(track);
         producers.setLastMessageTimestamp(producerId, Math.max(1, received.wall()));
         if (track.inactive) {
             // an alive after a gap re-arms the cap at once
@@ -1912,7 +1911,8 @@ final class RecoveryMachine {
             }
             if (lane != null && active.seen.contains(session.info.id())) {
                 // the snapshot is as of the request, and what came after was in the queue before it
-                lane.checkpoint = Math.max(lane.checkpoint, active.pointAt);
+                // no later than the producer's clock now: it may have stepped back since the request
+                lane.checkpoint = Math.max(lane.checkpoint, Math.min(active.pointAt, pointNow(track)));
                 // and so was everything an earlier recovery sent
                 lane.owed = null;
                 lane.markedSeq = Math.max(lane.markedSeq, active.seq);
@@ -2269,7 +2269,7 @@ final class RecoveryMachine {
      * what {@link Producer#getTimestampForRecovery()} reports, which follows the feed as it runs.
      * Once an alive of the producer has told its now, capped at that now: a start in the producer's
      * future, kept as a checkpoint, would move the session's checkpoint past every request, and a
-     * later loss would ask from there. Before, {@link #capSeeds} caps it at the first alive.
+     * later loss would ask from there. Before, {@link #lowerPoints} caps it at the first alive.
      */
     private long seed(Track track) {
         long from = producers.recoveryFrom(track.id);
@@ -2277,20 +2277,34 @@ final class RecoveryMachine {
     }
 
     /**
-     * The producer's first alive has told its now: what the sessions took of the client's start before
-     * it, their checkpoints and the starts of their gaps, is capped at that now, as {@link #seed} caps
-     * it from then on. A mark a session took before, by the SDK's clock as the dispatchers read it
-     * then, is capped the same: lowered, it only makes a recovery larger.
+     * An alive has told the producer's clock: every point of the producer stored before that lies after its
+     * now as a point is placed ({@link #pointNow}) is lowered to it, never raised - the sessions' checkpoints,
+     * the starts of their gaps and of what they may still hold of a completed recovery, the producer's safe
+     * point, its last alive's mark and the start of its own gap; the published resume point follows them. At
+     * the first alive that caps what the sessions took of the client's start before it, as {@link #seed} caps
+     * it from then on. After the producer's clock stepped back, what it sends next is stamped below what it
+     * stamped before: a point left above would start a later loss's recovery past it, and leave it uncovered.
+     * Lowered, a point only makes a recovery larger.
      */
-    private void capSeeds(Track track) {
+    private void lowerPoints(Track track) {
         long now = pointNow(track);
+        track.safePoint = Math.min(track.safePoint, now);
+        track.lastAliveMark = Math.min(track.lastAliveMark, now);
+        if (track.gap != null) {
+            track.gap.from = Math.min(track.gap.from, now);
+        }
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
-            if (lane != null) {
-                lane.checkpoint = Math.min(lane.checkpoint, now);
-                if (lane.gap != null) {
-                    lane.gap.from = Math.min(lane.gap.from, now);
-                }
+            if (lane == null) {
+                continue;
+            }
+            lane.checkpoint = Math.min(lane.checkpoint, now);
+            if (lane.gap != null) {
+                lane.gap.from = Math.min(lane.gap.from, now);
+            }
+            Owed owed = lane.owed;
+            if (owed != null && owed.from() > now) {
+                lane.owed = new Owed(now, owed.until());
             }
         }
     }

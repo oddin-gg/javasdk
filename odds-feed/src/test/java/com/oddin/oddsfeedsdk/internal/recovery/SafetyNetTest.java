@@ -1997,25 +1997,36 @@ class SafetyNetTest {
                 .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
+    /**
+     * The producers' clock steps back ten minutes after the session took messages stamped by it: the alive
+     * that shows the step lowers the checkpoints to the producers' now, so none lies after it, and the net
+     * asks as usual, each recovery from the lowered checkpoint, which repeats what the reset drops.
+     */
     @Test
-    void aCheckpointAfterTheProducersClockMakesTheNetWaitUntilTheClockHasCaughtUp() {
+    void aProducersClockSteppingBackLowersTheCheckpointsAndTheNetAsksFromThem() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         takeStaleWithCheckpoints(feed, 5);
-        // the producers' clock steps back ten minutes: the checkpoints are after its now
+        // the producers' clock steps back ten minutes: the checkpoints are lowered to its now
         preSkew = Duration.ofMinutes(10).toMillis();
         liveSkew = preSkew;
         aliveBoth(feed);
+        long steppedTo = feed.now() - preSkew;
+        assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(steppedTo);
         long seconds = stale(feed, 1, OLD, Duration.ofMinutes(20), () -> feed.calls.size() > before);
-        assertThat(feed.events).as("it waited, with no lagging").isEmpty();
-        assertThat(seconds)
-                .as("seconds to the net's request: not before the producers' clock is past the checkpoints")
-                .isBetween(500L, 620L);
+        assertThat(seconds).as("seconds to the net's request: the window").isBetween(50L, 65L);
         assertThat(feed.calls).as("a recovery for each producer").hasSize(before + 2);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(steppedTo));
     }
 
+    /**
+     * The producers' clock steps back ten minutes before the API's answers come: the alive that shows the
+     * step lowers the checkpoints to its now, so none lies after it, and the reset is made. Its gap starts
+     * at the lowered checkpoints, so the recoveries asked again once it is done start there, before what the
+     * net asked first, and repeat what the reset drops, the producer's messages since the step included.
+     */
     @Test
-    void aCheckpointAfterTheProducersClockAtTheLastAcceptanceCancelsTheReset() {
+    void aProducersClockSteppingBackBeforeTheLastAcceptanceLowersTheCheckpointsAndTheResetAsksFromThem() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
@@ -2025,18 +2036,19 @@ class SafetyNetTest {
         preSkew = Duration.ofMinutes(10).toMillis();
         liveSkew = preSkew;
         aliveBoth(feed);
+        long steppedTo = feed.now() - preSkew;
         feed.accept(pre);
         feed.accept(live);
         assertThat(feed.resets)
-                .as("a recovery is asked from the producer's now, before the checkpoint")
-                .isEmpty();
-        assertThat(feed.events).containsExactly("session 1 not reset for producer 1");
-        assertThat(feed.failureReasons)
-                .as("the check that cancelled it")
-                .containsExactly("checkpoint ahead of the producer");
-        assertThat(feed.failureBackoffs)
-                .as("the net waits after it, as after a refusal")
-                .containsExactly(feed.settings.firstResetBackoff().toMillis());
+                .as("the checkpoints were lowered to the producers' now")
+                .containsExactly(1);
+        feed.resetDone();
+        assertThat(feed.lastSnapshot(PRE).requestId()).isNotEqualTo(pre.requestId());
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("asked again from the lowered checkpoint")
+                .isEqualTo(Instant.ofEpochMilli(steppedTo))
+                .isBefore(requireNonNull(pre.after()));
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(steppedTo));
     }
 
     @Test
@@ -2264,24 +2276,34 @@ class SafetyNetTest {
         assertThat(feed.events).as("told once").hasSize(2);
     }
 
+    /**
+     * Only live's clock steps back ten minutes while prematch's messages make the net act: the alive that
+     * shows the step lowers live's checkpoint to its now, and the net asks live's recovery from there.
+     */
     @Test
-    void aLiveProducerWhoseClockStepsBackWhilePrematchTriggersHoldsTheNetBack() {
+    void aLiveProducerWhoseClockStepsBackWhilePrematchTriggersIsAskedFromItsLoweredCheckpoint() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         takeStaleWithCheckpoints(feed, 5);
         // only live's clock steps back ten minutes; prematch's checkpoint is behind its own clock
         liveSkew = Duration.ofMinutes(10).toMillis();
         aliveBoth(feed);
+        long liveSteppedTo = feed.now() - liveSkew;
         takeStaleWithCheckpoints(feed, 5);
         assertThat(stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before))
-                .as("seconds to a request while live's checkpoint is after its clock")
-                .isEqualTo(-1);
-        assertThat(feed.events).as("it waits, with no lagging").isEmpty();
-        assertThat(feed.machine.lagging(1)).isFalse();
+                .as("seconds to a request")
+                .isPositive();
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("live's recovery, from its checkpoint lowered at the step")
+                .isEqualTo(Instant.ofEpochMilli(liveSteppedTo));
     }
 
+    /**
+     * Only live's clock steps back ten minutes before the API's answers come: the reset is made, and live's
+     * recovery after it starts at its checkpoint, lowered at the step.
+     */
     @Test
-    void aLiveProducerWhoseClockStepsBackBeforeTheLastAcceptanceCancelsTheResetWhilePrematchIsInside() {
+    void aLiveProducerWhoseClockStepsBackBeforeTheLastAcceptanceIsAskedFromItsLoweredCheckpointAfterTheReset() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
@@ -2289,18 +2311,15 @@ class SafetyNetTest {
         Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
         liveSkew = Duration.ofMinutes(10).toMillis();
         aliveBoth(feed);
+        long liveSteppedTo = feed.now() - liveSkew;
         feed.accept(pre);
         feed.accept(live);
-        assertThat(feed.resets)
-                .as("live's recovery is asked from its now, before its checkpoint")
-                .isEmpty();
-        assertThat(feed.events).containsExactly("session 1 not reset for producer 2");
-        assertThat(feed.failureReasons)
-                .as("the check that cancelled it")
-                .containsExactly("checkpoint ahead of the producer");
-        assertThat(feed.failureBackoffs)
-                .as("the net waits after it, as after a refusal")
-                .containsExactly(feed.settings.firstResetBackoff().toMillis());
+        assertThat(feed.resets).containsExactly(1);
+        feed.resetDone();
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("live's recovery after the reset, from its lowered checkpoint")
+                .isEqualTo(Instant.ofEpochMilli(liveSteppedTo));
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(pre.after());
     }
 
     @Test

@@ -1073,6 +1073,96 @@ class RecoveryMachineTest {
         }
     }
 
+    /**
+     * The session's checkpoint is at the request when a recovery is asked for; the producer's clock then
+     * steps back thirty seconds before the recovery completes. What the producer sends after the step is
+     * stamped below the checkpoint and still queued. The clock passes the old checkpoint again, the session
+     * having taken nothing, and its queue is lost: the recovery asks from the producer's clock at the step,
+     * as every point after it is lowered to it, the checkpoint the completion sets included. Kept at the
+     * request, it would skip what was stamped between the step and the request.
+     */
+    @Test
+    void aProducersClockSteppingBackLowersTheCheckpointAndTheCompletionDoesNotRaiseIt() {
+        long back = Duration.ofSeconds(30).toMillis();
+        var feed = Harness.upWith(MessageInterest.ALL);
+        feed.clock.advance(Duration.ofSeconds(5));
+        long checkpointBefore = feed.now();
+        feed.machine.processed(1, PRE, checkpointBefore, feed.feedClock.stamp(), 0);
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+        var recovery = feed.lastSnapshot(PRE);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+
+        feed.clock.advance(Duration.ofSeconds(5));
+        long steppedTo = feed.now() - back;
+        feed.machine.alive(PRE, steppedTo, feed.feedClock.stamp(), true);
+        feed.alive(LIVE);
+        feed.complete(recovery, 1);
+        assertThat(feed.machine.checkpoint(1, PRE)).as("after the completion").isEqualTo(steppedTo);
+        for (int i = 0; i < 3; i++) {
+            feed.clock.advance(Duration.ofSeconds(10));
+            feed.machine.alive(PRE, feed.now() - back, feed.feedClock.stamp(), true);
+            feed.alive(LIVE);
+        }
+        assertThat(feed.now() - back)
+                .as("the producer's clock is past the old checkpoint")
+                .isGreaterThan(checkpointBefore);
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+        assertThat(feed.lastSnapshot(PRE).requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the recovery after the loss")
+                .isEqualTo(Instant.ofEpochMilli(steppedTo));
+    }
+
+    /**
+     * The producer's safe point is its last subscribed alive. Its clock steps back twenty-five seconds:
+     * a subscribed alive after the step, then an unsubscribed one. The producer's gap starts at the
+     * subscribed alive after the step, as the safe point is lowered to the producer's clock; kept at the
+     * running maximum, it would start later, and what was sent between would not be asked for.
+     */
+    @Test
+    void aProducersClockSteppingBackLowersTheSafePoint() {
+        long back = Duration.ofSeconds(25).toMillis();
+        var feed = Harness.upWith(MessageInterest.ALL);
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        feed.clock.advance(Duration.ofSeconds(10));
+        long afterTheStep = feed.now() - back;
+        feed.machine.alive(PRE, afterTheStep, feed.feedClock.stamp(), true);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.machine.alive(PRE, feed.now() - back, feed.feedClock.stamp(), false);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("from the subscribed alive after the step")
+                .isEqualTo(Instant.ofEpochMilli(afterTheStep));
+    }
+
+    /**
+     * The session's channel is lost, so nothing can be asked for, and the producer's clock steps back
+     * thirty seconds. While the request waits, the published resume point stays at the producer's clock at
+     * the step, as the gap's start is lowered to it; capped only as it is published, it would rise with
+     * the producer's clock again, and a client that persisted it would skip what was sent after the step.
+     */
+    @Test
+    void aProducersClockSteppingBackLowersTheResumePointWhileARequestWaits() {
+        long back = Duration.ofSeconds(30).toMillis();
+        var feed = Harness.upWith(MessageInterest.ALL);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.machine.processed(1, PRE, feed.now(), feed.feedClock.stamp(), 0);
+        feed.machine.channelLost(1);
+        feed.clock.advance(Duration.ofSeconds(5));
+        long steppedTo = feed.now() - back;
+        feed.machine.alive(PRE, steppedTo, feed.feedClock.stamp(), true);
+        for (int i = 0; i < 4; i++) {
+            feed.clock.advance(Duration.ofSeconds(10));
+            feed.machine.alive(PRE, feed.now() - back, feed.feedClock.stamp(), true);
+        }
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("the published resume point, the request waiting for the channel")
+                .isEqualTo(Instant.ofEpochMilli(steppedTo));
+    }
+
     @Test
     void aMessageNotAheadOfItsProducerMovesTheCheckpointToItsOwnStamp() {
         var feed = Harness.upWith(MessageInterest.ALL);
