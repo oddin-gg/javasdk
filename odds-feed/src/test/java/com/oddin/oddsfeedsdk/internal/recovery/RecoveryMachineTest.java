@@ -3483,45 +3483,94 @@ class RecoveryMachineTest {
     }
 
     /**
-     * The live producer's clock runs an hour ahead of the SDK's, for longer than the alive dispatcher's
-     * minute, so its alives and messages are marked as stamped. A low priority session takes an alive
-     * sent past a completed recovery's mark: it has taken what the recovery sent, and a later loss of its
-     * queue starts at its checkpoint. Its checkpoint is held at the SDK's clock, which never passes the
-     * mark counted by the producer's clock; what passes the mark is what it took as marked.
+     * The live producer's clock runs ten seconds ahead of the SDK's, for longer than the alive dispatcher's
+     * minute, so its alives and messages are marked as stamped, no later than the SDK's clock. A low
+     * priority session holds a completed recovery it did not see the snapshot complete of until it takes
+     * something sent past the producer's now at the completion and the margin. Its marks are held at the
+     * SDK's clock, so that is the lead and the margin later: held, then, not for good.
      */
     @Test
-    void aLowPrioritySessionPassesTheMarkOfAProducerWhoseClockRunsAheadOfTheSdks() {
-        long lead = Duration.ofHours(1).toMillis();
+    void aLowPrioritySessionPassesTheMarkOfAProducerWhoseClockRunsAheadOfTheSdksOnceItsLeadHasPassed() {
+        long lead = Duration.ofSeconds(10).toMillis();
         var split = new Harness();
         split.open(1, MessageInterest.HI_PRIORITY_ONLY);
         split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
         split.start();
         split.alive(PRE);
-        aheadAlive(split, lead, true);
+        aheadAlive(split, lead, lead, true);
         split.complete(split.lastSnapshot(PRE), 1);
         split.complete(split.lastSnapshot(LIVE), 1);
+        // session 2 takes an alive past the first recoveries' marks
+        split.clock.advance(Duration.ofSeconds(35));
+        aheadAlive(split, lead, lead, true);
+        split.machine.sessionAlive(2, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), true);
         split.clock.advance(Duration.ofSeconds(5));
         split.machine.processed(2, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), 0);
-        aheadAlive(split, lead, false);
+        aheadAlive(split, lead, lead, false);
         Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
         split.complete(recovery, 1);
+        long completedAt = split.now();
 
-        split.clock.advance(Duration.ofSeconds(30));
-        aheadAlive(split, lead, true);
+        // both sessions take the alives: session 1's checkpoint is no part of what is held
+        split.clock.advance(Duration.ofSeconds(25));
+        aheadAlive(split, lead, lead, true);
+        split.machine.sessionAlive(1, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), true);
         split.machine.sessionAlive(2, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), true);
-        split.machine.channelLost(2);
-        split.machine.channelReopened(2);
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("past the margin by the SDK's clock, not past the lead and the margin")
+                .isEqualTo(recovery.after());
 
-        assertThat(split.lastSnapshot(LIVE).requestId()).isNotEqualTo(recovery.requestId());
-        assertThat(split.lastSnapshot(LIVE).after())
-                .as("the recovery after session 2's loss: from its checkpoint, not where the completed one began")
+        split.clock.advance(Duration.ofSeconds(10));
+        aheadAlive(split, lead, lead, true);
+        split.machine.sessionAlive(1, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), true);
+        split.machine.sessionAlive(2, LIVE, split.now() + lead, split.now() + lead, split.feedClock.stamp(), true);
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("past the lead and the margin, " + (split.now() - completedAt) + " ms after the completion")
                 .isEqualTo(Instant.ofEpochMilli(split.now()));
     }
 
-    /** An alive of the live producer, stamped and marked {@code lead} ahead of the SDK's clock. */
-    private static void aheadAlive(Harness feed, long lead, boolean subscribed) {
-        long stamp = feed.now() + lead;
-        feed.machine.alive(LIVE, stamp, stamp, feed.feedClock.stamp(), subscribed);
+    /**
+     * The live producer's clock jumps an hour forward. The alive dispatcher keeps marking at the old clock
+     * for its minute, and a recovery completes on session 1's marker meanwhile. Low priority session 2,
+     * lagging, takes a live message sent before the recovery once the minute is over, so the dispatcher
+     * marks it as stamped: an hour past the producer's now as the marks put it at the completion. The
+     * payload is still behind it in session 2's queue, so the message must not pass the recovery's mark,
+     * which counts from the producer's clock as its last alive shows it; a loss of the queue then asks
+     * for the recovery again.
+     */
+    @Test
+    void aMessageSentBeforeAClockJumpedForwardDoesNotPassTheMarkOfARecoveryQueuedBehindIt() {
+        long jump = Duration.ofHours(1).toMillis();
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, first.requestId());
+        split.clock.advance(Duration.ofSeconds(5));
+        // the jump: stamped an hour ahead, marked at the producer's now by the alives of the last minute
+        aheadAlive(split, jump, 0, false);
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        assertThat(recovery.requestId()).isNotEqualTo(first.requestId());
+        long sentBefore = split.now() + jump - 1_000;
+        split.complete(recovery, 1);
+
+        // the minute is over: the dispatcher marks the live producer's stamps as they are
+        for (int second = 1; second <= 70; second++) {
+            split.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                aheadAlive(split, jump, jump, true);
+            }
+        }
+        split.machine.processed(2, LIVE, sentBefore, sentBefore, split.feedClock.stamp(), 0);
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("session 2 has not taken what the recovery sent")
+                .isEqualTo(recovery.after());
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(recovery.after());
+    }
+
+    /** An alive of the live producer, stamped {@code lead} and marked {@code markedLead} ahead of the SDK's clock. */
+    private static void aheadAlive(Harness feed, long lead, long markedLead, boolean subscribed) {
+        feed.machine.alive(LIVE, feed.now() + lead, feed.now() + markedLead, feed.feedClock.stamp(), subscribed);
     }
 
     @Test
