@@ -806,15 +806,7 @@ and REST workers post facts to it; it decides and posts work out.
   recovery completed while it stands does not put a checkpoint or the resume point in the
   producer's future, where every later loss would start and leave the interval between
   uncovered. A producer's clock that runs ahead of the SDK's counts as the SDK's: if it
-  steps back, nothing placed while it ran ahead lies after what the producer sends next. Every
-  alive that tells the producer's clock lowers each point of the producer stored before that lies
-  after its now to it, never raising one: the sessions' checkpoints, the starts of their gaps and
-  of what they may still hold of a completed recovery, the producer's safe point, its last alive's
-  mark and its own gap's start, and with them the published resume point; a completed recovery
-  moves a checkpoint to its request's point no later than the producer's now at the completion.
-  So after the producer's clock stepped back, what it sends next, stamped below what it stamped
-  before, is not left behind a point stored before the step, whether a recovery was in flight
-  across the step, the safe point was a running maximum, or a request waited meanwhile.
+  steps back, nothing placed while it ran ahead lies after what the producer sends next.
   The cost, for a producer whose clock is really ahead, is that each recovery repeats up
   to that lead: duplicates, never a gap. What compares the producer's own timestamps -
   a message's age, whether a message was sent before a request, the stateful recovery
@@ -1087,9 +1079,8 @@ and REST workers post facts to it; it decides and posts work out.
     lost, or a reset with the AMQP layer), or has a gap open, the producer's or any session's:
     its ordinary recovery asks from the older gap, not from the checkpoint the window check
     compares, so it goes first. A checkpoint after the producer's clock - it stepped back since the
-    session took the messages, and no alive has shown the step yet, which lowers every point to it -
-    makes it wait too: a recovery is asked from the producer's now, and a reset would drop what is
-    queued after it. So does a producer whose clock offset is stale,
+    session took the messages - makes it wait too: a recovery is asked from the producer's now, and
+    a reset would drop what is queued after it. So does a producer whose clock offset is stale,
     with no alive for two alive intervals: the ages and checkpoints are corrected by it, and the
     stale sample that starts the net asks it of the sampled producer alone. Otherwise it waits, with no request, no lagging, no
     gap and no backoff, and a later stale sample tries again. What the reset drops of a
@@ -1102,7 +1093,11 @@ and REST workers post facts to it; it decides and posts work out.
     with a gap open therefore holds the net back for every session that receives it; a session that stays
     behind meanwhile is not reset, and is not reported lagging either, however far behind it is:
     the window check below is made where the net would ask, so once nothing holds it back. Limits of the
-    net: the feed is trusted, so an alive's or a message's timestamp is taken as sent; a producer that
+    net: after a producer's clock stepped back and has passed the checkpoint again, messages
+    stamped in between may still be queued, and a recovery from the checkpoint does not repeat
+    them, with a reset or without one; the feed is trusted, so an alive's or a message's
+    timestamp is taken as sent, and a checkpoint taken from a wrong far-future one stays, as the
+    checkpoint is a running maximum, and holds the net back for that session; a producer that
     goes silent between the last acceptance and the reset being done is asked for again at its
     next alive, which the margin of the window check covers - up to ten minutes, at most half
     the window - and a silence longer than the window left loses what any outage of that length
