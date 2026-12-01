@@ -164,4 +164,16 @@ class RecoveryCancellationTest {
 
         assertThat(feed.cancelled).containsExactly(requestId);
     }
+
+    @Test
+    void aProducerRecoveryInFlightWhenTheFeedClosesIsCancelled() {
+        openedAndStarted();
+        feed.alive(PRE);
+        long requestId = feed.lastSnapshot(PRE).requestId();
+        assertThat(feed.cancelled).isEmpty();
+
+        feed.machine.close();
+
+        assertThat(feed.cancelled).containsExactly(requestId);
+    }
 }

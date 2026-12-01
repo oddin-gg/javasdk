@@ -355,9 +355,17 @@ final class RecoveryMachine {
 
     /**
      * The feed is closing: whoever waits for an event recovery hears it was not accepted, and the
-     * event recoveries still in flight have failed.
+     * event recoveries still in flight have failed. The calls of every request still in flight are
+     * cancelled, a producer's recovery too: the client may stay open after the machine.
      */
     void close() {
+        for (Track track : tracks.values()) {
+            // a producer recovery's call may wait to retry on a worker, and the client may outlive the actor
+            Active active = track.active;
+            if (active != null) {
+                outbox.cancel(active.requestId);
+            }
+        }
         for (EventRecovery recovery : eventRecoveries.values()) {
             ended(recovery, EventRecoveryStatus.State.FAILED, EventRecoveryStatuses.FEED_CLOSED);
         }
