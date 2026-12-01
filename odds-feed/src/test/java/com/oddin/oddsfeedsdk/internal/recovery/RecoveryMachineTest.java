@@ -1022,6 +1022,57 @@ class RecoveryMachineTest {
         assertThat(feed.timestampForRecovery(PRE)).isBeforeOrEqualTo(Instant.ofEpochMilli(feed.now()));
     }
 
+    /**
+     * The prematch producer's clock runs an hour ahead of the SDK's, for longer than the alive dispatcher's
+     * minute. A recovery and an event recovery of it are asked for together, and the API accepts both. Near
+     * their deadlines the session takes a live message the producer sent just before them, by its own stamp:
+     * queued ahead of both snapshots, it puts both deadlines off. Whether a message was sent before a request
+     * reads the producer's clock as its last alive shows it, an hour ahead; read at the point a request is
+     * placed at, the SDK's clock, the message would count as sent after, and both would time out.
+     */
+    @Test
+    void aMessageOfAProducerAheadOfTheSdkSentBeforeARequestPutsOffItsDeadline() {
+        long lead = Duration.ofHours(1).toMillis();
+        var feed = Harness.upWith(MessageInterest.ALL);
+        runAhead(feed, lead, 70);
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+        var recovery = feed.lastSnapshot(PRE);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.recoverEvent(PRE)).isNotDone();
+        Outbox.Call event = feed.calls.getLast();
+        long sentBefore = feed.now() + lead - 1_000;
+        feed.accept(recovery);
+        feed.accept(event);
+
+        runAhead(feed, lead, (int)
+                feed.settings.snapshotCompleteTimeout().minusSeconds(10).toSeconds());
+        feed.machine.processed(1, PRE, sentBefore, feed.now(), feed.feedClock.stamp(), 0);
+        runAhead(feed, lead, 20);
+
+        assertThat(feed.counters.timedOut()).as("recoveries timed out").isZero();
+        assertThat(feed.lastSnapshot(PRE).requestId()).isEqualTo(recovery.requestId());
+        assertThat(requireNonNull(feed.recoveryStatuses.get(event.requestId())).state())
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+    }
+
+    /**
+     * Second by second for {@code seconds}, ticking, with the prematch producer's alives stamped and marked
+     * {@code lead} ahead of the SDK's clock, as the dispatcher marks them a minute on, and the live producer's
+     * on time, every ten seconds.
+     */
+    private static void runAhead(Harness feed, long lead, int seconds) {
+        for (int second = 1; second <= seconds; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                long ahead = feed.now() + lead;
+                feed.machine.alive(PRE, ahead, ahead, feed.feedClock.stamp(), true);
+                feed.alive(LIVE);
+            }
+            feed.machine.tick();
+        }
+    }
+
     @Test
     void aMessageNotAheadOfItsProducerMovesTheCheckpointToItsOwnStamp() {
         var feed = Harness.upWith(MessageInterest.ALL);
