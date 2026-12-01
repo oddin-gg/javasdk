@@ -2392,28 +2392,27 @@ final class RecoveryMachine {
     }
 
     /**
-     * A producer that is down for a lost queue - a reset, a lost channel or connection, a session that
-     * opened -, for a recovery a session discarded, or since the feed opened, comes up at the tick once
-     * nothing is missing, however it got there: its recovery may have completed here after the client
-     * disabled it, though every session had taken its snapshot complete while it was enabled, and no
+     * A producer that is down comes up at the tick once nothing is missing, however it got there: the
+     * recovery that would have brought it up may have completed here after the client disabled the
+     * producer, though every session had taken its snapshot complete while it was enabled, and no
      * status change reaches a disabled producer. {@link #upIfNothingMissing} decides: connected, the
      * first recovery done, no recovery in flight and no gap but a reset's not made yet, whose recoveries
      * are in flight. A reset with the transport and a channel to be opened again leave a gap, so they
-     * keep it down too, and the feed's closing does, here. A cause that has its own way back stays: a
-     * processing delay lifts in {@link #checkDelay}, an unsubscribed or silent producer with its alive and
-     * the recovery of its gap, a failed one with its cool-down.
+     * keep it down too, and the feed's closing does, here. This holds for every cause but a processing
+     * delay, which lifts in {@link #checkDelay}, and for three the condition that put the producer down
+     * must have ended as well: an unsubscribed producer is not waiting for an alive after it lost the
+     * request, a silent one has sent an alive since, and a failed one has no streak of failures left,
+     * with its cap spent and its cool-down running.
      */
     private void upIfNothingKeepsItDown(Track track) {
         if (track.down
                 && !closing
                 && switch (track.cause) {
-                    case STARTING,
-                            RECOVERY_DISCARDED,
-                            SAFETY_NET_RESET,
-                            CHANNEL_LOST,
-                            CONNECTION_LOST,
-                            SESSION_OPENED -> true;
-                    default -> false;
+                    case UNSUBSCRIBED -> !track.awaitsAlive;
+                    case ALIVE_INTERVAL_VIOLATION -> !track.inactive;
+                    case RECOVERY_FAILED -> track.capSpentAt == 0;
+                    case PROCESSING_DELAY -> false;
+                    default -> true;
                 }) {
             upIfNothingMissing(track);
         }

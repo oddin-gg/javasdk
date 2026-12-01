@@ -1036,14 +1036,18 @@ and REST workers post facts to it; it decides and posts work out.
     messages on time again does not bring up. It is applied where every request of the producer
     passes, so an alive that comes before the tick does not send the recovery while the producer
     reports up, and at the tick for one whose request is still held back; a producer disabled for
-    any other gap is not put down for it, as before. A producer that is down for a lost queue - a reset,
-    a lost channel or connection, a session that opened -, for a recovery a session discarded (below)
-    or since the feed opened, and enabled, comes up at the tick once
-    nothing is missing, that is with no gap and no recovery in flight, connected and its first
-    recovery done: a recovery that completed in the actor after the client disabled it - every session
-    had taken its `snapshot_complete` while it was enabled - raised no change to bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the client was not told it up yet), once; the feed's closing, a gap or a
-    recovery in flight keep it down, and a processing delay, silence and a failed recovery have their
-    own ways back. A recovery's messages that a session's dispatcher discards because the client has
+    any other gap is not put down for it, as before. A producer that is down and enabled, whatever the
+    cause, comes up at the tick once nothing is missing, that is with no gap and no recovery in flight,
+    connected and its first recovery done: a recovery that completed in the actor after the client
+    disabled it - every session had taken its `snapshot_complete` while it was enabled - raised no change
+    to bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the
+    client was not told it up yet), once; the feed's closing, a gap or a recovery in flight keep it down.
+    A processing delay is the exception, which lifts when the sessions are on time again, and three causes
+    come up only once the condition that put the producer down has ended too: an unsubscribed producer
+    that is not waiting for an alive after it lost the request (`UNSUBSCRIBED`), a silent one that has sent
+    an alive since (`ALIVE_INTERVAL_VIOLATION`), and a failed one whose streak of failures has ended, with
+    no cap spent and no cool-down running (`RECOVERY_FAILED`). One that is still unsubscribed, still silent
+    or in its cool-down has a gap or a recovery open anyway, and stays down. A recovery's messages that a session's dispatcher discards because the client has
     the producer disabled are not delivered: a message that carries a request id (of an odds change,
     bet stop, bet settlement, its rollback, bet cancel, its rollback or a fixture change) is told to the
     actor once per request and session, and a `snapshot_complete` always, before the completion
