@@ -275,9 +275,13 @@ class MarketFactoryImpl @Inject constructor(
         if (cut && Character.isHighSurrogate(fragment[end - 1])) {
             end--
         }
-        val text = StringBuilder(end + 3)
+        val text = StringBuilder(end * 2 + 3)
         for (i in 0 until end) {
             val c = fragment[i]
+            if (c == '"' || c == '\\') {
+                // a quote or a backslash of the fragment cannot end the quoted preview or imitate what follows
+                text.append('\\')
+            }
             text.append(if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') '?' else c)
         }
         return if (cut) text.append("...").toString() else text.toString()
