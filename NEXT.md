@@ -1095,7 +1095,9 @@ and REST workers post facts to it; it decides and posts work out.
     received it close their gaps and move their checkpoints as usual. A session that takes no
     `snapshot_complete`, which the recovery does not wait for, gets the same gap when it discards the
     payload, also after the recovery completed on the marker of another session, within the last eight
-    recoveries of the producer; one that ended without completing is asked for again anyway. An event
+    recoveries of the producer; one that ended without completing is asked for again anyway. A session
+    whose reset is with the transport is told the same: the gap the reset leaves starts at the
+    session's checkpoint, which may be past where the discarded recovery began. An event
     recovery goes on with the sessions that remain, and ends as `FAILED` with no completion reported
     when none does; its caller still hears its request id, since a message of the request says the
     API took it, and the `snapshot_complete` of a session that left says so too while others are

@@ -2939,6 +2939,50 @@ class SafetyNetTest {
         assertThat(feed.failureReasons).containsExactly("producer disabled");
     }
 
+    @Test
+    void
+            aLowPrioritySessionsDiscardOfACompletedRecoveryWhileItsResetForAnotherProducerIsUnderWayAsksFromWhereItBegan() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        feed.live(2, PRE, Duration.ZERO);
+        feed.live(2, LIVE, Duration.ZERO);
+        feed.clock.advance(Duration.ofSeconds(5));
+        // the low priority session loses its channel: live's recovery starts at its checkpoint
+        feed.machine.channelLost(2);
+        feed.machine.channelReopened(2);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.complete(live, 1);
+        // what the session takes since moves its checkpoint past where the recovery began, while the recovery's
+        // payload is still in its queue
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.live(2, LIVE, Duration.ZERO);
+        long began = requireNonNull(live.after()).toEpochMilli();
+        assertThat(feed.machine.checkpoint(2, LIVE)).isGreaterThan(began);
+
+        // the net resets the session for prematch, with live disabled
+        int before = feed.calls.size();
+        stale(feed, 2, OLD, Duration.ofSeconds(55), () -> false);
+        feed.producers.setProducerState(LIVE, false);
+        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        assertThat(feed.calls).as("prematch's recovery alone").hasSize(before + 1);
+        feed.accept(feed.lastSnapshot(PRE));
+        assertThat(feed.resets).containsExactly(2);
+
+        // the dispatcher discards live's recovery while the transport replaces the queue
+        feed.machine.recoveryDiscarded(2, LIVE, live.requestId());
+        feed.resetDone();
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.lastSnapshot(LIVE).requestId()).isNotEqualTo(live.requestId());
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from where the discarded one began, not from the checkpoint the reset found")
+                .isEqualTo(live.after());
+    }
+
     // ---- a producer that is enabled again is brought up once nothing keeps it down
 
     // The recoveries here complete in the machine after the client disabled the producer, as they do when a session's
