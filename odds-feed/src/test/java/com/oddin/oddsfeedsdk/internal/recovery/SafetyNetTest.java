@@ -1591,6 +1591,36 @@ class SafetyNetTest {
     }
 
     @Test
+    void aLowPrioritySessionsResetAsksFromWhereARecoveryBeganWhenItsNewQueueIsHeardFromBeforeTheResetIsDone() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.live(2, LIVE, Duration.ZERO);
+        feed.unsubscribed(LIVE);
+        Outbox.Call.Snapshot recovered = feed.lastSnapshot(LIVE);
+        feed.complete(recovered, 1);
+        int before = feed.calls.size();
+        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        feed.accept(feed.lastSnapshot(LIVE));
+        assertThat(feed.resets).containsExactly(2);
+
+        // the transport consumes from the new queue before it reports the reset done: its first alive, sent long
+        // after the recovery completed, is handled first, though the old queue went with what the recovery sent
+        long now = feed.now();
+        feed.machine.sessionAlive(2, LIVE, now, Stamp.of(now), true);
+        feed.resetDone();
+
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from where the completed recovery began")
+                .isEqualTo(recovered.after());
+    }
+
+    @Test
     void aLowPrioritySessionThatMayStillHoldARecoveryTheWindowClampedLagsInsteadOfBeingReset() {
         Harness feed = new Harness(Harness.settings(), false, 60);
         feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
