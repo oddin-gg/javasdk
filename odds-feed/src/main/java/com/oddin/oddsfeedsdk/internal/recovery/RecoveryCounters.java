@@ -87,7 +87,8 @@ public final class RecoveryCounters {
 
     /**
      * Event recoveries given up because their snapshot complete went with a lost queue, or ended as failed because
-     * a session discarded what they sent while the client had the producer disabled.
+     * a session discarded what they sent while the client had the producer disabled, or because no session awaited
+     * their snapshot complete.
      */
     public long eventAbandoned() {
         return eventAbandoned.get();

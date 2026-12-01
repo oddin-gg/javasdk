@@ -48,6 +48,12 @@ final class EventRecoveryStatuses {
     static final String FEED_CLOSED = "the feed closed";
 
     /**
+     * Why a recovery the API accepted failed when no session awaited its snapshot complete, or the
+     * last that did closed before it: nothing says its snapshot reached the client.
+     */
+    static final String NOT_AWAITED = "no session awaits its snapshot complete, so nothing says it arrived";
+
+    /**
      * A status and the monotonic reading of when it ended, which retention counts from; unused while it is pending.
      */
     record Kept(EventRecoveryStatus status, long endedMono) {}
