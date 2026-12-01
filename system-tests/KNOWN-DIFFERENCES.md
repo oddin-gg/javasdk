@@ -875,8 +875,10 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   ASCII characters (U+0021 to U+007E), and keeps the token it had. A space, a tab, a line break or any
   other control character, a character beyond ASCII and the empty string are refused, and a token is
   never trimmed. The message is fixed and holds no part of the token. The REST transport, which a token
-  from 0.0.x's public configuration constructor can still reach, throws an `IllegalArgumentException`
-  of its own wording for a header value the HTTP client refuses, with the client's exception left out.
+  from 0.0.x's public configuration constructor can still reach, checks the token by the same rule
+  before the HTTP client is handed it, and throws an `IllegalArgumentException` of its own wording for
+  one that fails, so the client never sees the value. An API host the client cannot use is reported
+  separately, as a request that could not be built, and does not blame the token.
 - **Why:** The refusal comes at the call that is wrong, not as a start that fails, and the token
   never reaches an exception message, a stack trace or a log. A client that logs the stack trace of a
   failed start used to write the credential into its logs. A token is a generated string without

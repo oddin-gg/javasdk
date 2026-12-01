@@ -2,6 +2,7 @@ package com.oddin.oddsfeedsdk.config;
 
 import static java.util.Objects.requireNonNull;
 
+import com.oddin.oddsfeedsdk.internal.AccessTokens;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashSet;
@@ -546,7 +547,7 @@ public final class OddsFeedConfigurationBuilder {
 
     /** The message is fixed on purpose: a token that is refused is still a credential. */
     private static String visibleAscii(String token) {
-        if (token.isEmpty() || !token.chars().allMatch(c -> c >= '!' && c <= '~')) {
+        if (!AccessTokens.isVisibleAscii(token)) {
             throw new IllegalArgumentException("the access token must be one or more visible ASCII characters, "
                     + "without a space, a line break or any other control or non-ASCII character");
         }
