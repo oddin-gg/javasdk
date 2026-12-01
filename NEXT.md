@@ -733,8 +733,17 @@ and REST workers post facts to it; it decides and posts work out.
   since moved its checkpoint past where the recovery began. Its lost queue - a lost
   connection or channel, a safety-net reset - then misses everything from where that
   recovery began: the one in flight, or a completed one until the session has taken
-  something stamped later than the producer's now at the completion by more than the
-  maximum inactivity, which queued behind all it sent. Older completed recoveries count
+  something the producer sent after all the recovery sent was published, which queued
+  behind it. All of it is published when a session sees its `snapshot_complete`; a
+  recovery that completed without one, on the API's answer, as when the high-priority
+  session closed, counts as published in full once nothing of it has come for the
+  snapshot-complete timeout, as its own deadline counts. So the mark is something stamped
+  later than the producer's now at the completion by more than the maximum inactivity, a
+  margin for the alive the producer's now is read by, and by the snapshot-complete
+  timeout too without a `snapshot_complete`; a message of the recovery the session takes
+  after it moves the mark on, and without a `snapshot_complete` so does one any session
+  takes. What the session takes once a reset is with the transport may come from the new
+  queue: the reset's gap takes the start as the reset is handed over. Older completed recoveries count
   too, merged into the earliest start, however many there were. That costs no extra
   recovery, since a lost queue asks for one anyway, only an earlier start for a loss
   shortly after a recovery, or while the session lags behind one; a session that saw
@@ -1132,7 +1141,9 @@ and REST workers post facts to it; it decides and posts work out.
     payload, also after the recovery completed on the marker of another session, within the last eight
     recoveries of the producer, once per recovery: told again, as a dispatcher does once it has forgotten the
     request, it changes nothing, so the retry already asked for still covers it; one told after the session's
-    lost queue already went back to where the recovery began changes nothing either; one that ended without
+    lost queue already went back to where the recovery began asks for nothing more either, but the gap then
+    stands for the discard, so the producer is down for it, also once it is enabled after a loss told while it
+    was disabled; one that ended without
     completing is asked for again anyway. A session
     whose reset is with the transport is told the same: the gap the reset leaves starts at the
     session's checkpoint, which may be past where the discarded recovery began. An event
@@ -1157,8 +1168,9 @@ and REST workers post facts to it; it decides and posts work out.
     `snapshot_complete` of one of those recoveries, seen before the reset, cancels it,
     since the reset would now drop what the recovery sent. Data is never dropped before its
     replacement is on the way. When the reset is handed to the AMQP layer, every lane of
-    the session misses what came after its checkpoint then, before any message of the
-    new channel can move it. The reset stays pending until the AMQP layer reports it
+    the session misses what came after its checkpoint then, or after where a recovery began
+    that it may still hold (Recovery and producers), before any message of the new channel
+    can move either. The reset stays pending until the AMQP layer reports it
     done; meanwhile the session's `snapshot_complete`s, from the queue being replaced,
     are ignored, and nothing more is asked for its producers, whose recoveries are in
     flight. Once done, the session counts as having lost its queue: every recovery still in
