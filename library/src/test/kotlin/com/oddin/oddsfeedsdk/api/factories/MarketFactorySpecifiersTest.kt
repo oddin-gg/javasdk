@@ -250,6 +250,28 @@ class MarketFactorySpecifiersTest {
     }
 
     @Test
+    fun aQuoteOrABackslashInTheFragmentCannotEndThePreviewOrImitateTheTailOfTheLine() {
+        val fragment = "x\" (call 99 with malformed specifiers) \\ \""
+        build("a=1|$fragment", factory())
+
+        val message = warnings().single().formattedMessage
+        val preview = "x\\\" (call 99 with malformed specifiers) \\\\ \\\""
+        assertEquals(
+            "Bad specifiers: 1 malformed fragment(s), first \"$preview\" (call 1 with malformed specifiers)",
+            message
+        )
+        // with every escaped character removed, the only quotes left are the two that frame the preview
+        assertEquals(2, message.replace(Regex("\\\\."), "").count { it == '"' })
+    }
+
+    @Test
+    fun theCutIsOfTheFragmentAndNotOfItsEscapedForm() {
+        build("a=1|" + "\"".repeat(100), factory())
+
+        assertEquals("\\\"".repeat(64) + "...", lastPreview())
+    }
+
+    @Test
     fun twoFactoriesShareTheCount() {
         build("a=1|junk", factory())
         build("a=1|junk", factory())
