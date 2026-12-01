@@ -12,6 +12,8 @@ import java.util.List;
 import java.util.Locale;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The builder keeps 0.0.x's hosts and defaults. */
 class OddsFeedConfigurationBuilderTest {
@@ -567,6 +569,52 @@ class OddsFeedConfigurationBuilderTest {
         assertThatThrownBy(() -> builder().setAccessToken("token").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("environment");
+    }
+
+    /**
+     * A token the HTTP client would refuse as a header value, or that is no token at all: refused when
+     * it is set, without quoting it, and nothing is kept of it.
+     */
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "",
+                " ",
+                "tok en",
+                " token",
+                "token ",
+                "token\n",
+                "token\r\n",
+                "token\r",
+                "token\t",
+                "to\nken",
+                "token\u0000",
+                "token\u001f",
+                "token\u007f",
+                "token\u0080",
+                "tokenĀ",
+                "tokené",
+                "token\uD83D\uDE00",
+                "token\u00a0"
+            })
+    void aTokenThatIsNotVisibleAsciiIsRefusedWithoutBeingQuoted(String token) {
+        var builder = builder().selectProduction().setAccessToken("kept");
+        assertThatThrownBy(() -> builder.setAccessToken(token))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessage("the access token must be one or more visible ASCII characters, "
+                        + "without a space, a line break or any other control or non-ASCII character")
+                .hasNoCause();
+        assertThat(builder.build().getAccessToken())
+                .as("the earlier token is kept")
+                .isEqualTo("kept");
+    }
+
+    /** The whole of visible ASCII, the ends of the range included, is a token, and is kept as it is. */
+    @ParameterizedTest
+    @ValueSource(strings = {"token", "!", "~", "a-b_c.d~e=+/f:g;h", "0123456789ABCDEFabcdef", "dummy-secret-7Qx9"})
+    void aTokenOfVisibleAsciiIsKeptAsItIs(String token) {
+        assertThat(builder().selectProduction().setAccessToken(token).build().getAccessToken())
+                .isEqualTo(token);
     }
 
     /** 0.0.x's Kotlin setters checked each argument, so a null threw at the call, not later. */
