@@ -751,12 +751,12 @@ final class RecoveryMachine {
      * an alive sent before the request, or a snapshot message of an earlier recovery of the producer
      * that failed, was given up or completed - a session taken out of it for what it discarded takes
      * the rest of it once the producer is enabled again - or of an event recovery asked for before it,
-     * in flight or ended without completing. Any of them puts off the deadline for its snapshot complete. An event
+     * in flight, ended without completing, or completed after a session was taken out of it. Any of them puts off the deadline for its snapshot complete. An event
      * recovery asked for since does not: one after another, they would hold a recovery whose
      * snapshot complete is lost for the maximum recovery time. An event recovery's deadline is put
      * off the same way, by its own snapshot and by what queues ahead of it: a recovery asked for before
-     * it, in flight or ended, or an event recovery asked for before it, in flight or ended without
-     * completing. Before is the order the
+     * it, in flight or ended, or an event recovery asked for before it, in flight, ended without
+     * completing, or completed after a session was taken out of it. Before is the order the
      * requests were sent in, {@link #sentSeq}: two sent at one clock reading are still one before the
      * other.
      */
@@ -782,7 +782,8 @@ final class RecoveryMachine {
      * Whether what a session took is the event recovery's own snapshot, or queued ahead of it: a
      * live message or an alive generated before it was asked for, or a snapshot message of a
      * recovery of the producer asked for before it, in flight still or ended, or of an event recovery
-     * of the producer asked for before it, in flight still or ended without completing.
+     * of the producer asked for before it, in flight still, ended without completing, or completed after a session
+     * was taken out of it.
      */
     private boolean ahead(Track track, EventRecovery event, long generatedAt, long requestId) {
         if (requestId == 0) {
@@ -1072,6 +1073,7 @@ final class RecoveryMachine {
      */
     private void takeOutOfEventRecovery(EventRecovery event, int id) {
         event.awaited.remove(id);
+        event.tookOut = true;
         if (event.awaited.isEmpty()) {
             eventRecoveries.remove(event.requestId);
             endedWithoutCompleting(event);
@@ -1828,6 +1830,11 @@ final class RecoveryMachine {
 
     /** The event recovery ended without completing: what it sent may still be ahead of a later one. */
     private void endedWithoutCompleting(EventRecovery recovery) {
+        rememberEnded(recovery);
+    }
+
+    /** What an event recovery sent may still be ahead of a later one, whether it completed or not. */
+    private void rememberEnded(EventRecovery recovery) {
         var track = tracks.get(recovery.producerId);
         if (track != null) {
             remember(track.endedEvents, new Ended(recovery.requestId, recovery.seq));
@@ -1859,6 +1866,10 @@ final class RecoveryMachine {
 
     private void eventCompleted(EventRecovery recovery) {
         eventRecoveries.remove(recovery.requestId);
+        if (recovery.tookOut) {
+            // a session taken out of it, which discarded its payload, may still take what it sent, ahead of a later one
+            rememberEnded(recovery);
+        }
         ended(recovery, EventRecoveryStatus.State.COMPLETED, null);
         CompletableFuture<@Nullable Long> reply = replies.remove(recovery.requestId);
         if (reply != null) {
@@ -2794,9 +2805,9 @@ final class RecoveryMachine {
          */
         final ArrayDeque<Ended> ended = new ArrayDeque<>();
         /**
-         * Its last event recoveries that failed, expired or were given up, newest first, at most
-         * {@code ENDED_REMEMBERED}: what they sent may still be ahead of the one in flight, or of
-         * an event recovery asked for later.
+         * Its last event recoveries that failed, expired or were given up, and those that completed after a session
+         * was taken out of them, newest first, at most {@code ENDED_REMEMBERED}: what they sent may still be ahead
+         * of the one in flight, or of an event recovery asked for later.
          */
         final ArrayDeque<Ended> endedEvents = new ArrayDeque<>();
         /**
@@ -2975,6 +2986,8 @@ final class RecoveryMachine {
 
         final Set<Integer> awaited;
         final Set<Integer> seen = new HashSet<>();
+        /** Whether a session was taken out of it for what it discarded. */
+        boolean tookOut;
         /**
          * When the API accepted it, or a session that awaits it last took a message of it, or one
          * queued ahead of it.
