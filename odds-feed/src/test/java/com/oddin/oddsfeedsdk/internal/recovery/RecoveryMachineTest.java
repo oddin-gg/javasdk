@@ -5489,6 +5489,30 @@ class RecoveryMachineTest {
                 .isEqualTo(EventRecoveryStatus.State.PENDING);
     }
 
+    /**
+     * The feed closes: the actor hears it is closing, then each session's close, and only then the marker
+     * the session's dispatcher had taken before it stopped. The session's close at shutdown takes it out of
+     * nothing, so the marker still completes the event recovery it awaited; it does not fail for a session
+     * no longer awaited. A session closes only with the feed.
+     */
+    @Test
+    void aSessionsCloseAtShutdownHandledBeforeItsMarkerLeavesTheEventRecoveryToTheMarker()
+            throws ExecutionException, InterruptedException {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        Outbox.Call event = feed.calls.getLast();
+        feed.accept(event);
+        assertThat(done(reply)).isEqualTo(event.requestId());
+
+        feed.machine.closing();
+        feed.close(1);
+        assertThat(statusOf(event).state()).as("before the marker").isEqualTo(EventRecoveryStatus.State.PENDING);
+        feed.machine.snapshotComplete(1, LIVE, event.requestId());
+        assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+    }
+
     private static void assertNotAwaited(EventRecoveryStatus status) {
         assertThat(status.state()).isEqualTo(EventRecoveryStatus.State.FAILED);
         assertThat(status.reason()).isEqualTo(EventRecoveryStatuses.NOT_AWAITED);
