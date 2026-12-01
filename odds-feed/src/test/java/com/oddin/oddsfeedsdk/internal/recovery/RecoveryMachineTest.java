@@ -3261,6 +3261,164 @@ class RecoveryMachineTest {
                 .isEqualTo(recovery.after());
     }
 
+    @Test
+    void aMessageOfARecoveryTheSessionHandlesAfterASnapshotCompleteItSawHoldsNothing() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot first = split.snapshots(LIVE).getFirst();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        split.runWithAlives(Duration.ofSeconds(40));
+        Instant point = requireNonNull(split.timestampForRecovery(LIVE));
+        assertThat(point).isAfter(recovery.after());
+
+        // messages session 1 took ahead of the snapshot complete, handled after it: of this recovery, and of the
+        // first, whose snapshot complete it saw too
+        split.machine.processed(1, LIVE, split.now(), split.feedClock.stamp(), recovery.requestId());
+        split.machine.processed(1, LIVE, split.now(), split.feedClock.stamp(), first.requestId());
+
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("a session that saw the snapshot complete took all the recovery sent before it")
+                .isEqualTo(point);
+    }
+
+    @Test
+    void aProducerClockSetBackByMoreThanTheMarginDoesNotLetAnOlderCheckpointPassTheMark() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        // session 2 takes alives while the recovery is on its way
+        split.runWithAlives(Duration.ofSeconds(60));
+        long checkpoint = split.machine.checkpoint(2, LIVE);
+        // the producer's clock steps forty seconds back
+        long now = split.now();
+        split.machine.alive(LIVE, now - 40_000, split.feedClock.stamp(), true);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        assertThat(checkpoint)
+                .as("the checkpoint is past the producer's now at the completion and the margin")
+                .isGreaterThan(now - 40_000 + split.settings.maxInactivity().toMillis());
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("nothing session 2 took since was sent after what the recovery sent")
+                .isEqualTo(recovery.after());
+    }
+
+    /**
+     * A high priority session 1 and two low priority sessions, 2 and 3, up past their first recoveries; both low
+     * priority ones have taken a live message after live's last subscribed alive, then live says unsubscribed, and
+     * its recovery is asked for and accepted.
+     */
+    private static Harness splitFeedWithTwoLowPrioritySessions(boolean highClosed) {
+        var split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.open(new SessionInfo(3, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        split.runWithAlives(Duration.ofSeconds(40));
+        if (highClosed) {
+            split.close(1);
+        }
+        split.clock.advance(Duration.ofSeconds(5));
+        split.live(2, LIVE, Duration.ZERO);
+        split.live(3, LIVE, Duration.ZERO);
+        split.unsubscribed(LIVE);
+        split.accept(split.lastSnapshot(LIVE));
+        return split;
+    }
+
+    @Test
+    void aMessageOfARecoveryWhoseSnapshotCompleteWasSeenHoldsTheSessionThatTookItOnly() {
+        Harness split = splitFeedWithTwoLowPrioritySessions(false);
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        split.runWithAlives(Duration.ofSeconds(40));
+
+        split.machine.processed(2, LIVE, split.now(), split.feedClock.stamp(), recovery.requestId());
+
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("session 2 still held it")
+                .isEqualTo(recovery.after());
+        long checkpoint = split.machine.checkpoint(3, LIVE);
+        split.machine.channelLost(3);
+        split.machine.channelReopened(3);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("session 3 took all of it before the alives it took since")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    @Test
+    void aMessageOfARecoveryCompletedWithoutASnapshotCompleteHoldsEverySession() {
+        Harness split = splitFeedWithTwoLowPrioritySessions(true);
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        assertThat(split.machine.inFlightRecovery(LIVE)).isZero();
+        split.runWithAlives(Duration.ofMinutes(6));
+
+        split.machine.processed(2, LIVE, split.now(), split.feedClock.stamp(), recovery.requestId());
+
+        split.machine.channelLost(3);
+        split.machine.channelReopened(3);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("it is still being published: session 3 may still get its part")
+                .isEqualTo(recovery.after());
+    }
+
+    @Test
+    void aDiscardToldWhileTheRecoveryIsInFlightAfterTheLossOfADisabledProducersQueuePutsItDownOnceEnabled() {
+        var split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        split.runWithAlives(Duration.ofSeconds(40));
+        // session 1's queue goes while live is disabled: live stays up, and its recovery goes out once enabled
+        split.producers.setProducerState(LIVE, false);
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        split.producers.setProducerState(LIVE, true);
+        split.advance(Duration.ofSeconds(1));
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        assertThat(split.machine.inFlightRecovery(LIVE)).isEqualTo(recovery.requestId());
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+
+        // session 2's queue goes while live is disabled again, and what it discarded of the recovery is told after
+        split.producers.setProducerState(LIVE, false);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        split.producers.setProducerState(LIVE, true);
+        split.advance(Duration.ofSeconds(1));
+
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+    }
+
+    @Test
+    void aDiscardToldAgainDoesNotTakeAGapThatBeginsAfterTheRecoveryForADiscardOfIt() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        split.complete(split.lastSnapshot(LIVE), 1);
+        split.runWithAlives(Duration.ofSeconds(40));
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        int statuses = split.statuses(LIVE).size();
+
+        // a later loss of a disabled producer's queue leaves a gap from the checkpoint, after the recovery began
+        split.producers.setProducerState(LIVE, false);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        split.producers.setProducerState(LIVE, true);
+        split.advance(Duration.ofSeconds(1));
+
+        assertThat(split.statuses(LIVE).subList(statuses, split.statuses(LIVE).size()))
+                .as("the gap stands for the loss, not for the discard told again")
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.RECOVERY_DISCARDED);
+    }
+
     /**
      * A high priority session 1 and a low priority session 2, up; session 1 closes, so no session takes snapshot
      * completes. Session 2 has taken a live message after live's last subscribed alive, then live says

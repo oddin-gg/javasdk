@@ -421,9 +421,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             session.pending = null;
             for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
-                Lane lane = entry.getValue();
-                lane.gap = openGap(lane.gap, lostFrom(track(entry.getKey()), session, lane), false);
-                lane.above = false;
+                lose(track(entry.getKey()), session, entry.getValue());
             }
         }
         giveUpEvents(null);
@@ -576,9 +574,7 @@ final class RecoveryMachine {
      */
     private void queueLost(SessionState session, StatusCause cause, long mono, long askedUpTo) {
         for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
-            Lane lane = entry.getValue();
-            lane.gap = openGap(lane.gap, lostFrom(track(entry.getKey()), session, lane), false);
-            lane.above = false;
+            lose(track(entry.getKey()), session, entry.getValue());
         }
         for (Long producerId : session.lanes.keySet()) {
             markDown(track(producerId), cause);
@@ -599,25 +595,36 @@ final class RecoveryMachine {
      * live message it took moved its checkpoint past that start, and says nothing of them. Once its
      * checkpoint has passed what the last of them owes, a loss starts at the checkpoint again.
      *
-     * <p>A recovery whose start the gap reaches back to counts as discarded by the session, as when its
-     * dispatcher tells so: what it may have discarded of it from the queue that went, told only now, asks
-     * for nothing the gap does not already ask for.
      */
     private long lostFrom(Track track, SessionState session, Lane lane) {
         long from = heldFrom(lane);
+        Active active = track.active;
+        if (active != null && !active.awaited.contains(session.info.id())) {
+            from = Math.min(from, recoveryStart(track, active));
+        }
+        return from;
+    }
+
+    /**
+     * The lane's queue lost what it held: its gap joins one from {@link #lostFrom}. A recovery whose start the
+     * gap now reaches back to - whether from this loss or from where a reset handed over earlier fixed it - counts
+     * as discarded by the session, as when its dispatcher tells so: what it may have discarded of it from the queue
+     * that went, told only now, asks for nothing the gap does not already ask for.
+     */
+    private void lose(Track track, SessionState session, Lane lane) {
+        Gap gap = openGap(lane.gap, lostFrom(track, session, lane), false);
+        lane.gap = gap;
+        lane.above = false;
         int id = session.info.id();
         Active active = track.active;
-        // the gap asks again for what these recoveries sent: a discard of them told later tells nothing new
-        if (active != null && !active.awaited.contains(id)) {
-            from = Math.min(from, recoveryStart(track, active));
+        if (active != null && !active.awaited.contains(id) && gap.from <= recoveryStart(track, active)) {
             active.discarded.add(id);
         }
         for (Finished finished : track.finished) {
-            if (from <= finished.from()) {
+            if (gap.from <= finished.from()) {
                 finished.discarded().add(id);
             }
         }
-        return from;
     }
 
     /**
@@ -634,14 +641,17 @@ final class RecoveryMachine {
     }
 
     /**
-     * The mark past which a session that took something the producer sent has taken all a completed recovery
-     * sent: the producer's now, plus the maximum inactivity, and for a recovery no snapshot complete says is
-     * published in full, the snapshot complete timeout too. See {@link Lane#owed}.
+     * The mark past which a lane that took something the producer sent has taken all a completed recovery sent:
+     * the producer's now, or the lane's checkpoint if that is later, plus the maximum inactivity, and for a
+     * recovery no snapshot complete says is published in full, the snapshot complete timeout too. See {@link
+     * Lane#owed}. The checkpoint is a running maximum: after the producer's clock stepped back, what the lane takes
+     * moves it only once the clock has caught up, so a mark counted from the producer's now alone could lie behind
+     * it already.
      */
-    private long owedUntil(Track track, boolean marked) {
+    private long owedUntil(Track track, Lane lane, boolean marked) {
         long allowance = settings.maxInactivity().toMillis()
                 + (marked ? 0 : settings.snapshotCompleteTimeout().toMillis());
-        return producerNow(track) + allowance;
+        return Math.max(producerNow(track), lane.checkpoint) + allowance;
     }
 
     /** The lane may still hold what a completed recovery sent from {@code from}, until {@code until}. */
@@ -656,18 +666,20 @@ final class RecoveryMachine {
     /**
      * A session took a message of a completed recovery the producer remembers: it still held what the recovery
      * sent, and holds it again from now. A recovery no snapshot complete says is published in full is still
-     * being published, so every session of the producer may still get its part.
+     * being published, so every session of the producer may still get its part. A session that saw the snapshot
+     * complete of this recovery, or of one asked for after it, holds nothing of it, whenever the message is
+     * handled: its queue had all the recovery sent ahead of that snapshot complete, and the actor may handle the
+     * snapshot complete, an essential fact, before a message the dispatcher took ahead of it.
      */
     private void stillArriving(Track track, int id, long requestId) {
         Finished finished = finished(track, requestId);
         if (finished == null) {
             return;
         }
-        long until = owedUntil(track, finished.marked());
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
-            if (lane != null && (session.info.id() == id || !finished.marked())) {
-                owe(lane, finished.from(), until);
+            if (lane != null && lane.markedSeq < finished.seq() && (session.info.id() == id || !finished.marked())) {
+                owe(lane, finished.from(), owedUntil(track, lane, finished.marked()));
             }
         }
     }
@@ -1791,7 +1803,6 @@ final class RecoveryMachine {
         // a snapshot complete a session saw says all the recovery sent is published: see Lane.owed
         boolean marked = !active.seen.isEmpty();
         remember(track.finished, new Finished(active.requestId, active.seq, start, active.discarded, marked));
-        long until = owedUntil(track, marked);
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
@@ -1807,8 +1818,9 @@ final class RecoveryMachine {
                 lane.checkpoint = Math.max(lane.checkpoint, active.requestedAt);
                 // and so was everything an earlier recovery sent
                 lane.owed = null;
+                lane.markedSeq = Math.max(lane.markedSeq, active.seq);
             } else if (lane != null) {
-                owe(lane, start, until);
+                owe(lane, start, owedUntil(track, lane, marked));
             }
         }
         // the API took the request, and a snapshot complete came: that says nothing against the next one
@@ -3041,9 +3053,11 @@ final class RecoveryMachine {
          * when a session sees the recovery's snapshot complete; a recovery that completed without one, on the
          * API's answer, may still be published after it, and is taken to be published in full once nothing of
          * it has come for the snapshot complete timeout, as the recovery's own deadline takes it. So the mark
-         * is a checkpoint past the producer's now at the completion, plus that timeout for a recovery without a
-         * snapshot complete, and moved on whenever a session takes a message of it: the session that takes it
-         * still held it, and, without a snapshot complete, every session may still get its part.
+         * is a checkpoint past the producer's now at the completion, or past the lane's checkpoint then if that is
+         * later, as after the producer's clock stepped back, plus that timeout for a recovery without a snapshot
+         * complete, and moved on whenever a session takes a message of it: the session that takes it still held
+         * it, and, without a snapshot complete, every session may still get its part - but never a session that
+         * saw the snapshot complete of the recovery or of a later one: see {@link #markedSeq}.
          *
          * <p>The producer's now is read by the offset of its last alive, which counts the alive's delivery:
          * the snapshot complete can have been sent that much later. The maximum inactivity is the margin for
@@ -3054,6 +3068,11 @@ final class RecoveryMachine {
          */
         @Nullable
         Owed owed;
+        /**
+         * The order number of the latest recovery whose snapshot complete the session saw, {@link #sentSeq}; 0 for
+         * none. It took all that recovery and every one asked for before it sent: none of them is owed again.
+         */
+        long markedSeq;
         /** The last sample's age, or {@link #UNKNOWN_AGE}. */
         long age = UNKNOWN_AGE;
         /** When the session last took a message or an alive of the producer, monotonic; 0 before the first. */

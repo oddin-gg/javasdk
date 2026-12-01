@@ -1285,6 +1285,54 @@ class RecoveryActorTest {
     }
 
     @Test
+    void aSnapshotCompleteHandledAheadOfAMessageOfItsSnapshotPostedBeforeItLeavesTheSessionHoldingNothing()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        assertThat(first.after()).as("a full snapshot").isNull();
+
+        // the actor is held in a live message while the dispatcher posts the snapshot's last message and then its
+        // snapshot complete: the complete, an essential fact, is handled ahead of the message
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var order = new CopyOnWriteArrayList<String>();
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Processed processed && processed.requestId() == 0) {
+                entered.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else if (fact instanceof RecoveryActor.Fact.Processed) {
+                order.add("message");
+            } else if (fact instanceof RecoveryActor.Fact.SnapshotComplete) {
+                order.add("complete");
+            }
+        };
+        try {
+            session.processed(PRE, now, Stamp.of(now), 0);
+            assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            session.processed(PRE, now, Stamp.of(now), first.requestId());
+            session.snapshotComplete(PRE, first.requestId());
+        } finally {
+            release.countDown();
+        }
+        awaitUp(PRE);
+        awaitHandled(actor);
+
+        assertThat(order).as("the complete overtook the message").containsExactly("complete", "message");
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("the session saw the snapshot complete: it took all the snapshot sent, the message included")
+                .isNotNull();
+    }
+
+    @Test
     void aDiscardLeftQueuedWhenTheTimeToFinishRunsOutTakesThePointBackToWhereItsRecoveryBegan()
             throws InterruptedException {
         RecoveryActor actor = actor(settings());
