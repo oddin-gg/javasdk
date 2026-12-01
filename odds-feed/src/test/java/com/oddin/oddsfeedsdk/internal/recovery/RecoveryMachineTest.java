@@ -2853,6 +2853,30 @@ class RecoveryMachineTest {
                 .hasSize(2);
     }
 
+    @Test
+    void aProducerEnabledAfterALowPrioritySessionDiscardedItsRecoveryIsDownForItWhenAnAliveAsksBeforeAnyTick() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        split.producers.setProducerState(LIVE, false);
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        assertThat(split.snapshots(LIVE)).as("disabled: not asked for").hasSize(1);
+
+        split.producers.setProducerState(LIVE, true);
+        var downAtRequest = new ArrayList<Boolean>();
+        var causeAtRequest = new ArrayList<StatusCause>();
+        split.onRequest = call -> {
+            if (call.producerId() == LIVE) {
+                downAtRequest.add(split.producers.isProducerDown(LIVE));
+                causeAtRequest.add(requireNonNull(split.lastStatus(LIVE)).cause());
+            }
+        };
+        // its alive comes before any tick, and the recovery of the discarded one goes out with it
+        split.alive(LIVE);
+        assertThat(downAtRequest).as("down when its recovery goes out").containsExactly(true);
+        assertThat(causeAtRequest).containsExactly(StatusCause.RECOVERY_DISCARDED);
+    }
+
     // ---- what a recovery the sessions discarded still sends, and what still says the API took a request
 
     /** Live's first recovery, accepted, which the only session discarded while live was disabled; live enabled again. */
