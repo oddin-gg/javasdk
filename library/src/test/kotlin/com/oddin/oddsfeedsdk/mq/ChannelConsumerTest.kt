@@ -18,7 +18,9 @@ import com.rabbitmq.client.Consumer
 import com.rabbitmq.client.Envelope
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.slot
+import io.mockk.unmockkObject
 import io.mockk.verify
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -488,6 +490,70 @@ class ChannelConsumerTest {
         val cut = "a".repeat(256) + "...(cut)"
         assertTrue(warnings[0], warnings[0].startsWith("Received message with a gzip body that cannot be used from $cut: "))
         assertEquals("Received message without proper body from $cut", warnings[1])
+    }
+
+    @Test
+    fun aGzipMemberOfAnEmptyBodyIsReportedUnparsableWithTheEmptyDecodedBody() {
+        val captured = openWithUnparsableCapture()
+        val member = gzip(ByteArray(0))
+        assertTrue(member.size > 0)
+
+        deliver(route, member, "gzip")
+
+        // it decodes to nothing, so it is an empty message like a plain empty one: the decoded bytes
+        assertEquals(1, captured.asked.size)
+        assertEquals(0, captured.asked.single().rawMessage?.size)
+        assertNull(captured.asked.single().message)
+        assertEquals(listOf<Any>(captured.message), published)
+        val warnings = appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
+        assertEquals(listOf("Received message without proper body from $route"), warnings)
+    }
+
+    @Test
+    fun anEmptyBodyLabelledGzipIsReportedUnparsableAsReceived() {
+        val captured = openWithUnparsableCapture()
+
+        deliver(route, ByteArray(0), "gzip")
+
+        assertEquals(1, captured.asked.size)
+        assertEquals(0, captured.asked.single().rawMessage?.size)
+        assertNull(captured.asked.single().message)
+        assertEquals(listOf<Any>(captured.message), published)
+        val warnings = appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
+        assertEquals(
+            listOf(
+                "Received message with a gzip body that cannot be used from $route: " +
+                    "a gzip body that cannot be decoded: it ends early"
+            ),
+            warnings
+        )
+    }
+
+    @Test
+    fun aThrowableOfTheDecoderThatIsNoRefusalIsReportedUnparsableLikeOneAndNeverThrownIntoTheAmqpThread() {
+        val captured = openWithUnparsableCapture()
+        val body = gzip(alive)
+        mockkObject(GzipBodies)
+        try {
+            every { GzipBodies.decode(any(), any(), any(), any()) } throws
+                IllegalArgumentException("secret-looking detail")
+
+            deliver(route, body, "gzip")
+        } finally {
+            unmockkObject(GzipBodies)
+        }
+
+        assertEquals(1, captured.asked.size)
+        assertArrayEquals(body, captured.asked.single().rawMessage)
+        assertNull(captured.asked.single().message)
+        assertEquals(listOf<Any>(captured.message), published)
+        // the class names the failure; the throwable's own text is not copied into the log
+        val warnings = appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
+        assertEquals(
+            listOf("Received message with a gzip body that cannot be used from $route: java.lang.IllegalArgumentException"),
+            warnings
+        )
+        verify(exactly = 0) { channel.basicAck(any(), any()) }
     }
 
     @Test

@@ -151,10 +151,13 @@ class ChannelConsumerImpl @Inject constructor(
         if (received != null && GzipBodies.isGzip(properties?.contentEncoding)) {
             try {
                 body = GzipBodies.decode(received)
-            } catch (e: GzipBodies.Refused) {
-                // the reason never holds the body; the client gets the bytes as they came
+            } catch (e: Exception) {
+                // the reason never holds the body; the client gets the bytes as they came. Whatever else
+                // the decoder throws is no reason to lose the delivery or to throw into the AMQP thread:
+                // only a refusal has a reason of its own, any other throwable is named by its class
                 val from = LoggedValue.oneLine(route)
-                logger.warn { "Received message with a gzip body that cannot be used from $from: ${e.message}" }
+                val reason = if (e is GzipBodies.Refused) e.message else e.javaClass.name
+                logger.warn { "Received message with a gzip body that cannot be used from $from: $reason" }
                 publishUnparsableMessage(FeedMessage(null, received, routingKeyInfo, timestamp), dispatchManager)
                 return
             }
