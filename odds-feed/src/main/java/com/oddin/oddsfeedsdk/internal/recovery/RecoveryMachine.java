@@ -643,46 +643,38 @@ final class RecoveryMachine {
      */
     private static long heldFrom(Lane lane) {
         Owed owed = lane.owed;
-        return owed != null && lane.checkpoint < owed.until()
-                ? Math.min(lane.checkpoint, owed.from())
-                : lane.checkpoint;
+        return owed != null && lane.stamped < owed.until() ? Math.min(lane.checkpoint, owed.from()) : lane.checkpoint;
     }
 
     /**
-     * The mark past which a lane that took something the producer sent has taken all a completed recovery sent:
-     * the latest of the producer's now as its last alive shows it, the marks of its alive channel's highest
-     * subscribed alive and of its last alive, and the lane's checkpoint, plus the maximum inactivity, and for a
-     * recovery no snapshot complete says is published in full, the snapshot complete timeout too. See {@link
-     * Lane#owed}.
+     * The mark past which a lane that took something the producer sent has taken all a completed recovery sent: the
+     * highest stamp the producer has given by now, as it wrote it, plus the maximum inactivity, and for a recovery no
+     * snapshot complete says is published in full, the snapshot complete timeout too. The lane passes it with the
+     * stamp, as written, of a live message or a subscribed alive it takes (see {@link Lane#owed}), never with a
+     * point: no offset and no cap the SDK applies enters either side.
      *
-     * <p>The checkpoint it is compared with takes marks no later than the SDK's clock when the delivery arrived, so
-     * a message received before the completion lies at or before the SDK's clock then, and at or before the
-     * producer's clock then by its own stamp. The producer's now here is read by its last alive's own stamp, not by
-     * the marks of the last minute: after the producer's clock jumped forward, the marks keep the old clock for a
-     * minute, and a message sent before the completion, handled after that minute, is marked by the new clock. The
-     * cost: a session is held for as long as the producer's clock runs ahead of the SDK's, and the margin, and for
-     * as long as an alive stamped ahead stood at the completion.
-     *
-     * <p>After the producer's clock stepped back, its now lies behind stamps it gave before. A message sent before
-     * the step, and so queued ahead of what the recovery sent, carries such a stamp, which a mark counted from the
-     * producer's now could lie behind: the lane's checkpoint covers what the lane took before the completion, the
-     * alive channel's marks what the producer sent up to its last alive before the step, and the margin - more than
-     * an alive interval with the defaults - what it sent between that alive and the step. After a step back, the
-     * session is held until the producer's clock has caught up with where it was, and the margin.
+     * <p>Why that is sound: whatever the producer sent before the recovery completed carries a stamp no later than
+     * the producer's clock then. The SDK has seen an alive of the producer within an alive interval before the
+     * completion, or the producer would be silent and its recovery given up, and the highest stamp seen is at
+     * least that alive's. So such a stamp is at most the highest stamp seen plus an alive interval and the
+     * delivery's delay, and the margin, the maximum inactivity, is more than that (10 s against 20 s by default).
+     * A clock that jumped forward is seen with the alive that shows it; one that stepped back only lowers what it
+     * stamps since, while the highest stamp keeps what it stamped before the step. After a step back the session is
+     * held until the producer's clock has passed where it was and the margin: a longer hold, so an earlier resume
+     * point and a larger recovery after a loss meanwhile, never a gap. The highest stamp is never lowered, so a
+     * stamp given far ahead by a bad value lengthens every later hold until the producer's clock has passed it.
      */
-    private long owedUntil(Track track, Lane lane, boolean marked) {
+    private long owedUntil(Track track, boolean marked) {
         long allowance = settings.maxInactivity().toMillis()
                 + (marked ? 0 : settings.snapshotCompleteTimeout().toMillis());
-        long sent =
-                Math.max(Math.max(producerNow(track), lane.checkpoint), Math.max(track.safePoint, track.lastAliveMark));
-        return sent + allowance;
+        return track.highestStamp + allowance;
     }
 
     /** The lane may still hold what a completed recovery sent from {@code from}, until {@code until}. */
     private static void owe(Lane lane, long from, long until) {
         Owed owed = lane.owed;
         // what the session has taken of earlier ones is owed no more
-        lane.owed = owed == null || lane.checkpoint >= owed.until()
+        lane.owed = owed == null || lane.stamped >= owed.until()
                 ? new Owed(from, until)
                 : new Owed(Math.min(owed.from(), from), Math.max(owed.until(), until));
     }
@@ -703,7 +695,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.markedSeq < finished.seq() && (session.info.id() == id || !finished.marked())) {
-                owe(lane, finished.from(), owedUntil(track, lane, finished.marked()));
+                owe(lane, finished.from(), owedUntil(track, finished.marked()));
             }
         }
     }
@@ -763,6 +755,7 @@ final class RecoveryMachine {
             // the alive dispatcher refuses and logs it before it gets here
             return;
         }
+        track.highestStamp = Math.max(track.highestStamp, generatedAt);
         long mono = mono();
         // the alive after the one that gave a recovery up: it may be asked for again
         track.awaitsAlive = false;
@@ -842,6 +835,7 @@ final class RecoveryMachine {
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, taken.wall()));
         lane.lastAt = taken.mono();
+        track.highestStamp = Math.max(track.highestStamp, generatedAt);
         if (requestId != 0) {
             stillArriving(track, id, requestId);
         }
@@ -857,7 +851,7 @@ final class RecoveryMachine {
         producers.setLastProcessedMessageGenTimestamp(producerId, generatedAt);
         heard(track, id, generatedAt, requestId);
         if (requestId == 0) {
-            took(lane, markAt, taken);
+            took(lane, generatedAt, markAt, taken);
             sample(session, lane, track, generatedAt, taken);
         }
     }
@@ -886,21 +880,25 @@ final class RecoveryMachine {
         }
         producers.setLastProcessedMessageGenTimestamp(producerId, generatedAt);
         lane.lastAt = taken.mono();
+        track.highestStamp = Math.max(track.highestStamp, generatedAt);
         heard(track, id, generatedAt, 0);
         if (subscribed) {
-            took(lane, markAt, taken);
+            took(lane, generatedAt, markAt, taken);
         }
         sample(session, lane, track, generatedAt, taken);
     }
 
     /**
-     * The session took something of the producer marked {@code markAt}: its checkpoint moves to the mark, no
-     * later than the SDK's clock when it was taken (see {@link #pointNow}). The dispatcher gives the mark no
-     * later than the SDK's clock when the delivery arrived already, which is earlier: a delivery that arrived
-     * before the producer's clock stepped back and was taken after must not move the checkpoint past the step.
+     * The session took something of the producer stamped {@code generatedAt} and marked {@code markAt}: its
+     * checkpoint moves to the mark, no later than the SDK's clock when it was taken (see {@link #pointNow}); the
+     * dispatcher gives the mark no later than the SDK's clock when the delivery arrived already, which is earlier,
+     * so a delivery that arrived before the producer's clock stepped back and was taken after does not move the
+     * checkpoint past the step. The stamp, as written, is what passes the mark of a completed recovery: see {@link
+     * #owedUntil}.
      */
-    private static void took(Lane lane, long markAt, Stamp taken) {
+    private static void took(Lane lane, long generatedAt, long markAt, Stamp taken) {
         lane.checkpoint = Math.max(lane.checkpoint, Math.min(markAt, taken.wall()));
+        lane.stamped = Math.max(lane.stamped, generatedAt);
     }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
@@ -1890,7 +1888,7 @@ final class RecoveryMachine {
                 lane.owed = null;
                 lane.markedSeq = Math.max(lane.markedSeq, active.seq);
             } else if (lane != null) {
-                owe(lane, start, owedUntil(track, lane, marked));
+                owe(lane, start, owedUntil(track, marked));
             }
         }
         // the API took the request, and a snapshot complete came: that says nothing against the next one
@@ -3075,6 +3073,12 @@ final class RecoveryMachine {
          * everything before it.
          */
         long safePoint;
+        /**
+         * The highest stamp the producer gave, as it wrote it, of everything the SDK has handled of it: its alives,
+         * the sessions' messages and alives. Never lowered, a step back of the producer's clock included: what the
+         * mark of a completed recovery counts from ({@link #owedUntil}).
+         */
+        long highestStamp;
         /** The SDK's wall clock minus the producer's, measured on the last alive's stamp: what ages are read by. */
         long offset;
         /**
@@ -3183,6 +3187,11 @@ final class RecoveryMachine {
          * epoch millis, 0 for nothing.
          */
         long checkpoint;
+        /**
+         * The highest stamp, as the producer wrote it, of the live messages and subscribed alives it finished: what
+         * passes the mark of a completed recovery ({@link #owed}); 0 for none.
+         */
+        long stamped;
 
         @Nullable
         Gap gap;
@@ -3193,17 +3202,17 @@ final class RecoveryMachine {
          * when a session sees the recovery's snapshot complete; a recovery that completed without one, on the
          * API's answer, may still be published after it, and is taken to be published in full once nothing of
          * it has come for the snapshot complete timeout, as the recovery's own deadline takes it. So the mark
-         * is a point past the producer's now at the completion, or past the lane's checkpoint or the alive channel's
-         * marks then if that is later, as after the producer's clock stepped back, plus that timeout for a recovery without a snapshot
-         * complete, and moved on whenever a session takes a message of it: the session that takes it still held
-         * it, and, without a snapshot complete, every session may still get its part - but never a session that
-         * saw the snapshot complete of the recovery or of a later one: see {@link #markedSeq}.
+         * is a stamp past the highest the producer had given at the completion, by the margin, plus that timeout
+         * for a recovery without a snapshot complete, and the lane passes it with the stamp of what it takes
+         * ({@link #stamped}), both as the producer wrote them: see {@link #owedUntil}. It is moved on whenever a
+         * session takes a message of it: the session that takes it still held it, and, without a snapshot
+         * complete, every session may still get its part - but never a session that saw the snapshot complete of
+         * the recovery or of a later one: see {@link #markedSeq}.
          *
-         * <p>The producer's now is read by the offset of its last alive, which counts the alive's delivery: the
-         * snapshot complete can have been sent that much later; see {@link #owedUntil} for why not by its mark. The maximum inactivity is the margin for
-         * it, a margin and no proof: an alive channel whose delivery grows by more than that at once leaves the
-         * producer silent for the machine first. What the session takes once a reset is with the transport may
-         * come from the new queue and says nothing of the old one: the reset's gap takes where the old queue's
+         * <p>The maximum inactivity is the margin for the alive interval and the alive's delivery, a margin and no
+         * proof: an alive channel whose delivery grows by more than that at once leaves the producer silent for
+         * the machine first. What the session takes once a reset is with the transport may come from the new
+         * queue and says nothing of the old one: the reset's gap takes where the old queue's
          * messages began as the reset is handed over. Null for nothing owed.
          */
         @Nullable
