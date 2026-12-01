@@ -759,7 +759,11 @@ and REST workers post facts to it; it decides and posts work out.
   checkpoint among the sessions that receive the producer. A gap keeps its start until
   a recovery that covers it completes. A client-supplied recovery-from timestamp
   (existing setter) seeds every session's checkpoint at `open()`; set once `open()` has
-  begun, it is ignored with a warning (0.0.x took it until the first up). To resume after a
+  begun, it is ignored with a warning (0.0.x took it until the first up). It is a time of the
+  producer's clock, so once the producer's first alive has told that clock's now, the sessions
+  hold it capped at that now - what they were seeded with before is capped then - and a
+  start in the producer's future is not kept as a checkpoint past the first recovery, which
+  would move every later loss's start past what came in between. To resume after a
   restart, a client persists the producer's resume point, the oldest of its open gaps'
   starts and its sessions' checkpoints - for a session that does not see a recovery's
   `snapshot_complete`, the recovery's start while its queue may still hold what it sent,
@@ -789,11 +793,17 @@ and REST workers post facts to it; it decides and posts work out.
   shutdown deadline, is not seen. A close that comes before the actor's thread has run handles
   nothing, so nothing is published after it returns. The resume point is not
   clamped: passed back after a downtime longer than the stateful recovery window, the
-  setter throws `IllegalArgumentException`, as in 0.0.x, and the getter's documentation
+  setter throws `IllegalArgumentException`, as in 0.0.x - and for any negative value too,
+  which 0.0.x's subtraction let through near `Long.MIN_VALUE` - and the getter's documentation
   tells the client to catch it and pass 0 for a full recovery. Ticket 31 documents
   resuming. Both the published point and a recovery's start are capped at the
   producer's now - the SDK's clock corrected by the offset measured on the producer's
-  last alive - so one message or alive stamped in the producer's future, from a
+  last alive, on the mark the alive dispatcher took from it (below), so an alive stamped
+  ahead is read at the producer's now it was clamped to, and that now is never ahead of
+  the dispatcher's own: the time a recovery is stamped with, which its completion moves
+  the checkpoints of the sessions that saw it to, cannot pass what the producer has sent
+  either, and no alive moves a checkpoint or a resume point forward by itself - so one
+  message or alive stamped in the producer's future, from a
   component's fast clock or a bad value, moves neither past what the producer has
   sent: a request is not refused for a start ahead of the producer, and a client does
   not persist one. The marks the recovery takes from a message - a session's checkpoint, a
@@ -852,7 +862,12 @@ and REST workers post facts to it; it decides and posts work out.
   none). An event recovery completes the same way, and its completion reaches the
   client. A recovery no session takes completions for, as when the high-priority
   session of a pair closed, completes once the API has accepted it, since nothing else
-  would ever complete it.
+  would ever complete it. An event recovery is the client's own, and an answer of the
+  API says nothing of its snapshot: one that no session that remains has seen complete -
+  no session took completions of its producer when it was asked for, as a prematch
+  producer on a live-only feed, which no session receives, or the last one that did
+  closed before it - is still asked for, and its caller still hears its request id once
+  the API accepts it, as in 0.0.x, but it ends as `FAILED`, with no completion reported.
 - Requests for one producer are coalesced: while a recovery is in flight, further
   triggers join it instead of issuing a second one, and their reasons are recorded. A
   recovery covers the gaps open when it was asked for; a gap that opens while it is in
@@ -922,7 +937,8 @@ and REST workers post facts to it; it decides and posts work out.
 - Each event recovery has a status by its request id, as in the Go SDK: pending from
   the request, then completed, failed or timed out. Failed means the API refused it, its
   `snapshot_complete` went with a lost queue, a session discarded its snapshot while the client had
-  the producer disabled, or the feed closed first; timed out means
+  the producer disabled, no session awaited its `snapshot_complete` (above), or the feed closed
+  first; timed out means
   nothing of its snapshot, nor of what queues ahead of it, came for five minutes after the
   API accepted it or after the last of it came. Unlike the Go
   SDK, a producer going down for another reason fails none, since its snapshot can still
@@ -1012,7 +1028,9 @@ and REST workers post facts to it; it decides and posts work out.
   point, one recovery snapshot is cheaper than processing a long stale backlog message
   by message. The rule, decided by the recovery actor from facts the sessions post:
   - Age of a message is its producer timestamp against the SDK clock corrected by the
-    offset measured for **that producer** on its own alives. If a producer's last alive
+    offset measured for **that producer** on its own alives - on their marks, as the
+    producer's now a recovery is stamped with, so an alive stamped ahead makes no message
+    on time look old. If a producer's last alive
     is older than two alive intervals, its offset is stale and the net is disabled for
     that producer until alives resume. Age is sampled when the dispatcher takes the
     message, so it includes both broker backlog and the session's own queue.
