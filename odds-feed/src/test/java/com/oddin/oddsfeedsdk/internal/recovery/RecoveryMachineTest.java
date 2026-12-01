@@ -3717,6 +3717,87 @@ class RecoveryMachineTest {
         }
     }
 
+    /**
+     * The live producer's clock is the SDK's, but its alives reach the alive channel 12 or 15 seconds late,
+     * steadily, every ten seconds. A recovery completes on session 1's marker 21 or 24 seconds after the
+     * producer stamped its last alive, the highest stamp seen. Low priority session 2 then takes a live
+     * message stamped at the completion, sent before the recovery's payload was all published, so queued
+     * ahead of it: it must not release the hold. The mark counts the time since the highest stamp was
+     * received, so it is not left behind by the alive channel's steady delay.
+     */
+    @Test
+    void aSteadilyDelayedAliveChannelDoesNotLetAMessageSentBeforeTheCompletionPassTheMark() {
+        for (long delay : new long[] {12_000, 15_000}) {
+            String which = "alives " + delay + " ms late";
+            var split = new Harness();
+            split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+            split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+            split.start();
+            split.alive(PRE);
+            delayedAlive(split, delay, true);
+            split.complete(split.lastSnapshot(PRE), 1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+            // session 2 takes the alives' copies past the first recoveries' marks
+            for (int second = 1; second <= 60; second++) {
+                split.clock.advance(Duration.ofSeconds(1));
+                if (second % 10 == 0) {
+                    split.alive(PRE);
+                    delayedAlive(split, delay, true);
+                    split.machine.sessionAlive(2, LIVE, split.now() - delay, split.feedClock.stamp(), true);
+                }
+            }
+            split.clock.advance(Duration.ofSeconds(10));
+            long lastStamp = split.now() - delay;
+            delayedAlive(split, delay, false);
+            Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+            // the completion, 21 or 24 s after the producer stamped the alive just taken
+            split.clock.advance(Duration.ofSeconds(9));
+            split.complete(recovery, 1);
+            long sentBefore = split.now();
+            assertThat(sentBefore - lastStamp).as(which).isEqualTo(delay + 9_000);
+
+            split.machine.processed(2, LIVE, sentBefore, split.feedClock.stamp(), 0);
+            split.machine.channelLost(2);
+            split.machine.channelReopened(2);
+            assertThat(split.lastSnapshot(LIVE).after())
+                    .as("the recovery after session 2's loss, " + which)
+                    .isEqualTo(recovery.after());
+        }
+    }
+
+    /**
+     * Session 1 takes a live message stamped near {@code Long.MAX_VALUE}, a bad value, before a recovery
+     * completes on its marker. A stamp more than a day past the SDK's clock does not count for the
+     * producer's highest stamp: the mark stays where the producer's clock puts it, low priority session 2 is
+     * held by a message sent before the completion and released by one sent past the margin. Counted, the
+     * stamp would overflow the mark below every stamp, or, saturated, hold the session for good.
+     */
+    @Test
+    void aStampFarPastTheSdksClockDoesNotCountForTheMark() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.processed(1, LIVE, Long.MAX_VALUE - 1, split.feedClock.stamp(), 0);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        split.machine.processed(2, LIVE, split.now(), split.feedClock.stamp(), 0);
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("a message sent before the completion")
+                .isEqualTo(recovery.after());
+
+        split.clock.advance(Duration.ofSeconds(21));
+        split.alive(LIVE);
+        split.machine.processed(1, LIVE, split.now(), split.feedClock.stamp(), 0);
+        split.machine.processed(2, LIVE, split.now(), split.feedClock.stamp(), 0);
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("one sent past the margin")
+                .isEqualTo(Instant.ofEpochMilli(split.now()));
+    }
+
+    /** An alive of the live producer, on the SDK's clock, received {@code delay} after it was stamped. */
+    private static void delayedAlive(Harness feed, long delay, boolean subscribed) {
+        feed.machine.alive(LIVE, feed.now() - delay, feed.feedClock.stamp(), subscribed);
+    }
+
     /** An alive of the live producer, stamped {@code lead} and marked {@code markedLead} ahead of the SDK's clock. */
     private static void aheadAlive(Harness feed, long lead, long markedLead, boolean subscribed) {
         feed.machine.alive(LIVE, feed.now() + lead, feed.now() + markedLead, feed.feedClock.stamp(), subscribed);
