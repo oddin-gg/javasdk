@@ -739,7 +739,7 @@ and REST workers post facts to it; it decides and posts work out.
   session closed, counts as published in full once nothing of it has come for the
   snapshot-complete timeout, as its own deadline counts. So the mark is something stamped
   later than the producer's now at the completion - or, if later, as after the producer's
-  clock stepped back, than the latest mark the session took then or the highest mark the
+  clock stepped back, than the session's checkpoint then or the highest mark the
   producer's alive channel showed, which a message sent before the step, and queued
   ahead of the recovery, does not pass by the margin - by more than the maximum
   inactivity, a margin for the alive the producer's now is read by, and by the
@@ -814,13 +814,20 @@ and REST workers post facts to it; it decides and posts work out.
   window, a checkpoint after the producer's clock - reads the producer's clock as its last
   alive shows it, two readings of one clock, so nothing on time looks late for a clock
   that runs ahead. Whether a session has taken what a completed recovery sent (above) is
-  read on the marks as the dispatcher gives them, uncapped, so that a producer whose clock
-  runs ahead is not owed for good. So one
+  read on its checkpoint, whose marks are no later than the SDK's clock when each delivery
+  arrived, against the producer's now as its last alive shows it at the completion: after the
+  producer's clock jumped forward the marks keep the old clock for a minute, and a message
+  sent before the completion and taken after that minute is marked by the new clock, which
+  must not count as sent after the recovery. The cost: a session that takes no
+  `snapshot_complete` is held for as long as the producer's clock runs ahead of the SDK's,
+  and the margin. So one
   message or alive stamped in the producer's future, from a
   component's fast clock or a bad value, moves neither past what the producer has
   sent: a request is not refused for a start ahead of the producer, and a client does
   not persist one. The marks the recovery takes from a message - a session's checkpoint, a
-  producer's safe point, the start of a gap with no safe point - take its stamp as it is,
+  producer's safe point, the start of a gap with no safe point - are no later than the
+  SDK's wall clock when the delivery arrived, also for a delivery handled after the
+  producer's clock stepped back, and take its stamp as it is below that,
   unless it is more than a second ahead of the producer's now at receipt, and then that
   now: the SDK's wall clock when the delivery arrived, less the producer's most cautious
   offset of the last minute - the largest, which puts the producer's now earliest. An alive
@@ -831,7 +838,8 @@ and REST workers post facts to it; it decides and posts work out.
   follows is marked lower by its delay for the minute. None while no alive has shown one. A producer clock that steps back is taken at
   once, one that steps forward, or is really ahead, a minute later. A mark that is lowered
   only makes a recovery larger, so every error is on the safe side; the second is the
-  jitter a recovery's mark absorbs, so the stamp of an ordinary message is the mark exactly,
+  jitter a recovery's mark absorbs, so the stamp of an ordinary message, not ahead of the
+  SDK's clock, is the mark exactly,
   and a delivery that took more than a second longer than the longest alive of the minute
   lowers the mark of what it carries for that minute. There is no tolerance setting. A
   clamped stamp is logged at `WARN`, at most once a minute per producer, with the stamp, the
