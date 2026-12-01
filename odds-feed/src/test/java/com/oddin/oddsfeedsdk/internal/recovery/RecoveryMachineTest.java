@@ -326,6 +326,33 @@ class RecoveryMachineTest {
     }
 
     /**
+     * The client's start is an hour ahead, and the session's channel is lost before the producer's first
+     * alive, so nothing can be asked for at it: the gap the session holds is capped at the producer's now
+     * that alive told, and the recovery asked for once the channel is back starts there, not at the
+     * producer's now then, which would leave the seconds the channel was away uncovered.
+     */
+    @Test
+    void aStartInTheProducersFutureIsCappedInTheGapItOpensWhileNothingCanBeAskedFor() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                PRE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.machine.channelLost(1);
+        feed.clock.advance(Duration.ofSeconds(1));
+        long firstAlive = feed.now();
+        feed.alive(PRE);
+        assertThat(feed.snapshots(PRE))
+                .as("nothing asked while the channel is away")
+                .isEmpty();
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.machine.channelReopened(1);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("from the producer's now at its first alive")
+                .isEqualTo(Instant.ofEpochMilli(firstAlive));
+    }
+
+    /**
      * A session opened once the producer's now is known, with no other session to take a point from
      * and no subscribed alive read, starts from the client's start: capped at that now.
      */
@@ -929,11 +956,16 @@ class RecoveryMachineTest {
         long steppedAt = feed.now();
         feed.alive(PRE);
         feed.clock.advance(Duration.ofSeconds(5));
+        int before = feed.snapshots(PRE).size();
         feed.machine.connectionDown();
         feed.clock.advance(Duration.ofSeconds(1));
         feed.machine.connectionUp();
-        assertThat(feed.lastSnapshot(PRE).after())
+        assertThat(feed.snapshots(PRE)).as("a recovery after the loss").hasSize(before + 1);
+        var second = feed.lastSnapshot(PRE);
+        assertThat(second.requestId()).isNotEqualTo(first.requestId());
+        assertThat(second.after())
                 .as("the recovery after the loss, the clock stepped back at " + Instant.ofEpochMilli(steppedAt))
+                .isEqualTo(Instant.ofEpochMilli(requestedAt))
                 .isBeforeOrEqualTo(Instant.ofEpochMilli(steppedAt));
     }
 
@@ -5221,6 +5253,42 @@ class RecoveryMachineTest {
         assertThat(done(reply)).isEqualTo(event.requestId());
         assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
         assertThat(feed.events).containsExactly("event recovery " + event.requestId() + " of " + MATCH + " completed");
+    }
+
+    /**
+     * An event recovery no session awaits ends as failed on the API's acceptance, but its payload still
+     * goes to the sessions that receive its producer. A session opened since awaits a second event
+     * recovery and takes the first one's payload near the second one's deadline: queued ahead of the
+     * second one's snapshot, it puts that deadline off, as the payload of any event recovery that ended
+     * without completing does.
+     */
+    @Test
+    void anEventRecoveryNoSessionAwaitedStillPutsOffTheDeadlineOfALaterOneWithItsPayload()
+            throws ExecutionException, InterruptedException {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        feed.close(1);
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        Outbox.Call unawaited = feed.calls.getLast();
+        feed.accept(unawaited);
+        assertThat(done(reply)).isEqualTo(unawaited.requestId());
+        assertNotAwaited(statusOf(unawaited));
+
+        feed.open(3, MessageInterest.HI_PRIORITY_ONLY);
+        feed.alive(LIVE);
+        feed.complete(feed.lastSnapshot(LIVE), 3);
+        assertThat(feed.recoverEvent(LIVE)).isNotDone();
+        Outbox.Call later = feed.calls.getLast();
+        feed.accept(later);
+
+        feed.advance(feed.settings.snapshotCompleteTimeout().minusSeconds(10));
+        feed.machine.processed(3, LIVE, feed.now(), feed.feedClock.stamp(), unawaited.requestId());
+        feed.advance(Duration.ofSeconds(20));
+        assertThat(statusOf(later).state())
+                .as("the first one's payload was still arriving ahead of it")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
     }
 
     private static void assertNotAwaited(EventRecoveryStatus status) {
