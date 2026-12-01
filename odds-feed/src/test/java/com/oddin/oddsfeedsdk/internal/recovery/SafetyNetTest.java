@@ -1417,6 +1417,43 @@ class SafetyNetTest {
     }
 
     @Test
+    void aRecoveryGivenUpByAnUnsubscribedAliveReportsTheDisabledProducerOfTheResetAndStartsTheNetsBackoff() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        // live is disabled before any tick has seen it, and prematch's accepted recovery is given up
+        feed.producers.setProducerState(LIVE, false);
+        feed.unsubscribed(PRE);
+
+        assertThat(feed.machine.inFlightRecovery(PRE)).isZero();
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.events).containsExactly("session 1 not reset for producer 2");
+        assertThat(feed.failureReasons).containsExactly("producer disabled");
+        assertThat(feed.counters.resetRequestsFailed()).isEqualTo(1);
+        assertThat(feed.failureBackoffs)
+                .containsExactly(feed.settings.firstResetBackoff().toMillis());
+    }
+
+    @Test
+    void aLostConnectionThatEndsTheRecoveriesOfAResetWithADisabledProducerReportsNothingAndStartsNoBackoff() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.connectionDown();
+
+        assertThat(feed.machine.inFlightRecovery(PRE)).isZero();
+        assertThat(feed.events).as("a loss is no failure of the net's request").isEmpty();
+        assertThat(feed.counters.resetRequestsFailed()).isZero();
+        assertThat(feed.machine.resetBackoffLeft(1))
+                .as("no backoff of the net's")
+                .isZero();
+        assertThat(feed.resets).isEmpty();
+    }
+
+    @Test
     void aRecoveryOfTheNetThatTimesOutBeforeTheResetCancelsItAndTheNetBacksOff() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
@@ -2883,6 +2920,12 @@ class SafetyNetTest {
 
     // ---- a producer that is enabled again is brought up once nothing keeps it down
 
+    // The recoveries here complete in the machine after the client disabled the producer, as they do when a session's
+    // dispatcher took the snapshot complete while it was enabled and the actor handles the fact after the client
+    // disabled it: the machine then has nothing to bring up, and no status change reaches the producer later. A
+    // snapshot complete the dispatcher discarded does not complete its recovery at all, which the machine's own tests
+    // show.
+
     /**
      * Live's recovery of a reset it was disabled through, asked for when it was enabled, and then completed
      * while the client had disabled it again: down for the reset, with no gap and no recovery left, and disabled.
@@ -2963,6 +3006,49 @@ class SafetyNetTest {
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aProducerDownForALostConnectionThatIsDisabledWhileItsRecoveryCompletesIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.complete(live, 1);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("disabled: nothing brings it up")
+                .isTrue();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CONNECTION_LOST);
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+        assertThat(feed.snapshots(LIVE)).as("no recovery of its own was needed").hasSize(2);
+    }
+
+    @Test
+    void aProducerDownForASessionThatOpenedAndIsDisabledWhileItsRecoveryCompletesIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.complete(live, 1, 2);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("disabled: nothing brings it up")
+                .isTrue();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SESSION_OPENED);
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+        assertThat(feed.snapshots(LIVE)).as("no recovery of its own was needed").hasSize(2);
     }
 
     @Test
