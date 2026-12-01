@@ -58,6 +58,28 @@ class GzipBodiesTest {
                         + " bytes");
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2, 8191, 8192, 8193, 16_384, 16_385, 32_769, 65_537, (1 << 20) + 1})
+    void aBodyOfExactlyTheLimitIsDecodedAndOneByteOverIsRefusedAtEveryStepOfTheBuffer(int limit)
+            throws IOException, GzipBodies.Refused {
+        // the buffer is 8192 bytes, then doubled up to the limit: one above each of its sizes is a limit
+        // that falls just past a step
+        var plain = new byte[limit];
+        new Random(limit).nextBytes(plain);
+        var zeros = new byte[limit];
+
+        assertThat(GzipBodies.decode(gzip(plain), limit))
+                .as("random, %d bytes", limit)
+                .isEqualTo(plain);
+        assertThat(GzipBodies.decode(gzip(zeros), limit))
+                .as("zeros, %d bytes", limit)
+                .isEqualTo(zeros);
+        assertThatThrownBy(() -> GzipBodies.decode(gzip(new byte[limit + 1]), limit))
+                .as("one over %d", limit)
+                .isInstanceOf(GzipBodies.Refused.class)
+                .hasMessage("a gzip body that decodes to more than the maximum message size of " + limit + " bytes");
+    }
+
     @Test
     void aBodyOfNothingDecodesToNothing() throws IOException, GzipBodies.Refused {
         assertThat(GzipBodies.decode(gzip(new byte[0]), 0)).isEmpty();
@@ -95,6 +117,8 @@ class GzipBodiesTest {
                 }))
                 .isInstanceOf(GzipBodies.Refused.class);
         assertThat(written.get()).as("bytes made").isEqualTo(limit + 1);
+        // the same input as the reference reads, give or take what a zlib reads ahead at the end of a call:
+        // none on zlib 1.3.1 of JDK 25 or of Temurin 8, so the margin only allows for another build
         assertThat(read.get()).as("bytes read, of %d", needed).isBetween(needed, needed + 16);
     }
 
@@ -242,7 +266,7 @@ class GzipBodiesTest {
         };
         var wrong = new ArrayList<String>();
         // under a deadline: a decoder that waits for input that never comes does not end
-        endsWithin(Duration.ofSeconds(10), () -> {
+        var thrown = endsWithin(Duration.ofSeconds(10), () -> {
             for (var body : bodies) {
                 for (var length = 0; length < body.length; length++) {
                     var what = "a body of " + body.length + " bytes cut to " + length;
@@ -259,6 +283,8 @@ class GzipBodiesTest {
             }
             return null;
         });
+        // anything but a refusal ends the loop above, and would escape the consumer thread
+        assertThat(thrown).as("what ended the loop, besides a refusal").isNull();
         assertThat(wrong).isEmpty();
     }
 
