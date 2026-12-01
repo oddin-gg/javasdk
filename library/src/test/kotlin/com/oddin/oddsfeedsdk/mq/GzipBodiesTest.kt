@@ -245,6 +245,35 @@ class GzipBodiesTest {
     }
 
     @Test
+    fun aBodyWhoseHeaderHasOnlyAnExtraFieldAndIsCutInsideItIsRefusedAsEndedEarly() {
+        val extra = ByteArray(40) { it.toByte() }
+        val whole = withHeader(0x04, 0, extra, null, null)
+        val fieldEnd = 10 + 2 + extra.size
+
+        // from the field's length on, up to its last byte and its end: no later field gives the same refusal
+        for (length in 10 until fieldEnd + 1) {
+            assertEquals("cut to $length", broken + "it ends early", refusedWithin(whole.copyOf(length)).message)
+        }
+    }
+
+    @Test
+    fun aBodyWithTheFirstMagicByteAndAnotherSecondOneIsNotGzip() {
+        val whole = gzip(alive)
+        for (second in intArrayOf(0x00, 0x8a, 0x8c, 0xff)) {
+            val body = whole.copyOf()
+            body[1] = second.toByte()
+
+            assertEquals("second byte $second", broken + "it is not gzip", refused(body, 1 shl 20).message)
+        }
+        for (first in intArrayOf(0x00, 0x1e, 0x20)) {
+            val body = whole.copyOf()
+            body[0] = first.toByte()
+
+            assertEquals("first byte $first", broken + "it is not gzip", refused(body, 1 shl 20).message)
+        }
+    }
+
+    @Test
     fun aCompleteHeaderWithoutDeflateDataIsRefusedAsEndedEarly() {
         val headerOnly = gzip(alive).copyOf(10)
         var withFields = withHeader(0x1E, 0, ByteArray(3), "a\u0000".toByteArray(), "c\u0000".toByteArray())
