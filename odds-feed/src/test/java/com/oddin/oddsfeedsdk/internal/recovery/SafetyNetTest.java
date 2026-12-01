@@ -3121,16 +3121,62 @@ class SafetyNetTest {
     }
 
     @Test
-    void aProducerWhoseFirstRecoveryHasNotCompletedStaysDown() {
+    void aProducerWhoseFirstRecoveryHasNotCompletedStaysDownWhenItsLastGapGoesWithAClosedSession() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        // down for a lost channel, before any recovery was done; its session closes while it is disabled
+        feed.machine.channelLost(1);
+        feed.producers.setProducerState(PRE, false);
+        feed.close(1);
+        feed.producers.setProducerState(PRE, true);
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(feed.machine.inFlightRecovery(PRE)).isZero();
+        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
+        assertThat(feed.statuses(PRE)).extracting(ProducerStatusChange::down).containsOnly(true);
+    }
+
+    @Test
+    void aProducerThatNeverStartedItsFirstRecoveryStaysDownWhenItsOnlySessionClosedWhileItWasDisabled() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.producers.setProducerState(PRE, false);
+        feed.close(1);
+        feed.producers.setProducerState(PRE, true);
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
+        assertThat(feed.statuses(PRE)).isEmpty();
+    }
+
+    @Test
+    void aProducerWhoseFirstRecoveryCompletedWhileItWasDisabledIsBroughtUpOnceItIsEnabledAgain() {
         Harness feed = new Harness();
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.alive(PRE);
-        feed.refuse(feed.lastSnapshot(PRE));
+        Outbox.Call.Snapshot first = feed.lastSnapshot(PRE);
+        feed.accept(first);
+        feed.producers.setProducerState(PRE, false);
+        // the dispatcher took the marker while the producer was enabled; the actor handles it after
+        feed.machine.snapshotComplete(1, PRE, first.requestId());
+        assertThat(feed.counters.completed()).isEqualTo(1);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(PRE))
+                .as("disabled: nothing is told")
+                .isTrue();
+
+        feed.producers.setProducerState(PRE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+        var up = requireNonNull(feed.lastStatus(PRE));
+        assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
         for (int second = 0; second < 3; second++) {
             feed.advance(Duration.ofSeconds(1));
         }
-        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
+        assertThat(feed.statuses(PRE)).as("reported once").hasSize(1);
     }
 
     @Test
