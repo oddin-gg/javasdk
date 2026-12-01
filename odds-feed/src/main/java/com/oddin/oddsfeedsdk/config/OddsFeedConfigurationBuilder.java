@@ -198,7 +198,11 @@ public final class OddsFeedConfigurationBuilder {
      *
      * <p>A session holds at most this many messages, so its memory is at most this times the
      * {@linkplain #setMaxMessageSize maximum message size}, and one oversized body more while the
-     * AMQP client reads it. A queue length limit the broker's operator sets must be above this
+     * AMQP client reads it. Each gzip body being decoded, on a consumer thread of the connection,
+     * holds up to twice the maximum message size more for the moment it takes: the buffer it grows
+     * and the copy it is trimmed to.
+     *
+     * <p>A queue length limit the broker's operator sets must be above this
      * prefetch: the broker otherwise drops the oldest ready messages, which nothing in the SDK sees.
      *
      * @throws IllegalArgumentException unless it is 1 to 10 000; the broker reads 0 as unlimited
