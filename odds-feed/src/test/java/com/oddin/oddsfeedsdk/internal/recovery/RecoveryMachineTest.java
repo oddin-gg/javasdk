@@ -2984,6 +2984,83 @@ class RecoveryMachineTest {
         assertThat(feed.events).containsExactly("event recovery " + call.requestId() + " of " + MATCH + " completed");
     }
 
+    @Test
+    void theMarkerOfASessionAnEventRecoveryNoLongerAwaitsPutsOffItsDeadlineFromWhenItCame()
+            throws ExecutionException, InterruptedException {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        var call = feed.calls.getLast();
+        feed.producers.setProducerState(LIVE, false);
+        // the API has not answered; session 2's dispatcher discards the snapshot and tells its marker later
+        feed.advance(Duration.ofMinutes(3));
+        feed.machine.recoveryDiscarded(2, LIVE, call.requestId());
+        feed.machine.snapshotComplete(2, LIVE, call.requestId());
+        assertThat(done(reply)).isEqualTo(call.requestId());
+
+        // past five minutes from the request, with nothing of session 1's since
+        feed.advance(Duration.ofMinutes(2).plusSeconds(1));
+        assertThat(statusOf(call).state())
+                .as("five minutes count from the marker, not from the request")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+        feed.advance(feed.settings.snapshotCompleteTimeout().minusMinutes(2).minusSeconds(1));
+        assertThat(feed.counters.eventExpired())
+                .as("five minutes after the marker")
+                .isZero();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.counters.eventExpired()).isEqualTo(1);
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.TIMED_OUT);
+    }
+
+    // ---- a discard that comes after the markers of the sessions that remain
+
+    @Test
+    void aDiscardOfTheLastAwaitedSessionAfterTheOthersMarkerCompletesTheRecoveryAtOnce() {
+        Outbox.Call.Snapshot first = liveFirstRecoveryInFlight(1, 2);
+        long before = feed.machine.checkpoint(2, LIVE);
+        feed.machine.snapshotComplete(1, LIVE, first.requestId());
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("session 2 is still awaited")
+                .isEqualTo(first.requestId());
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(2, LIVE, first.requestId());
+
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("ended by the discard")
+                .isZero();
+        assertThat(feed.counters.completed()).as("session 1 received it").isEqualTo(1);
+        assertThat(feed.counters.abandoned()).isZero();
+        assertThat(feed.machine.checkpoint(1, LIVE)).isGreaterThan(before);
+        assertThat(feed.machine.checkpoint(2, LIVE)).isEqualTo(before);
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.counters.timedOut()).isZero();
+        assertThat(feed.snapshots(LIVE)).as("session 2's gap asks again").hasSize(2);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+    }
+
+    @Test
+    void anEventRecoveryWhoseLastAwaitedSessionDiscardsAfterTheOthersMarkerCompletesAtOnce() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        assertThat(feed.recoverEvent(LIVE)).isNotDone();
+        var call = feed.calls.getLast();
+        feed.accept(call);
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+        assertThat(statusOf(call).state())
+                .as("session 2 is still awaited")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(2, LIVE, call.requestId());
+
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+        assertThat(feed.events).containsExactly("event recovery " + call.requestId() + " of " + MATCH + " completed");
+        feed.machine.snapshotComplete(2, LIVE, call.requestId());
+        assertThat(feed.events).as("reported once").hasSize(1);
+    }
+
     // ---- a discard told again
 
     @Test
