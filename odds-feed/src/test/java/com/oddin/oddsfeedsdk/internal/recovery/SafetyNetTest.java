@@ -1536,6 +1536,8 @@ class SafetyNetTest {
         feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
         feed.start();
         feed.bothUp(1);
+        // session 2 takes alives sent after the first recoveries completed: it has taken what they sent
+        feed.runWithAlives(Duration.ofSeconds(30));
         int before = feed.calls.size();
         stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
         Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
@@ -1586,6 +1588,42 @@ class SafetyNetTest {
         feed.machine.snapshotComplete(1, PRE, pre.requestId());
         feed.machine.snapshotComplete(1, LIVE, live.requestId());
         assertThat(feed.counters.failed()).isZero();
+    }
+
+    @Test
+    void aLowPrioritySessionsResetAfterTheHighPriorityMarkerCompletedARecoveryAsksFromWhereThatRecoveryBegan() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        // session 2 takes alives sent after the first recoveries completed: it has taken what they sent
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.live(2, LIVE, Duration.ZERO);
+        feed.unsubscribed(LIVE);
+        Outbox.Call.Snapshot recovered = feed.lastSnapshot(LIVE);
+        feed.complete(recovered, 1);
+        assertThat(Instant.ofEpochMilli(feed.machine.checkpoint(2, LIVE)))
+                .as("a live message took session 2's checkpoint past where the recovery began")
+                .isAfter(recovered.after());
+
+        // session 2 lags, with the recovery's payload still in its queue, and is reset
+        int before = feed.calls.size();
+        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        assertThat(live.after()).isEqualTo(Instant.ofEpochMilli(feed.machine.checkpoint(2, LIVE)));
+        feed.accept(pre);
+        feed.accept(live);
+        assertThat(feed.resets).containsExactly(2);
+        feed.resetDone();
+
+        assertThat(feed.lastSnapshot(LIVE).requestId()).isNotEqualTo(live.requestId());
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("the reset dropped what the completed recovery sent from where it began")
+                .isEqualTo(recovered.after());
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
     }
 
     @Test
@@ -2947,6 +2985,8 @@ class SafetyNetTest {
         feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
         feed.start();
         feed.bothUp(1);
+        // session 2 takes alives sent after the first recoveries completed: it has taken what they sent
+        feed.runWithAlives(Duration.ofSeconds(30));
         feed.live(2, PRE, Duration.ZERO);
         feed.live(2, LIVE, Duration.ZERO);
         feed.clock.advance(Duration.ofSeconds(5));

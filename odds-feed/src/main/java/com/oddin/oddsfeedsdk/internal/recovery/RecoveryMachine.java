@@ -39,7 +39,9 @@ import org.slf4j.LoggerFactory;
  * starts. A session's queue loses what it held when the connection or its channel goes, when the
  * safety net resets it, and has nothing from before it opened: those gaps start at the session's
  * checkpoint, the running maximum of the timestamps of the live messages and subscribed alives it
- * has finished, or the time of the request whose snapshot complete it has seen. A producer that
+ * has finished, or the time of the request whose snapshot complete it has seen; for a session that
+ * does not see a recovery's snapshot complete, at the start of that recovery while its queue may still
+ * hold what the recovery sent, which a live message taken since says nothing of. A producer that
  * stops sending - an alive that says the feed is unsubscribed, or no alive for too long - leaves a
  * gap in every session from its last subscribed alive, which says everything before it was sent;
  * the queues still hold whatever they had. A recovery starts from the oldest open gap. Snapshot messages never move a checkpoint, and a gap keeps its start until a
@@ -404,7 +406,8 @@ final class RecoveryMachine {
 
     /**
      * The connection is gone, and every queue with what it held: each session misses everything
-     * after its checkpoint, and the recoveries in flight lose their snapshots.
+     * after its checkpoint, or after where a recovery began it may still have held, and the
+     * recoveries in flight lose their snapshots.
      */
     void connectionDown() {
         connected = false;
@@ -416,8 +419,9 @@ final class RecoveryMachine {
         }
         for (SessionState session : sessions.values()) {
             session.pending = null;
-            for (Lane lane : session.lanes.values()) {
-                lane.gap = openGap(lane.gap, lane.checkpoint, false);
+            for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
+                Lane lane = entry.getValue();
+                lane.gap = openGap(lane.gap, lostFrom(track(entry.getKey()), session, lane), false);
                 lane.above = false;
             }
         }
@@ -565,19 +569,46 @@ final class RecoveryMachine {
     }
 
     /**
-     * The session's queue lost what it held: it misses everything after its checkpoints, and a
-     * recovery or event recovery that waited for its snapshot complete will not see it.
+     * The session's queue lost what it held: it misses everything after its checkpoints, or after
+     * where a recovery began whose messages it may still have held, and a recovery or event recovery
+     * that waited for its snapshot complete will not see it.
      */
     private void queueLost(SessionState session, StatusCause cause, long mono, long askedUpTo) {
         for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
             Lane lane = entry.getValue();
-            lane.gap = openGap(lane.gap, lane.checkpoint, false);
+            lane.gap = openGap(lane.gap, lostFrom(track(entry.getKey()), session, lane), false);
             lane.above = false;
         }
         for (Long producerId : session.lanes.keySet()) {
             markDown(track(producerId), cause);
         }
         notSeen(session, mono, askedUpTo);
+    }
+
+    /**
+     * Where a lane's gap starts when its session's queue lost what it held: at its checkpoint, or
+     * earlier where a recovery began whose messages the queue may still have held. A session takes
+     * everything a recovery sent before the recovery's snapshot complete, so one that saw it, or that
+     * the recovery in flight waits for, needs nothing more: the recovery in flight is given up for it,
+     * and the gaps it covers stay open. A session that sees no snapshot complete - the low priority one
+     * next to a high priority one, or one opened after the recovery was asked for - may hold what the
+     * recovery in flight has sent so far, and what a completed one sent until it has taken something
+     * the producer sent after: see {@link Lane#owed}. What it held of them goes with the queue, so its
+     * gap goes back to where they began, a lost connection's and a reset's as a lost channel's; a later
+     * live message it took moved its checkpoint past that start, and says nothing of them. Once its
+     * checkpoint has passed what the last of them owes, a loss starts at the checkpoint again.
+     */
+    private long lostFrom(Track track, SessionState session, Lane lane) {
+        long from = lane.checkpoint;
+        Owed owed = lane.owed;
+        if (owed != null && lane.checkpoint < owed.until()) {
+            from = Math.min(from, owed.from());
+        }
+        Active active = track.active;
+        if (active != null && !active.awaited.contains(session.info.id())) {
+            from = Math.min(from, recoveryStart(track, active));
+        }
+        return from;
     }
 
     /**
@@ -1671,9 +1702,10 @@ final class RecoveryMachine {
         }
         // sessions that take no snapshot completes may yet discard its payload: where it began is kept. A session
         // taken out of it, or one that takes no snapshot completes, may still take what it sent, ahead of a later one
-        remember(
-                track.finished,
-                new Finished(active.requestId, active.seq, recoveryStart(track, active), active.discarded));
+        long start = recoveryStart(track, active);
+        remember(track.finished, new Finished(active.requestId, active.seq, start, active.discarded));
+        // what the producer sends from then on queues behind what the recovery sent: see Lane.owed
+        long until = producerNow(track) + settings.maxInactivity().toMillis();
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
@@ -1687,6 +1719,14 @@ final class RecoveryMachine {
             if (lane != null && active.seen.contains(session.info.id())) {
                 // the snapshot is as of the request, and what came after was in the queue before it
                 lane.checkpoint = Math.max(lane.checkpoint, active.requestedAt);
+                // and so was everything an earlier recovery sent
+                lane.owed = null;
+            } else if (lane != null) {
+                Owed owed = lane.owed;
+                // what the session has taken of earlier ones is owed no more
+                lane.owed = owed == null || lane.checkpoint >= owed.until()
+                        ? new Owed(start, until)
+                        : new Owed(Math.min(owed.from(), start), Math.max(owed.until(), until));
             }
         }
         // the API took the request, and a snapshot complete came: that says nothing against the next one
@@ -2896,6 +2936,17 @@ final class RecoveryMachine {
 
         @Nullable
         Gap gap;
+        /**
+         * What the recoveries that completed without the session's snapshot complete sent, which its queue
+         * may still hold: from where the earliest of them began, until the session has taken something the
+         * producer sent after the last of them completed, which queues behind all they sent. That is a
+         * checkpoint past the producer's now at the completion, read by the offset of its last alive, which
+         * counts the alive's delivery: the snapshot complete can have been sent that much later. The maximum
+         * inactivity is the margin for it, a margin and no proof: an alive channel whose delivery grows by more
+         * than that at once leaves the producer silent for the machine first. Null for nothing owed.
+         */
+        @Nullable
+        Owed owed;
         /** The last sample's age, or {@link #UNKNOWN_AGE}. */
         long age = UNKNOWN_AGE;
         /** When the session last took a message or an alive of the producer, monotonic; 0 before the first. */
@@ -3048,6 +3099,9 @@ final class RecoveryMachine {
      * did not wait for that discarded them, which a discard told again tells nothing new.
      */
     private record Finished(long requestId, long seq, long from, Set<Integer> discarded) {}
+
+    /** What a lane may still hold of completed recoveries: see {@link Lane#owed}. */
+    private record Owed(long from, long until) {}
 
     /** An event recovery waiting for a session's reset to be done. */
     private record DeferredEvent(

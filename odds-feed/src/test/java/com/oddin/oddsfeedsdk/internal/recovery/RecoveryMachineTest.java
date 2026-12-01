@@ -2877,6 +2877,250 @@ class RecoveryMachineTest {
         assertThat(causeAtRequest).containsExactly(StatusCause.RECOVERY_DISCARDED);
     }
 
+    // ---- a lost queue of a session that takes no snapshot completes goes back to where a recovery began
+
+    /**
+     * A high priority session 1 and a low priority session 2, both up; session 2 has taken a live message after
+     * live's last subscribed alive, then live says unsubscribed: its recovery starts at that alive, before session
+     * 2's checkpoint, and is accepted.
+     */
+    private static Harness splitFeedRecoveringLivesOwnGap() {
+        var split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        // session 2 takes alives sent after the first recoveries completed: it has taken what they sent
+        split.runWithAlives(Duration.ofSeconds(40));
+        split.clock.advance(Duration.ofSeconds(5));
+        split.live(2, LIVE, Duration.ZERO);
+        split.unsubscribed(LIVE);
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.accept(recovery);
+        assertThat(Instant.ofEpochMilli(split.machine.checkpoint(2, LIVE)))
+                .as("session 2's checkpoint is past where the recovery began")
+                .isAfter(recovery.after());
+        return split;
+    }
+
+    @Test
+    void aLowPrioritySessionThatLosesItsQueueAfterTheHighPriorityMarkerCompletedTheRecoveryAsksFromItsStart() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+
+        // the recovery's payload was still in session 2's queue
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.snapshots(LIVE)).hasSize(3);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("session 2 lost what the recovery sent from the producer's gap on")
+                .isEqualTo(recovery.after());
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CHANNEL_LOST);
+        split.complete(split.lastSnapshot(LIVE), 1);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(split.snapshots(LIVE)).hasSize(3);
+    }
+
+    @Test
+    void aLowPrioritySessionThatLosesItsQueueWhileTheRecoveryIsInFlightAsksFromItsStartOnceItCompletes() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        assertThat(split.machine.inFlightRecovery(LIVE))
+                .as("it does not wait for session 2")
+                .isEqualTo(recovery.requestId());
+
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        assertThat(split.lastSnapshot(LIVE).requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("session 2 lost what the recovery sent from the producer's gap on")
+                .isEqualTo(recovery.after());
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        split.complete(split.lastSnapshot(LIVE), 1);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aLostConnectionAfterTheHighPriorityMarkerCompletedTheRecoveryAsksFromItsStart() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        split.machine.connectionDown();
+        split.machine.connectionUp();
+
+        assertThat(split.snapshots(LIVE)).hasSize(3);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("session 2's queue went with what the recovery sent")
+                .isEqualTo(recovery.after());
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+    }
+
+    @Test
+    void aLoneLowPrioritySessionThatLosesItsQueueAfterTheRecoveryCompletedOnItsAcceptanceAsksFromItsStart() {
+        var lone = new Harness();
+        lone.open(new SessionInfo(1, MessageInterest.LOW_PRIORITY_ONLY, false));
+        lone.start();
+        lone.alive(PRE);
+        lone.alive(LIVE);
+        lone.accept(lone.lastSnapshot(PRE));
+        lone.accept(lone.lastSnapshot(LIVE));
+        lone.runWithAlives(Duration.ofSeconds(40));
+        lone.clock.advance(Duration.ofSeconds(5));
+        lone.live(1, LIVE, Duration.ZERO);
+        lone.unsubscribed(LIVE);
+        Outbox.Call.Snapshot recovery = lone.lastSnapshot(LIVE);
+        lone.accept(recovery);
+        assertThat(lone.producers.isProducerDown(LIVE))
+                .as("no session takes its snapshot complete: completed on the acceptance")
+                .isFalse();
+
+        lone.machine.channelLost(1);
+        lone.machine.channelReopened(1);
+
+        assertThat(lone.lastSnapshot(LIVE).requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(lone.lastSnapshot(LIVE).after()).isEqualTo(recovery.after());
+    }
+
+    @Test
+    void aHighPrioritySessionThatLosesItsQueueAfterItsMarkerAsksFromItsCheckpointAsBefore() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        long checkpoint = split.machine.checkpoint(1, LIVE);
+        assertThat(Instant.ofEpochMilli(checkpoint))
+                .as("its marker moved it to the request")
+                .isAfter(recovery.after());
+
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+
+        assertThat(split.snapshots(LIVE)).hasSize(3);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("it took everything the recovery sent before its marker")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    @Test
+    void aSessionThatSawTheMarkerOfALaterRecoveryHasTakenWhatAnEarlierOneSentWithoutItsMarker() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        // a high priority session opened while the recovery is in flight: the recovery does not wait for it
+        split.open(3, MessageInterest.HI_PRIORITY_ONLY);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        Outbox.Call.Snapshot next = split.lastSnapshot(LIVE);
+        assertThat(next.requestId()).as("asked for the session opened").isNotEqualTo(recovery.requestId());
+        split.complete(next, 1, 3);
+        long checkpoint = split.machine.checkpoint(3, LIVE);
+        assertThat(Instant.ofEpochMilli(checkpoint)).isAfter(recovery.after());
+
+        split.machine.channelLost(3);
+        split.machine.channelReopened(3);
+
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("what the first sent queued ahead of the marker it saw")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    @Test
+    void aSingleSessionThatLosesItsQueueAfterItsMarkerAsksFromItsCheckpointAsBefore() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.unsubscribed(LIVE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
+        feed.complete(recovery, 1);
+        long checkpoint = feed.machine.checkpoint(1, LIVE);
+
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .isEqualTo(Instant.ofEpochMilli(checkpoint))
+                .isAfter(recovery.after());
+    }
+
+    @Test
+    void aLowPrioritySessionThatTookWhatTheProducerSentAfterTheRecoveryAsksFromItsCheckpointOnly() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        // alives in every session's queue, the last past the completion by more than the maximum inactivity
+        split.runWithAlives(Duration.ofSeconds(40));
+        long checkpoint = split.machine.checkpoint(2, LIVE);
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("what queued behind the recovery's payload is taken: the payload was too")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    @Test
+    void aSecondLossAfterTheLowPrioritySessionTookTheRepeatAsksOnlyFromItsCheckpoint() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        Outbox.Call.Snapshot repeat = split.lastSnapshot(LIVE);
+        assertThat(repeat.after()).isEqualTo(recovery.after());
+        split.complete(repeat, 1);
+        split.runWithAlives(Duration.ofSeconds(40));
+        long checkpoint = split.machine.checkpoint(2, LIVE);
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.snapshots(LIVE)).hasSize(4);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("neither the recovery nor its repeat is asked for again")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    @Test
+    void aLowPrioritySessionThatLosesItsQueueAfterMoreThanEightCompletedRecoveriesAsksFromTheFirstsStart() {
+        var split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        split.runWithAlives(Duration.ofSeconds(40));
+        split.clock.advance(Duration.ofSeconds(5));
+        split.live(2, LIVE, Duration.ZERO);
+        var recoveries = new ArrayList<Outbox.Call.Snapshot>();
+        for (int i = 0; i < 10; i++) {
+            split.clock.advance(Duration.ofSeconds(1));
+            if (i > 0) {
+                // the next gap starts here, after session 2's checkpoint
+                split.alive(LIVE);
+            }
+            split.unsubscribed(LIVE);
+            recoveries.add(split.lastSnapshot(LIVE));
+            split.complete(recoveries.getLast(), 1);
+        }
+        assertThat(recoveries).extracting(Outbox.Call.Snapshot::requestId).doesNotHaveDuplicates();
+        assertThat(recoveries.getLast().after())
+                .as("the last began after session 2's checkpoint")
+                .isAfter(Instant.ofEpochMilli(split.machine.checkpoint(2, LIVE)));
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("the first's start is kept past the eight completed recoveries remembered")
+                .isEqualTo(recoveries.getFirst().after());
+    }
+
     // ---- what a recovery the sessions discarded still sends, and what still says the API took a request
 
     /** Live's first recovery, accepted, which the only session discarded while live was disabled; live enabled again. */
