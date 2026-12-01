@@ -64,10 +64,10 @@ import org.slf4j.LoggerFactory;
  * producer is down for that gap, with its own cause, and nothing discarded counts as recovered. A
  * session that takes no snapshot completes, which the recovery does not wait for, gets the same gap,
  * even when the recovery completed on the marker of another session already. An event recovery goes
- * on with the sessions that remain, and ends as failed when none does. One that no session that remains
- * saw complete - none took snapshot completes of its producer, as one no session receives, or the last
- * that did closed - ends as failed too, once the API took it: nothing says its snapshot reached the
- * client. A recovery is asked for only while an alive says the producer is there, the transport has
+ * on with the sessions that remain, and ends as failed when none does. One that no session it awaited
+ * saw complete - none took snapshot completes of its producer, as one no session receives, or those
+ * that did closed first - ends as failed too, once the API took it: nothing says its snapshot reached
+ * the client. A recovery is asked for only while an alive says the producer is there, the transport has
  * reported the connection up, and every session that receives the producer has a bound queue. One
  * that fails, or times out - no snapshot complete within {@link
  * RecoverySettings#snapshotCompleteTimeout()} once nothing more of it comes, or within the maximum
@@ -1007,6 +1007,7 @@ final class RecoveryMachine {
             if (event.awaited.contains(id)) {
                 // a session's second snapshot complete is no sign of life for the sessions still awaited
                 boolean first = event.seen.add(id);
+                event.sawComplete = true;
                 if (event.seen.containsAll(event.awaited)) {
                     // its status ends before a caller still waiting hears the API took it
                     awaitsNoMore(event);
@@ -2037,13 +2038,13 @@ final class RecoveryMachine {
 
     /**
      * No session the event recovery awaits is left without its snapshot complete: it ends. It completed
-     * when a session that remains saw the snapshot complete; with none - no session took snapshot
-     * completes of its producer when it was asked for, as a producer no session receives, or the last
-     * one awaited closed before it - nothing says its snapshot reached the client, and it ends as
-     * failed, with no completion reported. The API took it, as the caller hears.
+     * when a session it awaited saw the snapshot complete, also one that closed since; with none - no
+     * session took snapshot completes of its producer when it was asked for, as a producer no session
+     * receives, or the sessions awaited closed before it - nothing says its snapshot reached the client,
+     * and it ends as failed, with no completion reported. The API took it, as the caller hears.
      */
     private void awaitsNoMore(EventRecovery recovery) {
-        if (recovery.seen.isEmpty()) {
+        if (!recovery.sawComplete) {
             notAwaited(recovery);
         } else {
             eventCompleted(recovery);
@@ -3272,6 +3273,8 @@ final class RecoveryMachine {
         final Set<Integer> seen = new HashSet<>();
         /** Whether a session was taken out of it for what it discarded. */
         boolean tookOut;
+        /** Whether a session it awaited has seen its snapshot complete, one that closed since included. */
+        boolean sawComplete;
         /**
          * When the API accepted it, or a session that awaits it last took a message of it, or one
          * queued ahead of it.
