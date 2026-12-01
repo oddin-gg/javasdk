@@ -1081,7 +1081,17 @@ and REST workers post facts to it; it decides and posts work out.
     that is not waiting for an alive after it lost the request (`UNSUBSCRIBED`), a silent one that has sent
     an alive since (`ALIVE_INTERVAL_VIOLATION`), and a failed one whose streak of failures has ended, with
     no cap spent and no cool-down running (`RECOVERY_FAILED`). One that is still unsubscribed, still silent
-    or in its cool-down has a gap or a recovery open anyway, and stays down. A recovery's messages that a session's dispatcher discards because the client has
+    or in its cool-down has a gap or a recovery open anyway, and stays down. A producer the client has
+    disabled and enabled since the last alive the machine read is not brought up at the tick before the
+    machine reads an alive after the enabling: the alives it ignored while the client had it disabled may have
+    said it unsubscribed, and a producer told up on nothing known would be put down by its next alive. The
+    producer manager counts each time a producer is enabled or disabled, an epoch, and the machine keeps the
+    epoch of the last alive it read, so this holds whatever the machine saw meanwhile, a tick or none. If that
+    alive says unsubscribed the producer stays down, and the usual path, a gap and a request, follows. The cost:
+    a healthy producer is up at the tick after its first alive since the enabling, at most about one alive
+    interval plus one tick; a producer never disabled is not affected. A recovery that completes brings
+    the producer up as before, also when the alive that asked for it said unsubscribed: the recovery
+    restores the subscription. A recovery's messages that a session's dispatcher discards because the client has
     the producer disabled are not delivered: a message that carries a request id (of an odds change,
     bet stop, bet settlement, its rollback, bet cancel, its rollback or a fixture change) is told to the
     actor once per request and session, and a `snapshot_complete` always, before the completion

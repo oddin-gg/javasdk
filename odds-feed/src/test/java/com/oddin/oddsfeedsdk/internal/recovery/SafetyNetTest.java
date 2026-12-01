@@ -3029,6 +3029,8 @@ class SafetyNetTest {
                 .isTrue();
 
         feed.producers.setProducerState(LIVE, true);
+        // its first alive since it was enabled: the tick brings it up after that
+        feed.alive(LIVE);
         int told = feed.statuses(LIVE).size();
         int toldPublic = feed.publicStatuses.stream()
                 .filter(change -> change.producerId() == LIVE)
@@ -3068,6 +3070,8 @@ class SafetyNetTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CHANNEL_LOST);
 
         feed.producers.setProducerState(LIVE, true);
+        // its first alive since it was enabled: the tick brings it up after that
+        feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
@@ -3089,6 +3093,8 @@ class SafetyNetTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CONNECTION_LOST);
 
         feed.producers.setProducerState(LIVE, true);
+        // its first alive since it was enabled: the tick brings it up after that
+        feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
@@ -3110,10 +3116,161 @@ class SafetyNetTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SESSION_OPENED);
 
         feed.producers.setProducerState(LIVE, true);
+        // its first alive since it was enabled: the tick brings it up after that
+        feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
         assertThat(feed.snapshots(LIVE)).as("no recovery of its own was needed").hasSize(2);
+    }
+
+    // ---- the tick brings an enabled producer up only after an alive since the client enabled it
+
+    /**
+     * Live down for a lost channel, its recovery in flight and accepted, and disabled; the tick has seen it
+     * disabled, and the recovery completes meanwhile.
+     */
+    private Harness liveDisabledWhileItsRecoveryOfALostChannelCompletes() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        feed.accept(live);
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.snapshotComplete(1, LIVE, live.requestId());
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("disabled: nothing is told")
+                .isTrue();
+        return feed;
+    }
+
+    @Test
+    void aProducerEnabledAgainIsUpAtTheTickAfterItsFirstAliveSinceAndNotBefore() {
+        Harness feed = liveDisabledWhileItsRecoveryOfALostChannelCompletes();
+        feed.producers.setProducerState(LIVE, true);
+        int told = feed.statuses(LIVE).size();
+        for (int second = 0; second < 5; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("no alive since it was enabled: nothing is known of it")
+                .isTrue();
+        assertThat(feed.statuses(LIVE)).hasSize(told);
+
+        feed.alive(LIVE);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("the alive alone tells nothing: the tick does")
+                .isTrue();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        var up = requireNonNull(feed.lastStatus(LIVE));
+        assertThat(up.cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+        assertThat(feed.statuses(LIVE)).as("told once").hasSize(told + 1);
+    }
+
+    @Test
+    void anAliveThatCameWhileTheProducerWasDisabledIsNotTheAliveItWaitsFor() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        feed.accept(live);
+        // no tick sees it disabled; its alive does, and the machine ignores it
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.snapshotComplete(1, LIVE, live.requestId());
+        feed.alive(LIVE);
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        feed.alive(LIVE);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aProducerWhoseAlivesSaidUnsubscribedWhileItWasDisabledIsNotBroughtUpAtTheTickWhenItIsEnabledAgain() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+        feed.accept(feed.lastSnapshot(PRE));
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.UNSUBSCRIBED);
+        // the recovery completes while the client has the producer disabled, and the producer says unsubscribed
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.snapshotComplete(1, PRE, feed.lastSnapshot(PRE).requestId());
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+        feed.advance(Duration.ofSeconds(1));
+        int told = feed.statuses(PRE).size();
+        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
+
+        feed.producers.setProducerState(PRE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(PRE))
+                .as("down at the first tick: nothing is known since it was enabled")
+                .isTrue();
+        feed.unsubscribed(PRE);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(PRE))
+                .as("down at its next alive")
+                .isTrue();
+        assertThat(feed.statuses(PRE)).as("never told up").hasSize(told);
+    }
+
+    @Test
+    void aProducerDisabledAndEnabledAgainBetweenTwoTicksIsNotBroughtUpOnTheAliveFromBeforeItWasDisabled() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        feed.accept(live);
+        // nothing sees it disabled but the completion that was queued earlier, which tells nothing for it
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.snapshotComplete(1, LIVE, live.requestId());
+        feed.producers.setProducerState(LIVE, true);
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        int told = feed.statuses(LIVE).size();
+        for (int second = 1; second <= 8; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            assertThat(feed.statuses(LIVE))
+                    .as("told after the tick of second %s: no alive read since it was enabled", second)
+                    .hasSize(told);
+            assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        }
+        feed.alive(LIVE);
+        assertThat(feed.statuses(LIVE)).as("the alive alone tells nothing").hasSize(told);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(feed.statuses(LIVE)).hasSize(told + 1);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aRecoveryThatCompletesAfterAnUnsubscribedAliveAskedForItStillBringsTheProducerUp() {
+        // as before: the recovery itself restores the subscription, so what its alive said no longer stands
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.unsubscribed(PRE);
+        assertThat(feed.snapshots(PRE))
+                .as("asked for on the unsubscribed alive")
+                .hasSize(1);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aRecoveryAskedForOnTheUnsubscribedAliveOfAnUpProducerStillBringsItUpWhenItCompletes() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.UNSUBSCRIBED);
+        assertThat(feed.snapshots(PRE)).as("one more request").hasSize(2);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
     }
 
     // ---- a producer down for a cause with its own way back, whose recovery completed while it was disabled
@@ -3363,6 +3520,8 @@ class SafetyNetTest {
                 .isTrue();
 
         feed.producers.setProducerState(PRE, true);
+        // its first alive since it was enabled: the tick brings it up after that
+        feed.alive(PRE);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(PRE)).isFalse();
         var up = requireNonNull(feed.lastStatus(PRE));
@@ -3398,6 +3557,8 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
 
         feed.producers.setProducerState(LIVE, true);
+        // its first alive since it was enabled: the tick brings it up after that
+        feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);

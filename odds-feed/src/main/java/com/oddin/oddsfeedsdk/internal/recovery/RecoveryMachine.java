@@ -623,6 +623,8 @@ final class RecoveryMachine {
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
         Track track = known(producerId);
+        // taken before the producer's state is read, so an alive never counts in a newer epoch than it was read in
+        long epoch = producers.enableEpoch(producerId);
         if (track == null || !enabled(track)) {
             return;
         }
@@ -633,6 +635,7 @@ final class RecoveryMachine {
         long mono = mono();
         // the alive after the one that gave a recovery up: it may be asked for again
         track.awaitsAlive = false;
+        track.aliveEpoch = epoch;
         if (track.lastAliveAt == 0 || received.mono() - track.lastAliveAt > 2 * track.aliveInterval) {
             // the offset was stale, or there was none: a window of stale samples from before does not count it
             track.offsetFreshAt = received.mono();
@@ -2526,11 +2529,15 @@ final class RecoveryMachine {
      * delay, which lifts in {@link #checkDelay}, and for three the condition that put the producer down
      * must have ended as well: an unsubscribed producer is not waiting for an alive after it lost the
      * request, a silent one has sent an alive since, and a failed one has no streak of failures left,
-     * with its cap spent and its cool-down running.
+     * with its cap spent and its cool-down running. A producer the client has disabled and enabled since the last
+     * alive the machine read waits for the first alive it reads after that, whether or not anything saw it disabled:
+     * the alives it ignored meanwhile may have said it unsubscribed, and a producer told up on nothing known would be
+     * put down by its next alive. A producer never disabled has the epoch it started with, so the rule does not touch it.
      */
     private void upIfNothingKeepsItDown(Track track) {
         if (track.down
                 && !closing
+                && track.aliveEpoch == producers.enableEpoch(track.id)
                 && switch (track.cause) {
                     case UNSUBSCRIBED -> !track.awaitsAlive;
                     case ALIVE_INTERVAL_VIOLATION -> !track.inactive;
@@ -2808,6 +2815,12 @@ final class RecoveryMachine {
         Active active;
         /** Whether the tick has seen the producer disabled since it was last enabled. */
         boolean disabledNoticed;
+        /**
+         * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read: an alive read while
+         * the producer was disabled is ignored, so it is not one. The tick brings the producer up only when this is the
+         * epoch it has now, so an alive from before the client disabled it says nothing of it.
+         */
+        long aliveEpoch;
         /** The request id of its latest recovery, in flight or ended; 0 before the first. */
         long lastRequestId;
         /**

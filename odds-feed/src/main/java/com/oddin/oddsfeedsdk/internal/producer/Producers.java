@@ -19,6 +19,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.UnaryOperator;
@@ -43,6 +44,9 @@ public final class Producers implements ProducerManager {
     private static final Logger LOG = LoggerFactory.getLogger(Producers.class);
 
     private final Map<Long, AtomicReference<ProducerState>> producers;
+    /** Raised each time a producer is enabled or disabled; the producers are fixed, so the map is. */
+    private final Map<Long, AtomicLong> enableEpochs;
+
     private final InstantSource clock;
     /** Held by a recovery start's check and write, and by {@link #opened}, so none lands after it. */
     private final ReentrantLock recoveryStarts = new ReentrantLock();
@@ -59,7 +63,9 @@ public final class Producers implements ProducerManager {
     public Producers(RAProducers list, InstantSource clock) {
         this.clock = clock;
         var byId = new LinkedHashMap<Long, AtomicReference<ProducerState>>();
+        var epochs = new LinkedHashMap<Long, AtomicLong>();
         for (RAProducer producer : list.getProducer()) {
+            epochs.put(producer.getId(), new AtomicLong());
             byId.put(
                     producer.getId(),
                     new AtomicReference<>(new ProducerState(
@@ -79,6 +85,7 @@ public final class Producers implements ProducerManager {
                             null)));
         }
         this.producers = Collections.unmodifiableMap(byId);
+        this.enableEpochs = Collections.unmodifiableMap(epochs);
     }
 
     /** An attribute the schema requires; without it the list fails the startup, as whoami does. */
@@ -180,7 +187,23 @@ public final class Producers implements ProducerManager {
 
     @Override
     public void setProducerState(long id, boolean enabled) {
-        update(id, state -> state.withEnabled(enabled));
+        AtomicReference<ProducerState> state = producers.get(id);
+        AtomicLong epoch = enableEpochs.get(id);
+        if (state != null
+                && epoch != null
+                && state.getAndUpdate(current -> current.withEnabled(enabled)).enabled() != enabled) {
+            epoch.incrementAndGet();
+        }
+    }
+
+    /**
+     * How many times the producer has been enabled or disabled, 0 before the first and for a producer the list does
+     * not have. It is raised after the state changes, so a reader that takes it before the state sees an epoch that
+     * is no newer than the state it then reads.
+     */
+    public long enableEpoch(long id) {
+        AtomicLong epoch = enableEpochs.get(id);
+        return epoch == null ? 0 : epoch.get();
     }
 
     /**
