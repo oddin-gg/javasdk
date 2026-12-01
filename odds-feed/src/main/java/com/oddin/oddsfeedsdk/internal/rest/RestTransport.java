@@ -367,15 +367,28 @@ public final class RestTransport implements AutoCloseable {
         };
     }
 
+    /**
+     * The client refuses a header value it cannot send, and quotes the value in its message: with
+     * the access token that is a credential. A token the builder would not have accepted can still
+     * arrive through 0.0.x's public constructor of the configuration, so the refusal says what it
+     * must in words of its own, and the client's exception, which holds the value, is not kept as
+     * the cause. It is no {@link ApiException}: no answer would be different the next time, so the
+     * start must not keep trying until its timeout.
+     */
     private HttpRequest request(String method, URI uri, Deadline deadline) {
-        return HttpRequest.newBuilder(uri)
-                .timeout(atLeastAMillisecond(deadline.remaining()))
-                .header("Accept", "application/xml")
-                .header("X-Access-Token", accessToken)
-                .header("User-Agent", SdkVersion.userAgent())
-                .header("X-Oddin-SDK-Version", SdkVersion.version())
-                .method(method, HttpRequest.BodyPublishers.noBody())
-                .build();
+        try {
+            return HttpRequest.newBuilder(uri)
+                    .timeout(atLeastAMillisecond(deadline.remaining()))
+                    .header("Accept", "application/xml")
+                    .header("X-Access-Token", accessToken)
+                    .header("User-Agent", SdkVersion.userAgent())
+                    .header("X-Oddin-SDK-Version", SdkVersion.version())
+                    .method(method, HttpRequest.BodyPublishers.noBody())
+                    .build();
+        } catch (RuntimeException e) {
+            throw new IllegalArgumentException("the request could not be built, a header value is not valid: "
+                    + "the access token must be visible ASCII characters only");
+        }
     }
 
     private ApiCall report(String method, URI uri, int status, long started, int attempt, @Nullable Exception failure) {
