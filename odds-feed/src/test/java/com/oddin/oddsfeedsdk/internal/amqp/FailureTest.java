@@ -13,9 +13,12 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.ConnectException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** What each failure counts as when reconnecting. */
 class FailureTest {
@@ -83,34 +86,64 @@ class FailureTest {
 
     /**
      * The broker, and the client library with it, put the user in more places than the reply text: in
-     * a message of the exception that wraps it, in a cause, in a suppressed one. What the SDK hands
-     * on is a copy with one message and no cause, so none of them gets through.
+     * a message of the exception that wraps it, in a cause, in a suppressed one, and in the forms of a
+     * quoted string or a URL. What the SDK hands on is a copy with one message and no cause, so no
+     * part of the original, the reason and the connection it refers to included, stays reachable, and
+     * none of those forms gets through.
      */
-    @Test
-    void theTokenInAnyPartOfAFailureIsNotInWhatTheSdkHandsOn() {
-        var token = "dummy-secret-7Qx9.*+[](){}$^|";
-        var close = new AMQP.Connection.Close.Builder()
-                .replyCode(AMQP.NOT_ALLOWED)
-                .replyText("NOT_ALLOWED - access to vhost '/oddinfeed/53' refused for user '" + token + "' (" + token
-                        + ")")
-                .build();
-        var wrapped = new IOException("could not log in as " + token, new IOException(token, new IOException(token)));
-        wrapped.addSuppressed(new IOException("also " + token));
-        var failures = List.<Throwable>of(
-                new AuthenticationFailureException("ACCESS_REFUSED - Login was refused for " + token),
-                new PossibleAuthenticationFailureException(new ShutdownSignalException(false, false, close, null)),
-                new IOException(new ShutdownSignalException(false, false, close, null)),
-                new ShutdownSignalException(false, false, close, null),
-                wrapped,
-                new IOException(null, new IOException(token)),
-                new IllegalStateException(token));
-        for (Throwable failure : failures) {
-            var out = new StringWriter();
-            Failure.redacted(failure, token).printStackTrace(new PrintWriter(out));
-            assertThat(out.toString())
-                    .as("%s as it prints", failure.getClass().getSimpleName())
-                    .doesNotContain(token);
-            assertThat(Failure.describe(failure, token)).doesNotContain(token);
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                TokenForms.PREFIX,
+                TokenForms.PREFIX + ".*+[](){}$^|",
+                TokenForms.PREFIX + "\"\\'",
+                TokenForms.PREFIX + "@+%/:"
+            })
+    void theTokenInAnyFormAndAnyPartOfAFailureIsNotInWhatTheSdkHandsOn(String token) {
+        var forms = TokenForms.of(token);
+        // once with each form alone, and once with all of them
+        var texts = new ArrayList<>(forms);
+        texts.add(String.join(" ", forms));
+        for (String text : texts) {
+            var close = new AMQP.Connection.Close.Builder()
+                    .replyCode(AMQP.NOT_ALLOWED)
+                    .replyText("NOT_ALLOWED - access to vhost '/oddinfeed/53' refused for user '" + text + "' (" + text
+                            + ")")
+                    .build();
+            var channelClose = new AMQP.Channel.Close.Builder()
+                    .replyCode(AMQP.ACCESS_REFUSED)
+                    .replyText("ACCESS_REFUSED - access to queue 'q' refused for user \"" + text + "\"")
+                    .build();
+            var wrapped = new IOException("could not log in as " + text, new IOException(text, new IOException(text)));
+            wrapped.addSuppressed(new IOException("also " + text));
+            var failures = List.<Throwable>of(
+                    new AuthenticationFailureException("ACCESS_REFUSED - Login was refused for " + text),
+                    new PossibleAuthenticationFailureException(new ShutdownSignalException(false, false, close, null)),
+                    new IOException(new ShutdownSignalException(false, false, close, null)),
+                    new ShutdownSignalException(false, false, close, null),
+                    new ShutdownSignalException(false, false, channelClose, null),
+                    new IOException(new ShutdownSignalException(false, false, channelClose, null)),
+                    wrapped,
+                    new IOException(null, new IOException(text)),
+                    new IllegalStateException(text));
+            for (Throwable failure : failures) {
+                var handedOn = Failure.redacted(failure, token);
+                var out = new StringWriter();
+                handedOn.printStackTrace(new PrintWriter(out));
+                var as = failure.getClass().getSimpleName() + " with " + text;
+                assertThat(TokenForms.in(out.toString(), token))
+                        .as("%s, as it prints", as)
+                        .isEmpty();
+                assertThat(TokenForms.in(Failure.describe(failure, token), token))
+                        .as("%s, as it is described", as)
+                        .isEmpty();
+                assertThat(TokenForms.in(Failure.redact(text + " " + failure, token), token))
+                        .as("%s, as a text", as)
+                        .isEmpty();
+                assertThat(TokenForms.reachable(handedOn))
+                        .as("%s: nothing of the original is reachable from what is handed on", as)
+                        .containsExactly(handedOn);
+            }
         }
     }
 

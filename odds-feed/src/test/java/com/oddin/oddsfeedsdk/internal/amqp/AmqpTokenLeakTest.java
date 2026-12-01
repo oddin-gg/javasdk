@@ -10,6 +10,7 @@ import com.oddin.oddsfeedsdk.LogCapture;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.rabbitmq.client.DefaultConsumer;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Duration;
@@ -21,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -57,12 +59,16 @@ class AmqpTokenLeakTest {
     }
 
     /** What the broker quotes is the token as it is, so one with regular expression characters is one too. */
-    private static final String PLAIN = "dummy-secret-7Qx9";
+    private static final String PLAIN = TokenForms.PREFIX;
 
-    private static final String AWKWARD = "dummy-secret-7Qx9.*+[](){}$^|";
+    private static final String AWKWARD = PLAIN + ".*+[](){}$^|";
+    /** Quotes and a backslash, which a string that holds the token escapes. */
+    private static final String QUOTES = PLAIN + "\"\\'";
+    /** What a URL percent-encodes as a user, as a path and as a query value, each in another way. */
+    private static final String URLISH = PLAIN + "@+%/:";
 
     @ParameterizedTest
-    @ValueSource(strings = {PLAIN, AWKWARD})
+    @ValueSource(strings = {PLAIN, AWKWARD, QUOTES, URLISH})
     @Timeout(value = 120, threadMode = SEPARATE_THREAD)
     void aRefusedOpenFailsWithoutTheToken(String token) throws Exception {
         var seen = new Seen(token);
@@ -87,7 +93,7 @@ class AmqpTokenLeakTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {PLAIN, AWKWARD})
+    @ValueSource(strings = {PLAIN, AWKWARD, QUOTES, URLISH})
     @Timeout(value = 120, threadMode = SEPARATE_THREAD)
     void refusalsWhileReconnectingAreToldWithoutTheToken(String token) throws Exception {
         var seen = new Seen(token);
@@ -130,6 +136,48 @@ class AmqpTokenLeakTest {
             seen.logged(logs, library);
         }
         seen.assertNothingTellsTheToken();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {PLAIN, AWKWARD, QUOTES, URLISH})
+    @Timeout(value = 120, threadMode = SEPARATE_THREAD)
+    void aCallbackThatFailsOnALiveConnectionIsLoggedWithoutTheTokenInAnyForm(String token) throws Exception {
+        var seen = new Seen(token);
+        try (var logs = LogCapture.of("com.oddin", Level.DEBUG);
+                var library = LogCapture.of("com.rabbitmq", Level.DEBUG)) {
+            var factory = seen.transport(new Recorded()).factory();
+            try (var connection = factory.newConnection("the leak test");
+                    var channel = connection.createChannel()) {
+                // the client renders the user into the names of its connection and its channel
+                assertThat(TokenForms.in(connection + " " + channel, token))
+                        .as("the client names the connection by the user, in a form this test knows")
+                        .isNotEmpty();
+                var handler = new RedactingExceptionHandler(token);
+                // what a callback's failure says: the user in every form the broker or a proxy renders it
+                var message = new StringBuilder("failed for ");
+                TokenForms.of(token).forEach(form -> message.append(form).append(' '));
+                var failure = new IllegalStateException(message.toString());
+                handler.handleConsumerException(
+                        channel, failure, new DefaultConsumer(channel), "the tag", "handleDelivery");
+                handler.handleChannelRecoveryException(channel, failure);
+                handler.handleUnexpectedConnectionDriverException(connection, failure);
+            }
+            seen.logged(logs, library);
+        }
+        seen.assertNothingTellsTheToken();
+    }
+
+    /** The forms differ for the token that has a user, a path and a query of its own, so the test tells them apart. */
+    @Test
+    void theFormsOfATokenWithReservedCharactersAreSeveral() {
+        assertThat(TokenForms.of(URLISH))
+                .contains(
+                        URLISH,
+                        PLAIN + "%40+%25%2F:",
+                        PLAIN + "@+%25/:",
+                        PLAIN + "%40%2B%25%2F%3A",
+                        PLAIN + "%40%2b%25%2f%3a");
+        assertThat(TokenForms.of(QUOTES)).contains(PLAIN + "\\\"\\\\\\'", PLAIN + "%22%5C%27");
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {
@@ -178,7 +226,7 @@ class AmqpTokenLeakTest {
                         .as(why)
                         .isInstanceOf(InitException.class)
                         .actual();
-                said.add(why + ", the exception as it prints: " + printed(thrown));
+                thrown(why, thrown);
                 said.add(why + ", what the listener was told: " + String.join(" | ", events.told));
                 // the broker lists a connection until it has finished closing it, a moment after the open failed
                 await(() -> feed.openConnections().isEmpty());
@@ -194,7 +242,22 @@ class AmqpTokenLeakTest {
             said.add("reasons: " + String.join(" | ", events.reasons));
             @Nullable Throwable fatal = events.fatalCause;
             if (fatal != null) {
-                said.add("the fatal cause as it prints: " + printed(fatal));
+                thrown("the fatal cause", fatal);
+            }
+        }
+
+        /**
+         * What the SDK threw or handed on, whole: as it prints, each exception reachable from it by
+         * its causes and suppressed ones, and no exception of the client library among them, whose
+         * reason and reference hold the broker's text and the connection.
+         */
+        void thrown(String what, Throwable failure) {
+            said.add(what + ", the exception as it prints: " + printed(failure));
+            for (Throwable reachable : TokenForms.reachable(failure)) {
+                said.add(what + ", " + reachable.getClass().getName() + ": " + reachable);
+                assertThat(reachable.getClass().getName())
+                        .as(what + ": a library exception is still reachable")
+                        .doesNotStartWith("com.rabbitmq");
             }
         }
 
@@ -215,9 +278,9 @@ class AmqpTokenLeakTest {
         void assertNothingTellsTheToken() {
             var soft = new SoftAssertions();
             for (String what : said) {
-                soft.assertThat(what)
-                        .as(what.substring(0, Math.min(what.length(), 60)))
-                        .doesNotContain(token);
+                soft.assertThat(TokenForms.in(what, token))
+                        .as("the forms of the token in: " + what.substring(0, Math.min(what.length(), 80)))
+                        .isEmpty();
             }
             soft.assertThat(said).as("something was seen").isNotEmpty();
             soft.assertAll();

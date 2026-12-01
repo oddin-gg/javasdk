@@ -5,7 +5,12 @@ import com.rabbitmq.client.AuthenticationFailureException;
 import com.rabbitmq.client.ShutdownSignalException;
 import java.io.IOException;
 import java.io.Serial;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
+import java.util.TreeSet;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -25,6 +30,9 @@ enum Failure {
 
     /** What the access token reads as in anything the SDK says: the broker quotes it as the user. */
     static final String TOKEN = "<access token>";
+
+    /** What a user of a URL may hold besides unreserved characters. */
+    private static final String USER = "!$&'()*+,;=:";
 
     /**
      * The kind of {@code failure}, from its cause chain. The client's "possible authentication
@@ -80,8 +88,71 @@ enum Failure {
         return copy;
     }
 
+    /**
+     * {@code text} without the token, in the forms a quoting broker, a proxy or the client library
+     * can render it in: as it is, backslash-escaped for a string, and percent-encoded as a user, a
+     * path or a query value, in either case of the hex digits.
+     */
     static String redact(String text, String token) {
-        return token.isEmpty() ? text : text.replace(token, TOKEN);
+        if (token.isEmpty()) {
+            return text;
+        }
+        String redacted = text;
+        // the longest first, so that a form that holds a shorter one is not left in pieces
+        for (String form : forms(token)) {
+            redacted = redacted.replace(form, TOKEN);
+        }
+        return redacted;
+    }
+
+    /** The token, and what it reads as when escaped or percent-encoded, longest first. */
+    private static List<String> forms(String token) {
+        var forms = new TreeSet<String>(
+                Comparator.comparingInt(String::length).reversed().thenComparing(Comparator.naturalOrder()));
+        // as a quoted string shows it, and as one that quotes a string with it in shows it
+        for (String text : List.of(token, escaped(token), escaped(escaped(token)))) {
+            forms.add(text);
+            forms.add(URLEncoder.encode(text, StandardCharsets.UTF_8));
+            // each part of a URL leaves another set of its reserved characters bare: the user, a path
+            // segment, a path, and everything a URL is made of
+            for (String bare : List.of("", USER, USER + "@", USER + "@/", USER + "@/?#[]")) {
+                forms.add(percentEncoded(text, bare));
+            }
+        }
+        for (String form : List.copyOf(forms)) {
+            forms.add(lowerHex(form));
+        }
+        forms.remove("");
+        return List.copyOf(forms);
+    }
+
+    private static String escaped(String text) {
+        return text.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "\\'");
+    }
+
+    /** Every byte but an unreserved character and those of {@code bare} as {@code %XX}. */
+    private static String percentEncoded(String text, String bare) {
+        var out = new StringBuilder();
+        for (byte b : text.getBytes(StandardCharsets.UTF_8)) {
+            char c = (char) (b & 0xff);
+            if (c < 0x80 && (Character.isLetterOrDigit(c) || "-._~".indexOf(c) >= 0 || bare.indexOf(c) >= 0)) {
+                out.append(c);
+            } else {
+                out.append('%').append(String.format("%02X", b & 0xff));
+            }
+        }
+        return out.toString();
+    }
+
+    /** The hex digits of the {@code %XX} escapes in lower case, the rest as it is. */
+    private static String lowerHex(String encoded) {
+        var out = new StringBuilder(encoded);
+        for (int i = 0; i + 2 < out.length(); i++) {
+            if (out.charAt(i) == '%') {
+                out.replace(i + 1, i + 3, out.substring(i + 1, i + 3).toLowerCase(Locale.ROOT));
+            }
+        }
+        return out.toString();
     }
 
     /** The broker's reply code, of a connection's close or a channel's; 0 for none. */
