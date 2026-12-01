@@ -838,7 +838,8 @@ and REST workers post facts to it; it decides and posts work out.
   the request, a message of one of the producer's last eight recoveries that failed or
   were given up, or of its last eight that completed - a session taken out of one for
   what it discarded takes the rest of it once the producer is enabled again - or of an
-  event recovery asked for before it. An event recovery's deadline is put off the same way
+  event recovery asked for before it, in flight, ended without completing, or completed
+  after a session was taken out of it. An event recovery's deadline is put off the same way
   by a recovery of the producer asked for before it. An event recovery asked
   for since does not count: one after another, they would keep the producer down for
   the maximum recovery time. A slow session is not given up while its snapshot is
@@ -1108,7 +1109,10 @@ and REST workers post facts to it; it decides and posts work out.
     recovery goes on with the sessions that remain, and ends as `FAILED` with no completion reported
     when none does; its caller still hears its request id, since a message of the request says the
     API took it, and the `snapshot_complete` of a session that left says so too while others are
-    still awaited, so a later failure of the API's answer changes nothing. A discard that comes after its session's
+    still awaited, so a later failure of the API's answer changes nothing. An event recovery that completes
+    on the other sessions' markers after a session was taken out of it is remembered like one that ended
+    without completing: what that session still takes of it, once the producer is enabled again, counts as queued
+    ahead of a later event recovery and of a later recovery of the producer, and puts off their deadlines. A discard that comes after its session's
     close at shutdown takes that session out of the recoveries it names all the same, so its marker, which follows,
     completes none: an event recovery with no session left ends as `FAILED`. A disabled producer's lanes keep no stale
     window, nor last age, and a sample taken before the tick that saw it disabled does not put

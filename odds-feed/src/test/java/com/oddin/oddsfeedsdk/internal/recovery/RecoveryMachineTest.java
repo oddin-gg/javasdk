@@ -2928,6 +2928,110 @@ class RecoveryMachineTest {
         assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
     }
 
+    /**
+     * Two sessions that take snapshot completes, the producer up, and an event recovery of it asked for and accepted;
+     * session 1 discards it while the producer is disabled, and either the other session's marker completes it or its
+     * discard too ends it as failed; the producer is enabled again, with nothing in flight.
+     */
+    private Outbox.Call anEventRecoverySessionOneDiscardedAndTheOtherEnded(boolean completes) {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1, 2);
+        assertThat(feed.recoverEvent(PRE)).isNotDone();
+        Outbox.Call first = feed.calls.getLast();
+        assertThat(first).isInstanceOf(Outbox.Call.Event.class);
+        feed.accept(first);
+        feed.producers.setProducerState(PRE, false);
+        feed.machine.recoveryDiscarded(1, PRE, first.requestId());
+        feed.machine.snapshotComplete(1, PRE, first.requestId());
+        if (completes) {
+            feed.machine.snapshotComplete(2, PRE, first.requestId());
+            assertThat(statusOf(first).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+        } else {
+            feed.machine.recoveryDiscarded(2, PRE, first.requestId());
+            assertThat(statusOf(first).state()).isEqualTo(EventRecoveryStatus.State.FAILED);
+        }
+        feed.producers.setProducerState(PRE, true);
+        feed.advance(Duration.ofSeconds(1));
+        return first;
+    }
+
+    /** Six minutes of alives; session 1 takes a message of {@code earlier} each minute when {@code takes}. */
+    private void sessionOneTakesTheRestOf(long earlier, boolean takes) {
+        for (int minute = 1; minute <= 6; minute++) {
+            feed.runWithAlives(Duration.ofMinutes(1));
+            if (takes) {
+                feed.machine.processed(1, PRE, feed.now(), Stamp.of(feed.now()), earlier);
+            }
+        }
+    }
+
+    /** Whether an event recovery asked for after {@code first} is still waited for after six minutes. */
+    private boolean aLaterEventRecoverySurvives(Outbox.Call first, boolean sessionOneTakesTheRestOfFirst) {
+        assertThat(feed.recoverEvent(PRE)).isNotDone();
+        var later = feed.calls.getLast();
+        feed.accept(later);
+        long expired = feed.counters.eventExpired();
+        sessionOneTakesTheRestOf(first.requestId(), sessionOneTakesTheRestOfFirst);
+        return statusOf(later).state() == EventRecoveryStatus.State.PENDING && feed.counters.eventExpired() == expired;
+    }
+
+    /** Whether a recovery of the producer asked for after {@code first} is still waited for after six minutes. */
+    private boolean aLaterRecoverySurvives(Outbox.Call first, boolean sessionOneTakesTheRestOfFirst) {
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot later = feed.lastSnapshot(PRE);
+        assertThat(later.requestId()).isNotEqualTo(first.requestId());
+        feed.accept(later);
+        int asked = feed.snapshots(PRE).size();
+        sessionOneTakesTheRestOf(first.requestId(), sessionOneTakesTheRestOfFirst);
+        // the live producer's recovery, which nothing puts off, times out in either case: only this one is looked at
+        return feed.machine.inFlightRecovery(PRE) == later.requestId()
+                && feed.snapshots(PRE).size() == asked;
+    }
+
+    @Test
+    void
+            anEventRecoveryWhoseDiscardingSessionStillTakesTheRestOfItAfterTheOthersMarkerCompletedItPutsOffTheDeadlineOfALaterOne() {
+        var first = anEventRecoverySessionOneDiscardedAndTheOtherEnded(true);
+        assertThat(aLaterEventRecoverySurvives(first, true)).isTrue();
+    }
+
+    @Test
+    void
+            anEventRecoveryCompletedWhileASessionDiscardedItDoesNotPutOffTheDeadlineOfALaterOneWithNothingQueuedAheadOfIt() {
+        var first = anEventRecoverySessionOneDiscardedAndTheOtherEnded(true);
+        assertThat(aLaterEventRecoverySurvives(first, false))
+                .as("nothing of the first comes")
+                .isFalse();
+        assertThat(feed.counters.eventExpired()).isEqualTo(1);
+    }
+
+    @Test
+    void
+            anEventRecoveryWhoseDiscardingSessionStillTakesTheRestOfItAfterTheOthersMarkerCompletedItPutsOffTheDeadlineOfARecoveryOfTheProducer() {
+        var first = anEventRecoverySessionOneDiscardedAndTheOtherEnded(true);
+        assertThat(aLaterRecoverySurvives(first, true)).isTrue();
+    }
+
+    @Test
+    void
+            anEventRecoveryCompletedWhileASessionDiscardedItDoesNotPutOffTheDeadlineOfARecoveryOfTheProducerWithNothingQueuedAheadOfIt() {
+        var first = anEventRecoverySessionOneDiscardedAndTheOtherEnded(true);
+        assertThat(aLaterRecoverySurvives(first, false))
+                .as("nothing of the first comes")
+                .isFalse();
+        assertThat(feed.snapshots(PRE)).as("asked for again after the deadline").hasSizeGreaterThan(2);
+    }
+
+    @Test
+    void anEventRecoveryEverySessionDiscardedPutsOffTheDeadlineOfALaterEventRecoveryByWhatTheSessionStillTakesOfIt() {
+        var first = anEventRecoverySessionOneDiscardedAndTheOtherEnded(false);
+        assertThat(aLaterEventRecoverySurvives(first, true)).isTrue();
+    }
+
     @Test
     void aFirstRecoveryItsOnlySessionDiscardedBeforeItClosedDoesNotBringTheProducerUpWhenTheApiAcceptsItLast() {
         feed.open(1, MessageInterest.ALL);
