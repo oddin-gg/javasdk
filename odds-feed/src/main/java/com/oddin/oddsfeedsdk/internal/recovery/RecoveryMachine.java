@@ -887,6 +887,13 @@ final class RecoveryMachine {
                         outbox.reply(reply, requestId);
                     }
                 }
+            } else if (session != null) {
+                // a session taken out of it, or one it never waited for, changes nothing for itself, but its marker
+                // still says the API took the request
+                CompletableFuture<@Nullable Long> reply = replies.remove(requestId);
+                if (reply != null) {
+                    eventAccepted(requestId, event, reply, mono());
+                }
             }
             return;
         }
@@ -1035,15 +1042,7 @@ final class RecoveryMachine {
         if (reply != null) {
             EventRecovery event = eventRecoveries.get(requestId);
             if (failure == null) {
-                if (event != null) {
-                    event.heardAt = mono;
-                }
-                if (event != null && event.awaited.isEmpty()) {
-                    // no session takes snapshot completes: nothing would ever complete it. Its
-                    // status ends first: a caller that reads it once the future completes sees it ended
-                    eventCompleted(event);
-                }
-                outbox.reply(reply, requestId);
+                eventAccepted(requestId, event, reply, mono);
             } else {
                 EventRecovery refused = eventRecoveries.remove(requestId);
                 if (refused != null) {
@@ -1083,6 +1082,24 @@ final class RecoveryMachine {
             }
         }
         LOG.debug("Request {} answered after it was given up", requestId);
+    }
+
+    /**
+     * The API took the event recovery, as its answer, or a marker of a session it does not wait for, says: the
+     * deadline for its snapshot complete counts from now, and the caller hears its request id, which a later
+     * answer of the API no longer changes.
+     */
+    private void eventAccepted(
+            long requestId, @Nullable EventRecovery event, CompletableFuture<@Nullable Long> reply, long mono) {
+        if (event != null) {
+            event.heardAt = mono;
+        }
+        if (event != null && event.awaited.isEmpty()) {
+            // no session takes snapshot completes: nothing would ever complete it. Its
+            // status ends first: a caller that reads it once the future completes sees it ended
+            eventCompleted(event);
+        }
+        outbox.reply(reply, requestId);
     }
 
     /**
