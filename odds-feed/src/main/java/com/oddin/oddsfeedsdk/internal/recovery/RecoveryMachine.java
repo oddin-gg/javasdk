@@ -76,7 +76,9 @@ import org.slf4j.LoggerFactory;
  * an alive arrives after a gap.
  *
  * <p><b>The safety net.</b> A message's age is the time it was taken against its timestamp, with the
- * producer's clock offset measured on its own alives. When a session's live messages of a producer
+ * producer's clock offset measured on its own alives, on their marks, as the producer's now a recovery
+ * is stamped with is read: an alive stamped ahead makes no message on time look old. When a session's
+ * live messages of a producer
  * stay older than the limit for the window, the net asks for a recovery of every enabled producer
  * of the session, and only once the API has accepted them all has the session's channel replaced.
  * It starts only when every one of those producers can be asked for now: none has a recovery in
@@ -729,8 +731,12 @@ final class RecoveryMachine {
      * before the epoch, and every recovery and resume point capped at it with it.
      *
      * @param markAt the stamp the safe point is taken from: {@code generatedAt}, or the producer's
-     *     now at receipt when the alive is stamped ahead of it. The offset is measured from {@code
-     *     generatedAt} as it is: it is the producer's clock
+     *     now at receipt when the alive is stamped ahead of it. The offset is measured from it too, so
+     *     the producer's now the machine reads - the time a recovery is stamped with, which a
+     *     completed recovery moves the checkpoints to, the cap of the resume points and of a
+     *     recovery's start, a sample's age - is this mark plus the time since, as the alive
+     *     dispatcher takes the producer's now to be: an alive stamped ahead moves none of them past
+     *     it by itself
      * @param received when the SDK received it: the wall reading is compared with the producer's
      *     clock and published, the monotonic one measures the alive interval and orders it against
      *     the recovery's acceptance
@@ -764,7 +770,8 @@ final class RecoveryMachine {
         }
         track.lastAliveAt = received.mono();
         track.lastAliveMark = markAt;
-        track.offset = received.wall() - generatedAt;
+        // from the mark, not the stamp: an alive stamped ahead would put the producer's now ahead with it
+        track.offset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
         producers.setLastMessageTimestamp(producerId, Math.max(1, received.wall()));
         if (track.inactive) {
@@ -1731,7 +1738,10 @@ final class RecoveryMachine {
     }
 
     /**
-     * The producer's clock now: the SDK's wall clock less the offset, as of this moment.
+     * The producer's clock now: the SDK's wall clock less the offset, as of this moment. The offset is
+     * measured on the last alive's mark, so this is that mark plus the time since: not ahead of the
+     * alive dispatcher's own reading of the producer's now by more than the second of jitter it lets a
+     * stamp be ahead, as it clamps an alive stamped further ahead.
      */
     private long producerNow(Track track) {
         var now = clock.stamp();
@@ -2985,7 +2995,10 @@ final class RecoveryMachine {
         long lastAliveMark;
         /** The last subscribed alive's mark: the producer has sent everything before it. */
         long safePoint;
-        /** The SDK's wall clock minus the producer's, measured on the last alive. */
+        /**
+         * The SDK's wall clock minus the producer's, measured on the last alive's mark: its stamp, or the
+         * producer's now at receipt when the stamp is ahead of it.
+         */
         long offset;
         /** The SDK's wall clock minus its monotonic one, at the reading the offset was measured on. */
         long skew;
