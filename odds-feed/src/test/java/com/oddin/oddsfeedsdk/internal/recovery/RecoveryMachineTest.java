@@ -3304,6 +3304,31 @@ class RecoveryMachineTest {
                 .isEqualTo(recovery.after());
     }
 
+    @Test
+    void anAliveStampedBeforeTheProducerClockSteppedBackQueuedAheadOfTheRecoveryDoesNotPassTheMark() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        // the alive channel takes live's alives for a minute, while session 2 lags and takes none of them
+        for (int second = 1; second <= 60; second++) {
+            split.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                split.alive(LIVE);
+            }
+        }
+        long queuedAlive = split.now() - 5_000;
+        // the producer's clock steps forty seconds back; the recovery completes on session 1's marker
+        split.clock.advance(Duration.ofSeconds(5));
+        split.machine.alive(LIVE, split.now() - 40_000, split.feedClock.stamp(), true);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        // session 2 takes an alive sent before the step, which was queued ahead of what the recovery sent
+        split.machine.sessionAlive(2, LIVE, queuedAlive, split.feedClock.stamp(), true);
+
+        assertThat(split.timestampForRecovery(LIVE))
+                .as("session 2 has not taken what the recovery sent")
+                .isEqualTo(recovery.after());
+    }
+
     /**
      * A high priority session 1 and two low priority sessions, 2 and 3, up past their first recoveries; both low
      * priority ones have taken a live message after live's last subscribed alive, then live says unsubscribed, and

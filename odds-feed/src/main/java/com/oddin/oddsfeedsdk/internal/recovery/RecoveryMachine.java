@@ -642,16 +642,23 @@ final class RecoveryMachine {
 
     /**
      * The mark past which a lane that took something the producer sent has taken all a completed recovery sent:
-     * the producer's now, or the lane's checkpoint if that is later, plus the maximum inactivity, and for a
-     * recovery no snapshot complete says is published in full, the snapshot complete timeout too. See {@link
-     * Lane#owed}. The checkpoint is a running maximum: after the producer's clock stepped back, what the lane takes
-     * moves it only once the clock has caught up, so a mark counted from the producer's now alone could lie behind
-     * it already.
+     * the latest of the producer's now, the marks of its alive channel's highest subscribed alive and of its last
+     * alive, and the lane's checkpoint, plus the maximum inactivity, and for a recovery no snapshot complete says is
+     * published in full, the snapshot complete timeout too. See {@link Lane#owed}.
+     *
+     * <p>After the producer's clock stepped back, its now lies behind stamps it gave before. A message sent before
+     * the step, and so queued ahead of what the recovery sent, carries such a stamp, which a mark counted from the
+     * producer's now could lie behind: the lane's checkpoint covers what the lane took before the completion, the
+     * alive channel's marks what the producer sent up to its last alive before the step, and the margin - more than
+     * an alive interval with the defaults - what it sent between that alive and the step. After a step back, the
+     * session is held until the producer's clock has caught up with where it was, and the margin.
      */
     private long owedUntil(Track track, Lane lane, boolean marked) {
         long allowance = settings.maxInactivity().toMillis()
                 + (marked ? 0 : settings.snapshotCompleteTimeout().toMillis());
-        return Math.max(producerNow(track), lane.checkpoint) + allowance;
+        long sent =
+                Math.max(Math.max(producerNow(track), lane.checkpoint), Math.max(track.safePoint, track.lastAliveMark));
+        return sent + allowance;
     }
 
     /** The lane may still hold what a completed recovery sent from {@code from}, until {@code until}. */
