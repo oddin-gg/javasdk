@@ -1062,8 +1062,8 @@ and REST workers post facts to it; it decides and posts work out.
     passes, so an alive that comes before the tick does not send the recovery while the producer
     reports up, and at the tick for one whose request is still held back; a producer disabled for
     any other gap is not put down for it, as before. A producer that is down for a lost queue - a reset,
-    a lost channel or connection, a session that opened - or for a recovery a session discarded (below),
-    and enabled, comes up at the tick once
+    a lost channel or connection, a session that opened -, for a recovery a session discarded (below)
+    or since the feed opened, and enabled, comes up at the tick once
     nothing is missing, that is with no gap and no recovery in flight, connected and its first
     recovery done: a recovery that completed in the actor after the client disabled it - every session
     had taken its `snapshot_complete` while it was enabled - raised no change to bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the client was not told it up yet), once; the feed's closing, a gap or a

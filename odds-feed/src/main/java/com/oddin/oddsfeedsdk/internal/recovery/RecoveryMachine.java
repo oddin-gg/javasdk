@@ -2404,7 +2404,7 @@ final class RecoveryMachine {
 
     /**
      * A producer that is down for a lost queue - a reset, a lost channel or connection, a session that
-     * opened - or for a recovery a session discarded comes up at the tick once
+     * opened -, for a recovery a session discarded, or since the feed opened, comes up at the tick once
      * nothing is missing, however it got there: its recovery may have completed here after the client
      * disabled it, though every session had taken its snapshot complete while it was enabled, and no
      * status change reaches a disabled producer. {@link #upIfNothingMissing} decides: connected, the
@@ -2418,7 +2418,12 @@ final class RecoveryMachine {
         if (track.down
                 && !closing
                 && switch (track.cause) {
-                    case RECOVERY_DISCARDED, SAFETY_NET_RESET, CHANNEL_LOST, CONNECTION_LOST, SESSION_OPENED -> true;
+                    case STARTING,
+                            RECOVERY_DISCARDED,
+                            SAFETY_NET_RESET,
+                            CHANNEL_LOST,
+                            CONNECTION_LOST,
+                            SESSION_OPENED -> true;
                     default -> false;
                 }) {
             upIfNothingMissing(track);
