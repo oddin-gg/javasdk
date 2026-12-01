@@ -738,11 +738,10 @@ and REST workers post facts to it; it decides and posts work out.
   recovery that completed without one, on the API's answer, as when the high-priority
   session closed, counts as published in full once nothing of it has come for the
   snapshot-complete timeout, as its own deadline counts. So the mark is something stamped
-  later than the producer's now at the completion - or, if later, as after the producer's
-  clock stepped back, than the session's checkpoint then or the highest mark the
-  producer's alive channel showed, which a message sent before the step, and queued
-  ahead of the recovery, does not pass by the margin - by more than the maximum
-  inactivity, a margin for the alive the producer's now is read by, and by the
+  later than the highest stamp the producer had given at the completion - its alives and the
+  sessions' messages and alives, as it wrote them, never lowered by a step back of its clock -
+  by more than the maximum inactivity, a margin for the alive interval and the alive's
+  delivery, and by the
   snapshot-complete timeout too without a `snapshot_complete`; a message of the recovery
   the session takes after it moves the mark on, and without a `snapshot_complete` so does
   one any session takes, but never for a session that saw the `snapshot_complete` of the
@@ -814,13 +813,18 @@ and REST workers post facts to it; it decides and posts work out.
   window, a checkpoint after the producer's clock - reads the producer's clock as its last
   alive shows it, two readings of one clock, so nothing on time looks late for a clock
   that runs ahead. Whether a session has taken what a completed recovery sent (above) is
-  read on its checkpoint, whose marks are no later than the SDK's clock when each delivery
-  arrived, against the producer's now as its last alive shows it at the completion: after the
-  producer's clock jumped forward the marks keep the old clock for a minute, and a message
-  sent before the completion and taken after that minute is marked by the new clock, which
-  must not count as sent after the recovery. The cost: a session that takes no
-  `snapshot_complete` is held for as long as the producer's clock runs ahead of the SDK's,
-  and the margin. So one
+  read on the producer's raw stamps alone, no point and no cap: the session passes the mark
+  with the stamp, as written, of a live message or subscribed alive it takes. Whatever the
+  producer sent before the completion is stamped no later than its clock then, which is at
+  most the highest stamp seen, from an alive within an alive interval before, plus that
+  interval and the delivery: less than the margin (10 s against 20 s by default), whether
+  the clock jumped forward, which the alive that shows it raises the highest stamp by, or
+  stepped back, which the highest stamp does not follow. After a step back the session is
+  held until the producer's clock has passed where it was and the margin: a longer hold, an
+  earlier resume point and a larger recovery after a loss meanwhile, never a gap. A stamp
+  given far ahead by a bad value lengthens the holds that follow the same way, and one
+  queued ahead of a recovery's payload and taken after its completion releases its hold: the
+  feed's stamps are trusted, as for the checkpoints. So one
   message or alive stamped in the producer's future, from a
   component's fast clock or a bad value, moves neither past what the producer has
   sent: a request is not refused for a start ahead of the producer, and a client does
