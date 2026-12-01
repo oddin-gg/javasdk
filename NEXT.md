@@ -739,7 +739,7 @@ and REST workers post facts to it; it decides and posts work out.
   session closed, counts as published in full once nothing of it has come for the
   snapshot-complete timeout, as its own deadline counts. So the mark is something stamped
   later than the producer's now at the completion - or, if later, as after the producer's
-  clock stepped back, than the session's checkpoint then or the highest mark the
+  clock stepped back, than the latest mark the session took then or the highest mark the
   producer's alive channel showed, which a message sent before the step, and queued
   ahead of the recovery, does not pass by the margin - by more than the maximum
   inactivity, a margin for the alive the producer's now is read by, and by the
@@ -796,13 +796,26 @@ and REST workers post facts to it; it decides and posts work out.
   setter throws `IllegalArgumentException`, as in 0.0.x - and for any negative value too,
   which 0.0.x's subtraction let through near `Long.MIN_VALUE` - and the getter's documentation
   tells the client to catch it and pass 0 for a full recovery. Ticket 31 documents
-  resuming. Both the published point and a recovery's start are capped at the
-  producer's now - the SDK's clock corrected by the offset measured on the producer's
-  last alive, on the mark the alive dispatcher took from it (below), so an alive stamped
-  ahead is read at the producer's now it was clamped to, and that now is never ahead of
-  the dispatcher's own: the time a recovery is stamped with, which its completion moves
-  the checkpoints of the sessions that saw it to, cannot pass what the producer has sent
-  either, and no alive moves a checkpoint or a resume point forward by itself - so one
+  resuming. The points the recovery places - a recovery's time, which its completion
+  moves the checkpoints of the sessions that saw its `snapshot_complete` to, a session's
+  checkpoint and a producer's safe point taken from a mark (below), the checkpoint of a
+  session opened later, the client's start once the producer's now is known, and the
+  caps of a recovery's start and of the published point - are placed no later than the
+  producer's now as far as the SDK has evidence for it: the producer's clock as the alives
+  of the last minute show it, the earliest, read from the last alive's mark (below), and
+  no later than the SDK's own clock. One alive stamped ahead moves none of them, so a
+  recovery completed while it stands does not put a checkpoint or the resume point in the
+  producer's future, where every later loss would start and leave the interval between
+  uncovered. A producer's clock that runs ahead of the SDK's counts as the SDK's: if it
+  steps back, nothing placed while it ran ahead lies after what the producer sends next.
+  The cost, for a producer whose clock is really ahead, is that each recovery repeats up
+  to that lead: duplicates, never a gap. What compares the producer's own timestamps -
+  a message's age, whether a message was sent before a request, the stateful recovery
+  window, a checkpoint after the producer's clock - reads the producer's clock as its last
+  alive shows it, two readings of one clock, so nothing on time looks late for a clock
+  that runs ahead. Whether a session has taken what a completed recovery sent (above) is
+  read on the marks as the dispatcher gives them, uncapped, so that a producer whose clock
+  runs ahead is not owed for good. So one
   message or alive stamped in the producer's future, from a
   component's fast clock or a bad value, moves neither past what the producer has
   sent: a request is not refused for a start ahead of the producer, and a client does
@@ -863,11 +876,13 @@ and REST workers post facts to it; it decides and posts work out.
   client. A recovery no session takes completions for, as when the high-priority
   session of a pair closed, completes once the API has accepted it, since nothing else
   would ever complete it. An event recovery is the client's own, and an answer of the
-  API says nothing of its snapshot: one that no session that remains has seen complete -
+  API says nothing of its snapshot: one that no session it awaited has seen complete -
   no session took completions of its producer when it was asked for, as a prematch
-  producer on a live-only feed, which no session receives, or the last one that did
-  closed before it - is still asked for, and its caller still hears its request id once
-  the API accepts it, as in 0.0.x, but it ends as `FAILED`, with no completion reported.
+  producer on a live-only feed, which no session receives, or those that did closed
+  before it - is still asked for, and its caller still hears its request id once the API
+  accepts it, as in 0.0.x, but it ends as `FAILED`, with no completion reported, and counts
+  as abandoned. One a session saw before it closed completes when the last one awaited
+  closes.
 - Requests for one producer are coalesced: while a recovery is in flight, further
   triggers join it instead of issuing a second one, and their reasons are recorded. A
   recovery covers the gaps open when it was asked for; a gap that opens while it is in
@@ -1028,9 +1043,9 @@ and REST workers post facts to it; it decides and posts work out.
   point, one recovery snapshot is cheaper than processing a long stale backlog message
   by message. The rule, decided by the recovery actor from facts the sessions post:
   - Age of a message is its producer timestamp against the SDK clock corrected by the
-    offset measured for **that producer** on its own alives - on their marks, as the
-    producer's now a recovery is stamped with, so an alive stamped ahead makes no message
-    on time look old. If a producer's last alive
+    offset measured for **that producer** on its own last alive, as it is, not the
+    point estimate above: a producer whose clock runs ahead has its old messages seen old.
+    If a producer's last alive
     is older than two alive intervals, its offset is stale and the net is disabled for
     that producer until alives resume. Age is sampled when the dispatcher takes the
     message, so it includes both broker backlog and the session's own queue.
