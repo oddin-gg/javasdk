@@ -2904,6 +2904,34 @@ class RecoveryMachineTest {
         assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
     }
 
+    @Test
+    void aFirstRecoveryItsOnlySessionDiscardedBeforeItClosedDoesNotBringTheProducerUpWhenTheApiAcceptsItLast() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(LIVE);
+        Outbox.Call.Snapshot first = feed.lastSnapshot(LIVE);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        feed.close(1);
+        feed.producers.setProducerState(LIVE, true);
+        feed.accept(first);
+
+        assertThat(feed.counters.abandoned()).isEqualTo(1);
+        assertThat(feed.counters.completed()).isZero();
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("nothing is missing any more, but nothing was recovered either")
+                .isTrue();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.statuses(LIVE)).isEmpty();
+
+        // a session that receives it, and a recovery that reaches it
+        feed.open(2, MessageInterest.ALL);
+        feed.complete(feed.lastSnapshot(LIVE), 2);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
     // ---- event recoveries
 
     @Test

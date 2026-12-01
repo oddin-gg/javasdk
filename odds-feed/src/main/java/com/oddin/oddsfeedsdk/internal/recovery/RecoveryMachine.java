@@ -1552,7 +1552,8 @@ final class RecoveryMachine {
      * <p>A session taken out of the recovery because it discarded what it sent has a gap of its own that no
      * recovery in flight covers, which stays, and its checkpoint does not move. When no session that remains saw
      * the snapshot complete the recovery delivered nothing: it ends as a given-up one does, nothing counts as failed,
-     * no backoff starts, and the producer has not recovered.
+     * no backoff starts, and the producer has not recovered: with nothing missing it comes up only as {@link
+     * #upIfNothingMissing} says, so not before a first recovery that reached a session.
      *
      * <p>A reset waiting for this recovery is cancelled, as for any recovery that ends before the
      * reset is made.
@@ -1590,15 +1591,8 @@ final class RecoveryMachine {
         track.failures = 0;
         track.retryAt = 0;
         track.capSpentAt = 0;
-        if (active.tookOut && active.seen.stream().noneMatch(sessions::containsKey)) {
-            counters.abandoned.incrementAndGet();
-            LOG.info(
-                    "Recovery {} of producer {} ended, for {}: every session it waited for discarded what it sent while"
-                            + " the producer was disabled",
-                    active.requestId,
-                    track.id,
-                    active.causes);
-        } else {
+        boolean delivered = !active.tookOut || active.seen.stream().anyMatch(sessions::containsKey);
+        if (delivered) {
             counters.completed.incrementAndGet();
             track.everRecovered = true;
             LOG.info(
@@ -1607,12 +1601,24 @@ final class RecoveryMachine {
                     track.id,
                     mono - active.issuedMono,
                     active.causes);
+        } else {
+            counters.abandoned.incrementAndGet();
+            LOG.info(
+                    "Recovery {} of producer {} ended, for {}: every session it waited for discarded what it sent while"
+                            + " the producer was disabled",
+                    active.requestId,
+                    track.id,
+                    active.causes);
         }
         if (hasDownGaps(track)) {
             maybeRequest(track, mono);
-            return;
+        } else if (delivered) {
+            bringUp(track, StatusCause.RECOVERY_COMPLETED);
+        } else {
+            // it delivered nothing: up only for nothing missing, as when the last session closes, so not before the
+            // producer's first recovery
+            upIfNothingMissing(track);
         }
-        bringUp(track, StatusCause.RECOVERY_COMPLETED);
     }
 
     /**

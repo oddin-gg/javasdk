@@ -1064,7 +1064,9 @@ and REST workers post facts to it; it decides and posts work out.
     `RECOVERY_DISCARDED`; a producer that is disabled at that moment is put down at the first tick
     after it is enabled. When the session
     was the last one awaited the recovery ends as it does when the last one closes, counted as
-    abandoned and not as failed, and the producer has not recovered; otherwise the sessions that
+    abandoned and not as failed, and the producer has not recovered: with nothing missing it comes
+    up only as after a closed session, so not before its first recovery that reached a session;
+    otherwise the sessions that
     received it close their gaps and move their checkpoints as usual. A session that takes no
     `snapshot_complete`, which the recovery does not wait for, gets the same gap when it discards the
     payload, also after the recovery completed on the marker of another session, within the last eight
