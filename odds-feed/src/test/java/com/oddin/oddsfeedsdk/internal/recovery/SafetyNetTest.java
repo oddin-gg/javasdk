@@ -1588,6 +1588,11 @@ class SafetyNetTest {
         feed.machine.snapshotComplete(1, PRE, pre.requestId());
         feed.machine.snapshotComplete(1, LIVE, live.requestId());
         assertThat(feed.counters.failed()).isZero();
+        assertThat(feed.calls)
+                .as("they cover what the reset that was not made marked: nothing more is asked for")
+                .hasSize(before + 2);
+        assertThat(feed.machine.inFlightRecovery(PRE)).isZero();
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isZero();
     }
 
     @Test
@@ -1618,6 +1623,38 @@ class SafetyNetTest {
         assertThat(feed.lastSnapshot(LIVE).after())
                 .as("from where the completed recovery began")
                 .isEqualTo(recovered.after());
+    }
+
+    @Test
+    void aDiscardOfARecoveryToldAfterTheResetWentBackToWhereItBeganAsksForNothingMore() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.live(2, LIVE, Duration.ZERO);
+        feed.unsubscribed(LIVE);
+        Outbox.Call.Snapshot recovered = feed.lastSnapshot(LIVE);
+        feed.complete(recovered, 1);
+        int before = feed.calls.size();
+        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+        feed.accept(feed.lastSnapshot(LIVE));
+        long now = feed.now();
+        feed.machine.sessionAlive(2, LIVE, now, Stamp.of(now), true);
+        feed.resetDone();
+        Outbox.Call.Snapshot repeat = feed.lastSnapshot(LIVE);
+        assertThat(repeat.after()).isEqualTo(recovered.after());
+
+        // what session 2's dispatcher discarded of the recovery from the queue the reset dropped, told only now
+        feed.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        feed.complete(repeat, 1);
+
+        assertThat(feed.lastSnapshot(LIVE).requestId())
+                .as("the repeat after the reset covers it")
+                .isEqualTo(repeat.requestId());
     }
 
     @Test
@@ -3055,9 +3092,9 @@ class SafetyNetTest {
         Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
         feed.complete(feed.lastSnapshot(PRE), 1);
         feed.complete(live, 1);
-        // what the session takes since moves its checkpoint past where the recovery began, while the recovery's
-        // payload is still in its queue
-        feed.clock.advance(Duration.ofSeconds(5));
+        // the session takes the recovery's messages, discarding them while live is disabled, and then what came
+        // after them: its checkpoint passes the recovery's mark, so the reset holds nothing of it
+        feed.runWithAlives(Duration.ofSeconds(25));
         feed.live(2, LIVE, Duration.ZERO);
         long began = requireNonNull(live.after()).toEpochMilli();
         assertThat(feed.machine.checkpoint(2, LIVE)).isGreaterThan(began);
