@@ -97,6 +97,28 @@ class ProducersTest {
         assertThat(producers.isProducerEnabled(1L)).isFalse();
     }
 
+    @Test
+    void aProducersEnableEpochChangesWhenItIsEnabledOrDisabledAndOnlyThen() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        long start = producers.enableEpoch(1L);
+        assertThat(producers.enableEpoch(99L))
+                .as("a producer the list does not have")
+                .isZero();
+
+        producers.setProducerState(1L, true);
+        assertThat(producers.enableEpoch(1L)).as("enabled already").isEqualTo(start);
+        producers.setProducerState(1L, false);
+        assertThat(producers.enableEpoch(1L)).isEqualTo(start + 1);
+        producers.setProducerState(1L, false);
+        assertThat(producers.enableEpoch(1L)).as("disabled already").isEqualTo(start + 1);
+        producers.setProducerState(1L, true);
+        assertThat(producers.enableEpoch(1L)).isEqualTo(start + 2);
+        assertThat(producers.enableEpoch(2L)).as("another producer's").isZero();
+        producers.setProducerState(99L, false);
+        assertThat(producers.enableEpoch(99L)).isZero();
+    }
+
     @ParameterizedTest
     @ValueSource(
             strings = {
