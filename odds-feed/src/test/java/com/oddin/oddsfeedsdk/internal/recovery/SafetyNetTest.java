@@ -3072,6 +3072,156 @@ class SafetyNetTest {
         assertThat(feed.snapshots(LIVE)).as("no recovery of its own was needed").hasSize(2);
     }
 
+    // ---- a producer down for a cause with its own way back, whose recovery completed while it was disabled
+
+    /** Live down for being unsubscribed, its recovery in flight and accepted. */
+    private Harness liveUnsubscribedWithItsRecoveryInFlight() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(LIVE);
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.UNSUBSCRIBED);
+        feed.accept(feed.lastSnapshot(LIVE));
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        return feed;
+    }
+
+    /** Live down for no alive for too long, its recovery in flight and accepted. */
+    private Harness liveSilentWithItsRecoveryInFlight() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.advance(Duration.ofSeconds(21));
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ALIVE_INTERVAL_VIOLATION);
+        feed.alive(LIVE);
+        feed.accept(feed.lastSnapshot(LIVE));
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        return feed;
+    }
+
+    /** Live down for a spent cap, its recovery asked for again after the cool-down and accepted. */
+    private Harness liveCapSpentWithItsRecoveryInFlight() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        for (long pause : new long[] {5, 10, 20}) {
+            feed.refuse(feed.lastSnapshot(LIVE));
+            feed.runWithAlives(Duration.ofSeconds(pause));
+        }
+        feed.refuse(feed.lastSnapshot(LIVE));
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_FAILED);
+        int asked = feed.snapshots(LIVE).size();
+        for (int second = 0; second < 700 && feed.snapshots(LIVE).size() == asked; second++) {
+            feed.runWithAlives(Duration.ofSeconds(1));
+        }
+        assertThat(feed.snapshots(LIVE))
+                .as("asked for again after the cool-down")
+                .hasSize(asked + 1);
+        feed.accept(feed.lastSnapshot(LIVE));
+        return feed;
+    }
+
+    /** The client disables live, its recovery completes, and the client enables it again. */
+    private void liveRecoveryCompletesWhileDisabled(Harness feed) {
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.snapshotComplete(1, LIVE, feed.lastSnapshot(LIVE).requestId());
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isZero();
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("disabled: nothing is told")
+                .isTrue();
+        feed.advance(Duration.ofSeconds(1));
+    }
+
+    private void assertLiveComesUp(Harness feed, StatusCause because) {
+        feed.runWithAlives(Duration.ofMinutes(15));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("nothing is missing and nothing keeps it down")
+                .isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(because);
+        assertThat(feed.statuses(LIVE).stream().filter(change -> !change.down()))
+                .as("up once")
+                .hasSize(2);
+    }
+
+    @Test
+    void aProducerDownForBeingUnsubscribedThatIsDisabledWhileItsRecoveryCompletesIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = liveUnsubscribedWithItsRecoveryInFlight();
+        liveRecoveryCompletesWhileDisabled(feed);
+        feed.producers.setProducerState(LIVE, true);
+        assertLiveComesUp(feed, StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aProducerDownForBeingUnsubscribedWhoseSubscribedAliveCameWhileItWasDisabledIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = liveUnsubscribedWithItsRecoveryInFlight();
+        liveRecoveryCompletesWhileDisabled(feed);
+        // the producer is subscribed again, which the machine is not told while the client has it disabled
+        feed.alive(LIVE);
+        feed.producers.setProducerState(LIVE, true);
+        assertLiveComesUp(feed, StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aProducerStillUnsubscribedWhenItIsEnabledAgainStaysDownAndIsAskedForAgain() {
+        Harness feed = liveUnsubscribedWithItsRecoveryInFlight();
+        liveRecoveryCompletesWhileDisabled(feed);
+        feed.producers.setProducerState(LIVE, true);
+        feed.unsubscribed(LIVE);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.machine.inFlightRecovery(LIVE)).as("asked for again").isNotZero();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aProducerDownForSilenceThatIsDisabledWhileItsRecoveryCompletesIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = liveSilentWithItsRecoveryInFlight();
+        liveRecoveryCompletesWhileDisabled(feed);
+        feed.producers.setProducerState(LIVE, true);
+        assertLiveComesUp(feed, StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aProducerThatIsSilentAgainWhenItIsEnabledAgainStaysDownUntilItsAliveAndItsRecovery() {
+        Harness feed = liveSilentWithItsRecoveryInFlight();
+        liveRecoveryCompletesWhileDisabled(feed);
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(25));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.machine.inFlightRecovery(LIVE)).as("no alive to ask on").isZero();
+        feed.alive(LIVE);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aProducerDownForASpentCapThatIsDisabledWhileItsRecoveryCompletesIsBroughtUpOnceItIsEnabledAgain() {
+        Harness feed = liveCapSpentWithItsRecoveryInFlight();
+        liveRecoveryCompletesWhileDisabled(feed);
+        feed.producers.setProducerState(LIVE, true);
+        assertLiveComesUp(feed, StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aProducerWhoseCapIsSpentStaysDownThroughTheCoolDownEvenWhenItIsDisabledAndEnabledAgain() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        for (long pause : new long[] {5, 10, 20}) {
+            feed.refuse(feed.lastSnapshot(LIVE));
+            feed.runWithAlives(Duration.ofSeconds(pause));
+        }
+        feed.refuse(feed.lastSnapshot(LIVE));
+        int asked = feed.snapshots(LIVE).size();
+        // disabled for less than the maximum inactivity: no silence is seen on enabling it
+        feed.producers.setProducerState(LIVE, false);
+        feed.runWithAlives(Duration.ofSeconds(5));
+        feed.producers.setProducerState(LIVE, true);
+        feed.runWithAlives(Duration.ofMinutes(5));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.snapshots(LIVE)).as("not before the cool-down is over").hasSize(asked);
+    }
+
     @Test
     void aProducerStaysDownWhileItsRecoveryIsInFlight() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
