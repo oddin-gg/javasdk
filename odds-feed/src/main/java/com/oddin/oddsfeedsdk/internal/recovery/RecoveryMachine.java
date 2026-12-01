@@ -760,7 +760,8 @@ final class RecoveryMachine {
             // the offset was stale, or there was none: a window of stale samples from before does not count it
             track.offsetFreshAt = received.mono();
         }
-        if (track.lastAliveAt != 0) {
+        boolean first = track.lastAliveAt == 0;
+        if (!first) {
             // a second at least, and the maximum inactivity at most, unless that is less
             long measured = Math.clamp(
                     received.mono() - track.lastAliveAt,
@@ -773,6 +774,9 @@ final class RecoveryMachine {
         // from the mark, not the stamp: an alive stamped ahead would put the producer's now ahead with it
         track.offset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
+        if (first) {
+            capSeeds(track);
+        }
         producers.setLastMessageTimestamp(producerId, Math.max(1, received.wall()));
         if (track.inactive) {
             // an alive after a gap re-arms the cap at once
@@ -2189,9 +2193,32 @@ final class RecoveryMachine {
     /**
      * The client's recovery start, epoch millis, or 0 for a full snapshot: what the client set, not
      * what {@link Producer#getTimestampForRecovery()} reports, which follows the feed as it runs.
+     * Once an alive of the producer has told its now, capped at that now: a start in the producer's
+     * future, kept as a checkpoint, would move the session's checkpoint past every request, and a
+     * later loss would ask from there. Before, {@link #capSeeds} caps it at the first alive.
      */
     private long seed(Track track) {
-        return producers.recoveryFrom(track.id);
+        long from = producers.recoveryFrom(track.id);
+        return track.lastAliveAt == 0 ? from : capped(track, from);
+    }
+
+    /**
+     * The producer's first alive has told its now: what the sessions took of the client's start before
+     * it, their checkpoints and the starts of their gaps, is capped at that now, as {@link #seed} caps
+     * it from then on. A mark a session took before, by the SDK's clock as the dispatchers read it
+     * then, is capped the same: lowered, it only makes a recovery larger.
+     */
+    private void capSeeds(Track track) {
+        long now = producerNow(track);
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null) {
+                lane.checkpoint = Math.min(lane.checkpoint, now);
+                if (lane.gap != null) {
+                    lane.gap.from = Math.min(lane.gap.from, now);
+                }
+            }
+        }
     }
 
     private boolean hasGaps(Track track) {

@@ -278,6 +278,71 @@ class RecoveryMachineTest {
         }
     }
 
+    /**
+     * The client's start is an hour ahead of the producer's clock, which is an hour behind the SDK's
+     * or the SDK's own. The first recovery asks from the producer's now and completes; the session
+     * processes nothing after it, only the alive channel hears the producer. The session's checkpoint
+     * and the resume point stay at the request, and a recovery after a loss asks from there: kept at
+     * the client's start, they would ask from the producer's future, capped at its now then, and
+     * what came between the first request and the loss would never be asked for.
+     */
+    @Test
+    void aStartInTheProducersFutureIsNotKeptAsTheCheckpointOnceTheProducersNowIsKnown() {
+        for (long offset : new long[] {0, Duration.ofHours(1).toMillis()}) {
+            var feed = new Harness();
+            feed.producers.setProducerRecoveryFromTimestamp(
+                    PRE, feed.now() + Duration.ofHours(1).toMillis());
+            feed.open(1, MessageInterest.ALL);
+            feed.start();
+            feed.advance(Duration.ofSeconds(1));
+            long requestedAt = feed.now() - offset;
+            feed.machine.alive(PRE, requestedAt, Stamp.of(feed.now()), true);
+            var first = feed.lastSnapshot(PRE);
+            String which = "the producer's clock " + offset + " ms behind";
+            assertThat(first.after())
+                    .as("capped at the producer's now, " + which)
+                    .isEqualTo(Instant.ofEpochMilli(requestedAt));
+            feed.complete(first, 1);
+            assertThat(feed.machine.checkpoint(1, PRE))
+                    .as("the checkpoint after the first recovery, " + which)
+                    .isEqualTo(requestedAt);
+
+            for (int i = 0; i < 3; i++) {
+                feed.clock.advance(Duration.ofSeconds(10));
+                feed.machine.alive(PRE, feed.now() - offset, Stamp.of(feed.now()), true);
+            }
+            assertThat(feed.timestampForRecovery(PRE))
+                    .as("the resume point 30 s on, nothing processed, " + which)
+                    .isEqualTo(Instant.ofEpochMilli(requestedAt));
+            feed.machine.connectionDown();
+            feed.clock.advance(Duration.ofSeconds(2));
+            feed.machine.connectionUp();
+            var second = feed.lastSnapshot(PRE);
+            assertThat(second.requestId()).isNotEqualTo(first.requestId());
+            assertThat(second.after())
+                    .as("the recovery after a loss, " + which)
+                    .isEqualTo(Instant.ofEpochMilli(requestedAt));
+        }
+    }
+
+    /**
+     * A session opened once the producer's now is known, with no other session to take a point from
+     * and no subscribed alive read, starts from the client's start: capped at that now.
+     */
+    @Test
+    void aSessionOpenedLaterTakesAStartInTheProducersFutureCappedAtItsNow() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                PRE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.start();
+        feed.advance(Duration.ofSeconds(1));
+        long producerNow = feed.now() - Duration.ofHours(1).toMillis();
+        feed.machine.alive(PRE, producerNow, Stamp.of(feed.now()), false);
+        feed.open(1, MessageInterest.ALL);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("the session's checkpoint, the producer's clock an hour behind")
+                .isEqualTo(producerNow);
+    }
+
     /** What a recovery clamped to the stateful window of 4320 minutes logs, at the level. */
     private static String clampLine(String level, Outbox.Call.Snapshot recovery, long gapStart) {
         var after = requireNonNull(recovery.after());
