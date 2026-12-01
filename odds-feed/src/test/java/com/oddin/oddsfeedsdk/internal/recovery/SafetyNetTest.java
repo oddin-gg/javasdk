@@ -87,6 +87,32 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
     }
 
+    /**
+     * The producer's alives are stamped an hour ahead, and its messages on time by the SDK's clock:
+     * the alive dispatcher marks each alive at the producer's now, as its minute of offsets has none
+     * that far ahead. The ages are read by the offset the recoveries are stamped with, the one the
+     * marks give, so the messages are not an hour old, and the net neither asks for a recovery nor
+     * resets the session.
+     */
+    @Test
+    void alivesStampedAheadOfTheProducerMakeNoMessageOnTimeStale() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        for (int second = 1; second <= Duration.ofMinutes(3).toSeconds(); second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            long now = feed.now();
+            if (second % 10 == 0) {
+                feed.machine.alive(PRE, now + Duration.ofHours(1).toMillis(), now, Stamp.of(now), true);
+                feed.machine.alive(LIVE, now, Stamp.of(now), true);
+            }
+            feed.machine.processed(1, PRE, now - FRESH.toMillis(), Stamp.of(now), 0);
+            feed.machine.tick();
+        }
+        assertThat(feed.calls).as("requests").hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+    }
+
     @Test
     void aSessionsAliveWithoutAPositiveTimestampIsNoSampleAndMovesNothing() {
         for (long stamp : new long[] {0, -Duration.ofHours(1).toMillis()}) {

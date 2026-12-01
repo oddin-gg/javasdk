@@ -754,6 +754,72 @@ class RecoveryMachineTest {
                 .isEqualTo(Instant.ofEpochMilli(t));
     }
 
+    /**
+     * The producer's clock is the SDK's, but its alives are stamped an hour ahead, for one alive or
+     * for several, and then on time again: the alive dispatcher marks each at the producer's now, as
+     * its minute of offsets has none that far ahead. A recovery asked for meanwhile completes; the
+     * session has the snapshot as of the request and processes nothing after it. Neither its
+     * checkpoint nor the resume point may pass the request, and a recovery after a later loss asks
+     * from there: a producer's now read from the alive's own stamp would put the request an hour
+     * ahead, and what came between it and the loss would never be asked for.
+     */
+    @Test
+    void anAliveStampedAheadOfItsProducerMovesNeitherTheCheckpointNorTheResumePointPastTheRequest() {
+        for (int aheadAlives : new int[] {1, 3}) {
+            var feed = Harness.upWith(MessageInterest.ALL);
+            feed.clock.advance(Duration.ofSeconds(5));
+            long processed = feed.now();
+            feed.machine.processed(1, PRE, processed, Stamp.of(feed.now()), 0);
+            feed.clock.advance(Duration.ofSeconds(1));
+            feed.machine.connectionDown();
+            // longer than the maximum inactivity: the next alive asks for the recovery
+            feed.advance(Duration.ofSeconds(30));
+            feed.machine.connectionUp();
+            int before = feed.snapshots(PRE).size();
+
+            long requestedAt = 0;
+            for (int i = 0; i < aheadAlives; i++) {
+                if (i > 0) {
+                    feed.clock.advance(Duration.ofSeconds(10));
+                }
+                long now = feed.now();
+                requestedAt = i == 0 ? now : requestedAt;
+                feed.machine.alive(PRE, now + Duration.ofHours(1).toMillis(), now, Stamp.of(now), true);
+            }
+            assertThat(feed.snapshots(PRE))
+                    .as("the first alive asks for the recovery")
+                    .hasSize(before + 1);
+            var first = feed.lastSnapshot(PRE);
+            assertThat(first.after())
+                    .as("from the oldest gap: the silence's, at the last alive before")
+                    .isBeforeOrEqualTo(Instant.ofEpochMilli(processed));
+            feed.complete(first, 1);
+            String which = aheadAlives + " alives ahead, the request at " + Instant.ofEpochMilli(requestedAt);
+            assertThat(feed.machine.checkpoint(1, PRE))
+                    .as("the checkpoint once the snapshot completed, " + which)
+                    .isEqualTo(requestedAt);
+            assertThat(feed.timestampForRecovery(PRE))
+                    .as("the resume point once the snapshot completed, " + which)
+                    .isEqualTo(Instant.ofEpochMilli(requestedAt));
+
+            // the producer's alives are on time again; the session processes nothing
+            feed.clock.advance(Duration.ofSeconds(10));
+            feed.alive(PRE);
+            feed.clock.advance(Duration.ofSeconds(1));
+            assertThat(feed.timestampForRecovery(PRE))
+                    .as("the resume point after an alive on time, " + which)
+                    .isEqualTo(Instant.ofEpochMilli(requestedAt));
+            feed.machine.connectionDown();
+            feed.clock.advance(Duration.ofSeconds(2));
+            feed.machine.connectionUp();
+            var second = feed.lastSnapshot(PRE);
+            assertThat(second.requestId()).isNotEqualTo(first.requestId());
+            assertThat(second.after())
+                    .as("the recovery after a loss, " + which)
+                    .isEqualTo(Instant.ofEpochMilli(requestedAt));
+        }
+    }
+
     @Test
     void aMessageNotAheadOfItsProducerMovesTheCheckpointToItsOwnStamp() {
         var feed = Harness.upWith(MessageInterest.ALL);
