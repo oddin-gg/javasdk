@@ -2932,6 +2932,34 @@ class RecoveryMachineTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
     }
 
+    @Test
+    void theMarkerOfASessionAnEventRecoveryNoLongerAwaitsStillSaysTheApiTookItWhileAnotherIsAwaited()
+            throws ExecutionException, InterruptedException {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        var call = feed.calls.getLast();
+        feed.producers.setProducerState(LIVE, false);
+        // session 2's dispatcher discards the event's snapshot and tells its marker; the API has not answered
+        feed.machine.recoveryDiscarded(2, LIVE, call.requestId());
+        feed.machine.snapshotComplete(2, LIVE, call.requestId());
+
+        assertThat(done(reply)).as("the API took it, as the marker says").isEqualTo(call.requestId());
+        assertThat(statusOf(call).state())
+                .as("session 1 is still awaited")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+        // the REST call times out after all: it changes nothing
+        feed.refuse(call);
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
+        assertThat(feed.counters.eventRefused()).isZero();
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+        assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+        assertThat(feed.events).containsExactly("event recovery " + call.requestId() + " of " + MATCH + " completed");
+    }
+
     // ---- event recoveries
 
     @Test
