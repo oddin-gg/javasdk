@@ -76,6 +76,22 @@ class ClockOffsetsTest {
                 .isEqualTo(110_000);
     }
 
+    /**
+     * A session's copy of an alive is marked no later than the SDK's clock when the copy arrived: one the
+     * channel has not marked yet, stamped within the second of jitter ahead, and one whose channel mark is
+     * later than the copy's arrival, as when the copy reached the session first.
+     */
+    @Test
+    void theSessionsCopyOfAnAliveIsMarkedNoLaterThanItsOwnArrival() {
+        assertThat(offsets.markAliveCopy(1, 110_500, Stamp.of(110_000)))
+                .as("not marked by the channel yet, half a second ahead")
+                .isEqualTo(110_000);
+        assertThat(offsets.markAlive(2, 120_000, Stamp.of(120_000))).isEqualTo(120_000);
+        assertThat(offsets.markAliveCopy(2, 120_000, Stamp.of(119_000)))
+                .as("the channel's mark, after the copy arrived")
+                .isEqualTo(119_000);
+    }
+
     /** The alive dispatcher keeps an alive's offset before the session's copy of it is handled. */
     @Test
     void theSessionsCopyOfAnAliveStampedAheadIsClampedWhateverOffsetItsOwnShowed() {
