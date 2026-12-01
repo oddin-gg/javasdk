@@ -3088,6 +3088,41 @@ class RecoveryMachineTest {
     }
 
     @Test
+    void aDiscardOfACompletedRecoveryToldAfterTheLossAskedForItAgainAsksForNothingMore() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        Outbox.Call.Snapshot repeat = split.lastSnapshot(LIVE);
+        assertThat(repeat.after()).isEqualTo(recovery.after());
+
+        // the dispatcher discarded a message of it from the queue that went, and tells it only now
+        split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        split.complete(repeat, 1);
+
+        assertThat(split.snapshots(LIVE)).as("the repeat covers it").hasSize(3);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aDiscardOfARecoveryInFlightAtTheLossToldOnceItCompletedAsksForNothingMore() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        Outbox.Call.Snapshot repeat = split.lastSnapshot(LIVE);
+        assertThat(repeat.after()).isEqualTo(recovery.after());
+
+        split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        split.complete(repeat, 1);
+
+        assertThat(split.snapshots(LIVE)).as("the repeat covers it").hasSize(3);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
     void aLowPrioritySessionThatLosesItsQueueAfterMoreThanEightCompletedRecoveriesAsksFromTheFirstsStart() {
         var split = new Harness();
         split.open(1, MessageInterest.HI_PRIORITY_ONLY);

@@ -597,6 +597,10 @@ final class RecoveryMachine {
      * gap goes back to where they began, a lost connection's and a reset's as a lost channel's; a later
      * live message it took moved its checkpoint past that start, and says nothing of them. Once its
      * checkpoint has passed what the last of them owes, a loss starts at the checkpoint again.
+     *
+     * <p>A recovery whose start the gap reaches back to counts as discarded by the session, as when its
+     * dispatcher tells so: what it may have discarded of it from the queue that went, told only now, asks
+     * for nothing the gap does not already ask for.
      */
     private long lostFrom(Track track, SessionState session, Lane lane) {
         long from = lane.checkpoint;
@@ -604,9 +608,17 @@ final class RecoveryMachine {
         if (owed != null && lane.checkpoint < owed.until()) {
             from = Math.min(from, owed.from());
         }
+        int id = session.info.id();
         Active active = track.active;
-        if (active != null && !active.awaited.contains(session.info.id())) {
+        // the gap asks again for what these recoveries sent: a discard of them told later tells nothing new
+        if (active != null && !active.awaited.contains(id)) {
             from = Math.min(from, recoveryStart(track, active));
+            active.discarded.add(id);
+        }
+        for (Finished finished : track.finished) {
+            if (from <= finished.from()) {
+                finished.discarded().add(id);
+            }
         }
         return from;
     }
@@ -3007,8 +3019,9 @@ final class RecoveryMachine {
         /** Whether a session was taken out of it for discarding what it sent, with the producer disabled. */
         boolean tookOut;
         /**
-         * The sessions it does not wait for that discarded what it sent: one told again, as a dispatcher does once
-         * it has forgotten the request, has its gap already, or the retry that covers it.
+         * The sessions it does not wait for that discarded what it sent, or lost their queue with a gap back to its
+         * start: one told again, as a dispatcher does once it has forgotten the request, has its gap already, or
+         * the retry that covers it.
          */
         final Set<Integer> discarded = new HashSet<>();
         /** When the API accepted it, or a snapshot complete said so, on the monotonic clock. */
@@ -3096,7 +3109,8 @@ final class RecoveryMachine {
 
     /**
      * A recovery that completed: its id, its place in the order sent, where its messages began, and the sessions it
-     * did not wait for that discarded them, which a discard told again tells nothing new.
+     * did not wait for that discarded them, or lost their queue with a gap back to where they began, which a discard
+     * told again tells nothing new.
      */
     private record Finished(long requestId, long seq, long from, Set<Integer> discarded) {}
 
