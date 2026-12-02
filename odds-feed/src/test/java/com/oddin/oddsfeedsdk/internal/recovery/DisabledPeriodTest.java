@@ -5,6 +5,7 @@ import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.mq.entities.ProducerStatusReason;
 import java.time.Duration;
@@ -592,5 +593,75 @@ class DisabledPeriodTest {
         assertThat(feed.statuses(LIVE))
                 .extracting(ProducerStatusChange::cause)
                 .doesNotContain(StatusCause.PROCESSING_DELAY);
+    }
+
+    /**
+     * An unsubscribed alive the alive channel received while the producer was disabled, which the actor handles
+     * after the client enabled the producer again but before the enable's fact: it is dropped, as every alive of
+     * the disabled time, so it gives up no recovery the producer accepted before the disable.
+     */
+    @Test
+    @Timeout(60)
+    void anUnsubscribedAliveReceivedWhileTheProducerWasDisabledGivesUpNoRecoveryWhenHandledAfterTheEnable() {
+        upWithACheckpoint();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        feed.accept(inFlight);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, false);
+        feed.clock.advance(Duration.ofSeconds(1));
+        long epoch = feed.producers.enableEpoch(LIVE);
+        long generated = feed.now();
+        Stamp received = feed.feedClock.stamp();
+
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, true);
+        feed.machine.alive(LIVE, generated, generated, received, false, epoch);
+        feed.handOverChanges();
+
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("the recovery is not given up")
+                .isEqualTo(inFlight.requestId());
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.UNSUBSCRIBED);
+    }
+
+    /**
+     * A subscribed alive the alive channel received while the producer was disabled, longer than the inactivity
+     * limit, which the actor handles after the client enabled the producer again but before the enable's fact: it
+     * is dropped, so no recovery is asked for at the enable before an alive received since says the producer is
+     * there.
+     */
+    @Test
+    @Timeout(60)
+    void aSubscribedAliveReceivedWhileTheProducerWasDisabledAsksForNothingAtTheEnable() {
+        long atDisable = upWithACheckpoint();
+        int before = feed.snapshots(LIVE).size();
+        feed.producers.setProducerState(LIVE, false);
+        for (int second = 1; second <= 60; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+            }
+            feed.machine.tick();
+        }
+        long epoch = feed.producers.enableEpoch(LIVE);
+        long generated = feed.now();
+        Stamp received = feed.feedClock.stamp();
+
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, true);
+        feed.machine.alive(LIVE, generated, generated, received, true, epoch);
+        feed.handOverChanges();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.snapshots(LIVE))
+                .as("not before an alive received since the enable")
+                .hasSize(before);
+
+        feed.alive(LIVE);
+        assertThat(feed.snapshots(LIVE)).hasSize(before + 1);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
     }
 }

@@ -436,7 +436,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     /**
      * An alive, never dropped but never queued one by one either: it joins its producer's slot, and
      * the slot is queued once until the actor takes it. A flood of alives costs one slot per
-     * producer of the list; one of a producer the list does not have is counted and dropped.
+     * producer of the list; one of a producer the list does not have is counted and dropped, and one that comes
+     * while the client has the producer disabled is dropped, as the dispatchers drop its messages.
      */
     @Override
     public void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
@@ -466,9 +467,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 return;
             }
             // as it was delivered, before the machine reads the producer's state: an alive that came while the client
-            // had the producer disabled does not count as one read since it was enabled again, however long it waited
-            // in the alive dispatcher or here
+            // had the producer disabled is dropped, as the dispatchers drop its messages, however long it waited in the
+            // alive dispatcher or here, so it takes no place in the slot of those that come after the enable; one that
+            // came before a change counts in its epoch
             long epoch = producers.enableEpochAt(producerId, stateChanges);
+            if (!producers.enabledIn(producerId, epoch)) {
+                return;
+            }
             var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
             var fresh = new boolean[1];
             alives.compute(producerId, (id, slot) -> {
