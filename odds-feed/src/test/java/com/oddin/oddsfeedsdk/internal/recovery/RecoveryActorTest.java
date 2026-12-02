@@ -194,6 +194,29 @@ class RecoveryActorTest {
     }
 
     /**
+     * The client disabled and enabled the producer before the feed built the actor: those changes reach no listener,
+     * and the actor starts from the epoch they left, so the producer is not taken for one changed since.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void changesMadeBeforeTheActorIsBuiltHoldNothingBack() throws InterruptedException {
+        producers.setProducerState(PRE, false);
+        producers.setProducerState(PRE, true);
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+
+        Request first = api.next();
+        session.snapshotComplete(PRE, first.requestId());
+        ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(up.down()).isFalse();
+        assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
+    /**
      * The discard and the completion of a recovery the producer was disabled through, which the actor handles after
      * the client has enabled the producer again but before the enable's fact: the producer still counts as disabled
      * then, so nothing is asked for and nothing told before the enable. The enable's recovery is the one asked, and
