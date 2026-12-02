@@ -3323,7 +3323,9 @@ final class RecoveryMachine {
     /**
      * Whether a session processes the producer late: its last sample older than the maximum
      * inactivity, or nothing taken for that long while alives say the producer sends. A session
-     * that has taken nothing yet counts as on time. Late takes an up producer down, without a
+     * that has taken nothing yet counts as on time, and the silence counts from the producer's last
+     * enable when that is later: the session dropped what it sent while the client had it disabled,
+     * which is recovered as such, and is no more silent for that. Late takes an up producer down, without a
      * recovery, as in 0.0.x; on time again brings it back.
      */
     private void checkDelay(Track track, long mono) {
@@ -3333,7 +3335,9 @@ final class RecoveryMachine {
             Lane lane = session.lanes.get(track.id);
             if (lane != null
                     && ((lane.age != UNKNOWN_AGE && lane.age > max && offsetFresh(track, mono))
-                            || (lane.lastAt != 0 && mono - lane.lastAt > max && aliveRecent(track, mono)))) {
+                            || (lane.lastAt != 0
+                                    && mono - Math.max(lane.lastAt, track.enabledAt) > max
+                                    && aliveRecent(track, mono)))) {
                 delayed = true;
             }
         }

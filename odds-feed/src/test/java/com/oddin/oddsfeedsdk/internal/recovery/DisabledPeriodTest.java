@@ -563,4 +563,34 @@ class DisabledPeriodTest {
         feed.alive(LIVE);
         assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
     }
+
+    /**
+     * After a disable longer than the inactivity limit the session has taken nothing of the producer since before
+     * it, and the alives say the producer sends: its silence counts from the enable, so it is not late for what it
+     * dropped, and the recovery of the disabled time brings the producer up, not down for a processing delay.
+     */
+    @Test
+    @Timeout(60)
+    void aSessionIsNotLateForWhatItDroppedWhileTheProducerWasDisabled() {
+        upWithACheckpoint();
+        feed.producers.setProducerState(LIVE, false);
+        for (int second = 1; second <= 60; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+                feed.sessionAlive(1, PRE);
+            }
+            feed.machine.tick();
+        }
+        feed.producers.setProducerState(LIVE, true);
+        feed.alive(LIVE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
+        feed.advance(Duration.ofSeconds(1));
+
+        feed.complete(recovery, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.PROCESSING_DELAY);
+    }
 }
