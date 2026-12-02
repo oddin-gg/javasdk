@@ -50,6 +50,13 @@ public interface Producer {
      * close in, and it keeps its last value after, so a client reads it at shutdown. 0.0.x reported
      * the last alive while the producer was up, which can be ahead of what was processed.
      *
+     * <p>It can go back while a session is late, that is while it processes the producer's messages
+     * later than the maximum inactivity: the broker's queue length limit may have dropped the oldest of
+     * them, so the point goes back to where the session was late from, and stays there until the
+     * recovery of what may have been dropped, asked for once the session is on time again, has
+     * completed. A client that saves the value while the feed runs may therefore save an earlier one
+     * than before; a restart from it recovers more, never less.
+     *
      * <p>It is not clamped to the producer's stateful recovery window: after a long downtime the
      * setter throws {@link IllegalArgumentException} for it. Catch that and pass 0, for a full
      * recovery:
