@@ -485,6 +485,54 @@ class RecoveryMachineTest {
                 .isEqualTo(first - behind);
     }
 
+    /**
+     * A session opened before the producer's first alive, no start set, an initial snapshot interval
+     * of 30 s: its start counts the interval back from the SDK's clock, the producer's being unknown.
+     * The first alive shows the producer an hour behind: the first recovery counts the interval back
+     * from the producer's clock, and keeps it. Opened before the feed's start and after it.
+     */
+    @Test
+    void theFirstAliveCountsTheInitialIntervalBackFromTheProducersClock() {
+        for (boolean openedBeforeStart : new boolean[] {true, false}) {
+            var feed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofSeconds(30)));
+            if (openedBeforeStart) {
+                feed.open(1, MessageInterest.ALL);
+            }
+            feed.start();
+            if (!openedBeforeStart) {
+                feed.open(1, MessageInterest.ALL);
+            }
+            feed.clock.advance(Duration.ofSeconds(1));
+            feed.machine.alive(PRE, feed.now() - Duration.ofHours(1).toMillis(), feed.feedClock.stamp(), true);
+            long want = feed.now()
+                    - Duration.ofHours(1).toMillis()
+                    - Duration.ofSeconds(30).toMillis();
+            String which = openedBeforeStart ? "opened before the start" : "opened after the start";
+            assertThat(feed.lastSnapshot(PRE).after())
+                    .as("the first recovery, " + which)
+                    .isEqualTo(Instant.ofEpochMilli(want));
+            assertThat(feed.machine.checkpoint(1, PRE))
+                    .as("the session's start, " + which)
+                    .isEqualTo(want);
+        }
+    }
+
+    /**
+     * As above, but the client set a start: the interval is not counted, and the start is capped at the
+     * producer's clock.
+     */
+    @Test
+    void aClientsStartIsCappedAtTheProducersClockWithoutTheInitialInterval() {
+        var feed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofSeconds(30)));
+        feed.producers.setProducerRecoveryFromTimestamp(PRE, feed.now());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(1));
+        long producerNow = feed.now() - Duration.ofHours(1).toMillis();
+        feed.machine.alive(PRE, producerNow, feed.feedClock.stamp(), true);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(producerNow));
+    }
+
     /** What a recovery clamped to the stateful window of 4320 minutes logs, at the level. */
     private static String clampLine(String level, Outbox.Call.Snapshot recovery, long gapStart) {
         var after = requireNonNull(recovery.after());

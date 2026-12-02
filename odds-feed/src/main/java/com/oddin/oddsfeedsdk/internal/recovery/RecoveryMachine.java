@@ -2343,10 +2343,13 @@ final class RecoveryMachine {
     /**
      * The producer's first alive has told its now, {@code now}, as it showed it at its receipt: what the
      * sessions took of the client's start before it, their checkpoints and the starts of their gaps, is
-     * capped at that now, as {@link #seed} caps it from then on. A mark a session took before, by the SDK's
+     * capped at that now, or at the start an initial snapshot interval counts back from it ({@link
+     * #unrecoveredStart}), as {@link #seed} caps it from then on. A mark a session took before, by the SDK's
      * clock as the dispatchers read it then, is capped the same: lowered, it only makes a recovery larger.
+     * Only before the producer's first recovery is asked for.
      */
     private void capSeeds(Track track, long now) {
+        now = unrecoveredStart(track, now);
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
@@ -2356,6 +2359,17 @@ final class RecoveryMachine {
                 }
             }
         }
+    }
+
+    /**
+     * What a session of a producer that has not been asked to recover may hold at most once the producer's
+     * clock shows its now at {@code point}: that point, or, with no start set by the client and an initial
+     * snapshot interval, the interval counted back from it, as a session that took its start before the
+     * producer's clock was known counted it back from the SDK's ({@link #gapStart}).
+     */
+    private long unrecoveredStart(Track track, long point) {
+        Duration initial = settings.initialSnapshotInterval();
+        return producers.recoveryFrom(track.id) == 0 && initial != null ? point - initial.toMillis() : point;
     }
 
     private boolean hasGaps(Track track) {
