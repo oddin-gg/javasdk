@@ -377,8 +377,14 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         return new SessionFacts() {
             @Override
             public void processed(
-                    long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
-                post(samples, new Fact.Processed(id, producerId, generatedAt, markAt, taken, epoch, requestId));
+                    long producerId,
+                    long generatedAt,
+                    long markAt,
+                    Stamp taken,
+                    long epoch,
+                    long requestId,
+                    long done) {
+                post(samples, new Fact.Processed(id, producerId, generatedAt, markAt, taken, epoch, requestId, done));
             }
 
             @Override
@@ -919,8 +925,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                         var mark,
                         var taken,
                         var epoch,
-                        var requestId) ->
-                    machine.processed(session, producer, generated, mark, taken, epoch, requestId);
+                        var requestId,
+                        var done) ->
+                    machine.processed(session, producer, generated, mark, taken, epoch, requestId, done);
                 case Fact.SessionAlive(
                         var session,
                         var producer,
@@ -1578,9 +1585,19 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         /** A producer's alive slot of id {@code slot} has something in it. */
         record Alives(long producerId, long slot) implements Fact {}
 
-        /** {@code epoch} is the epoch of the queue each session fact came from, its delivery's. */
+        /**
+         * {@code epoch} is the epoch of the queue each session fact came from, its delivery's; {@code done} when
+         * the message's handling ended, on the monotonic clock.
+         */
         record Processed(
-                int session, long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId)
+                int session,
+                long producerId,
+                long generatedAt,
+                long markAt,
+                Stamp taken,
+                long epoch,
+                long requestId,
+                long done)
                 implements Fact {}
 
         record SessionAlive(

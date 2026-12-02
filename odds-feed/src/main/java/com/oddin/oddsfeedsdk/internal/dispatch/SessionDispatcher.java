@@ -455,14 +455,15 @@ public final class SessionDispatcher implements AutoCloseable {
         } finally {
             if (told != null && !dropped && !dropsOnClose()) {
                 Long requestId = requestId(message);
-                // a live message carries no request id
+                // a live message carries no request id; its handling, the client's callback with it, ends now
                 told.processed(
                         producerId,
                         message.getTimestamp(),
                         mark,
                         taken,
                         delivery.epoch(),
-                        requestId == null ? 0 : requestId);
+                        requestId == null ? 0 : requestId,
+                        pipeline.clock().monoMillis());
             }
         }
     }
