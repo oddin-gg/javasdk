@@ -873,14 +873,16 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                         // every alive's offset before any of them can ask for a recovery: the window's start is
                         // read by the earliest clock they show, not by the latest alive's alone
                         for (AliveSlot.Seen alive : slot.all()) {
-                            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
+                            machine.offsetSeen(producer, alive.generatedAt(), alive.received(), alive.epoch());
                         }
                         afterOffsets.run();
                         AliveSlot.Seen first = slot.first();
-                        machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received());
+                        machine.clockSeen(
+                                producer, first.generatedAt(), first.markAt(), first.received(), first.epoch());
                         AliveSlot.Seen lowest = slot.lowest();
                         if (lowest != null && !lowest.equals(first)) {
-                            machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received());
+                            machine.clockSeen(
+                                    producer, lowest.generatedAt(), lowest.markAt(), lowest.received(), lowest.epoch());
                         }
                         for (AliveSlot.Seen alive : slot.inOrder()) {
                             machine.alive(

@@ -748,6 +748,61 @@ class DisabledPeriodTest {
     }
 
     /**
+     * An alive of the live producer that came before a disable and an enable, both handled before the actor hands its
+     * slot over: the machine ignores it as an alive, but its offset is kept for the window's start, as one of the
+     * epoch the producer has is: the producer's clock runs whatever the client's state of it.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveFromBeforeADisableAndAnEnableKeepsItsOffsetForTheWindowsStart() {
+        upWithACheckpoint();
+        long before = feed.producers.enableEpoch(LIVE);
+        long generated = feed.now();
+        Stamp received = feed.feedClock.stamp();
+        feed.producers.setProducerState(LIVE, false);
+        feed.producers.setProducerState(LIVE, true);
+        int kept = feed.machine.offsetsKept(LIVE);
+
+        feed.machine.offsetSeen(LIVE, generated, received, before);
+        assertThat(feed.machine.offsetsKept(LIVE)).as("from before the disable").isEqualTo(kept + 1);
+
+        feed.machine.offsetSeen(LIVE, generated, received, feed.producers.enableEpoch(LIVE));
+        assertThat(feed.machine.offsetsKept(LIVE))
+                .as("in the epoch the producer has")
+                .isEqualTo(kept + 2);
+    }
+
+    /**
+     * An alive of the live producer, which has sent none yet, that came before a disable and an enable both handled
+     * before the actor hands its slot over: the machine ignores it, so the producer's clock it shows caps no
+     * session's start either.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveFromBeforeADisableAndAnEnableCapsNoStartBeforeTheFirstAlive() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() - Duration.ofMinutes(5).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        long checkpoint = feed.machine.checkpoint(1, LIVE);
+        long before = feed.producers.enableEpoch(LIVE);
+        long earlier = checkpoint - Duration.ofMinutes(10).toMillis();
+        Stamp received = feed.feedClock.stamp();
+        feed.producers.setProducerState(LIVE, false);
+        feed.producers.setProducerState(LIVE, true);
+
+        feed.machine.clockSeen(LIVE, earlier, earlier, received, before);
+        assertThat(feed.machine.checkpoint(1, LIVE))
+                .as("from before the disable")
+                .isEqualTo(checkpoint);
+
+        feed.machine.clockSeen(LIVE, earlier, earlier, received, feed.producers.enableEpoch(LIVE));
+        assertThat(feed.machine.checkpoint(1, LIVE))
+                .as("in the epoch the producer has")
+                .isLessThan(checkpoint);
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, which takes no snapshot completes, up; session 2 has
      * taken a live message after live's last subscribed alive, then live says unsubscribed, and the API accepts its
      * recovery, which session 2's checkpoint is past the start of.

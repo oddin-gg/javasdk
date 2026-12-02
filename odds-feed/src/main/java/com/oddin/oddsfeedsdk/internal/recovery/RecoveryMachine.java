@@ -950,8 +950,9 @@ final class RecoveryMachine {
      * before its state is read.
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
-        offsetSeen(producerId, generatedAt, received);
-        alive(producerId, generatedAt, markAt, received, subscribed, producers.enableEpoch(producerId));
+        long epoch = producers.enableEpoch(producerId);
+        offsetSeen(producerId, generatedAt, received, epoch);
+        alive(producerId, generatedAt, markAt, received, subscribed, epoch);
     }
 
     /**
@@ -963,8 +964,10 @@ final class RecoveryMachine {
      * there. One of a disabled producer is kept, which {@link #alive} ignores: the offsets are of the producer's
      * clock, which runs while the client has it disabled, and one alive stamped ahead after the enabling, alone, would
      * move the window's start past the producer's clock.
+     *
+     * @param epoch as for {@link #alive}: kept in any
      */
-    void offsetSeen(long producerId, long generatedAt, Stamp received) {
+    void offsetSeen(long producerId, long generatedAt, Stamp received, long epoch) {
         Track track = tracks.get(producerId);
         if (track == null || generatedAt <= 0) {
             return;
@@ -983,13 +986,19 @@ final class RecoveryMachine {
      * one shows it at its own receipt, as {@link #alive} would have capped them had it been handled on its
      * own, not at the receipt of the later one it does hand over. Only lowered, so the earliest wins. The
      * earliest receipt told is the first alive's, which a later alive places again until the producer has a
-     * recovery in flight or completed. One {@link #alive} would ignore is ignored here too; after the first alive it changes nothing.
+     * recovery in flight or completed. One {@link #alive} would ignore is ignored here too, also for the enable epoch
+     * it came in; after the first alive it changes nothing.
      *
      * @param markAt as for {@link #alive}
+     * @param epoch as for {@link #alive}
      */
-    void clockSeen(long producerId, long generatedAt, long markAt, Stamp received) {
+    void clockSeen(long producerId, long generatedAt, long markAt, Stamp received, long epoch) {
         Track track = known(producerId);
-        if (track == null || !enabled(track) || generatedAt <= 0 || track.lastAliveAt != 0) {
+        if (track == null
+                || !enabled(track)
+                || !producers.enabledIn(producerId, epoch)
+                || generatedAt <= 0
+                || track.lastAliveAt != 0) {
             return;
         }
         long point = Math.min(markAt, received.wall());
