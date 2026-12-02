@@ -841,15 +841,16 @@ final class RecoveryMachine {
      *     clock and published, the monotonic one measures the alive interval and orders it against
      *     the recovery's acceptance
      * @param epoch the producer's enable epoch when the alive was delivered, {@link
-     *     Producers#enableEpochAt}: an alive that came while the client had the producer disabled, and is
-     *     handled once it is enabled again, is no alive read since the enabling
+     *     Producers#enableEpochAt}: an alive that came while the client had the producer disabled is ignored, as
+     *     the dispatchers drop its messages, also when it is handled once the producer is enabled again; and one
+     *     that came before the client disabled it is no alive read since the enabling
      *
      * <p>Its offset for the stateful recovery window's start is told with {@link #offsetSeen} before, with those of
      * the alives the actor joined with it.
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
         Track track = known(producerId);
-        if (track == null || !enabled(track)) {
+        if (track == null || !enabled(track) || !producers.enabledIn(producerId, epoch)) {
             return;
         }
         if (generatedAt <= 0) {
@@ -3739,9 +3740,9 @@ final class RecoveryMachine {
         long stateEpoch;
         /**
          * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read, taken when it was
-         * delivered: an alive read while the producer was disabled is ignored, so it is not one, and one that came
-         * while it was disabled counts in the epoch it came in. The tick brings the producer up only when this is the
-         * epoch it has now, so an alive from before the client disabled it says nothing of it.
+         * delivered: an alive read while the producer was disabled, or that came while it was disabled, is ignored,
+         * so it is not one. The tick brings the producer up only when this is the epoch it has now, so an alive from
+         * before the client disabled it says nothing of it.
          */
         long aliveEpoch;
         /** The request id of its latest recovery, in flight or ended; 0 before the first. */
