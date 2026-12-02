@@ -815,9 +815,27 @@ final class RecoveryMachine {
         track.offset = received.wall() - generatedAt;
         track.markOffset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
+        Stamp firstClock = track.firstClock;
+        if (firstClock == null) {
+            firstClock = received;
+            track.firstClock = received;
+            track.firstPoint = point;
+        }
         if (first) {
-            // the producer's clock as this alive shows it at its receipt, not when the actor handles it
-            capSeeds(track, point);
+            // the producer's clock as this alive shows it at its receipt, not when the actor handles it, or
+            // at the receipt of an earlier one joined in its slot as this alive's mark places it
+            long at = Math.min(point, pointAt(track, firstClock));
+            track.firstPoint = Math.min(track.firstPoint, at);
+            capSeeds(track, at);
+        } else if (track.lastRequestId == 0) {
+            // nothing asked for yet: an alive that places the producer's clock at the first alive's receipt
+            // earlier than it was placed - the first stamped ahead, say - takes the sessions' starts back to it,
+            // as the two joined in one slot would; once a recovery was asked for, no alive lowers them
+            long at = pointAt(track, firstClock);
+            if (at < track.firstPoint) {
+                track.firstPoint = at;
+                capSeeds(track, at);
+            }
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, received.wall()));
         if (track.inactive) {
@@ -850,8 +868,9 @@ final class RecoveryMachine {
      * An alive the actor joined with others in one slot and does not hand over itself: before the machine
      * has handled an alive of the producer, the sessions' starts are capped at the producer's clock as this
      * one shows it at its own receipt, as {@link #alive} would have capped them had it been handled on its
-     * own, not at the receipt of the later one it does hand over. Only lowered, so the earliest wins. One
-     * {@link #alive} would ignore is ignored here too; after the first alive it changes nothing.
+     * own, not at the receipt of the later one it does hand over. Only lowered, so the earliest wins. The
+     * earliest receipt told is the first alive's, which a later alive places again until the first recovery is
+     * asked for. One {@link #alive} would ignore is ignored here too; after the first alive it changes nothing.
      *
      * @param markAt as for {@link #alive}
      */
@@ -860,7 +879,16 @@ final class RecoveryMachine {
         if (track == null || !enabled(track) || generatedAt <= 0 || track.lastAliveAt != 0) {
             return;
         }
-        capSeeds(track, Math.min(markAt, received.wall()));
+        long point = Math.min(markAt, received.wall());
+        Stamp firstClock = track.firstClock;
+        if (firstClock == null || received.mono() < firstClock.mono()) {
+            // the earliest receipt is the first alive's, whichever of the slot's alives is told first
+            track.firstClock = received;
+            track.firstPoint = firstClock == null ? point : Math.min(track.firstPoint, point);
+        } else {
+            track.firstPoint = Math.min(track.firstPoint, point);
+        }
+        capSeeds(track, point);
     }
 
     /**
@@ -1849,8 +1877,12 @@ final class RecoveryMachine {
      * whose clock is really ahead, is that each recovery repeats up to that lead.
      */
     private long pointNow(Track track) {
-        var now = clock.stamp();
-        return Math.min(now.wall() - corrected(track, track.markOffset, now), now.wall());
+        return pointAt(track, clock.stamp());
+    }
+
+    /** The producer's clock at a reading, as {@link #pointNow} places a point at it, by the last alive's mark. */
+    private static long pointAt(Track track, Stamp at) {
+        return Math.min(at.wall() - corrected(track, track.markOffset, at), at.wall());
     }
 
     /**
@@ -3151,6 +3183,16 @@ final class RecoveryMachine {
         long markOffset;
         /** The SDK's wall clock minus its monotonic one, at the reading the offset was measured on. */
         long skew;
+        /**
+         * When the SDK received the earliest alive of the producer the machine was told of, null before; and
+         * {@link #firstPoint}, the producer's clock then, as a point is placed at it, the earliest any alive has
+         * placed it: until the producer's first recovery is asked for, an alive that places it earlier takes
+         * the sessions' starts back to it.
+         */
+        @Nullable
+        Stamp firstClock;
+
+        long firstPoint;
         /** How often the producer sends an alive, in millis, a moving average. */
         long aliveInterval;
         /** Whether the producer went too long without an alive, and no alive has come since. */
