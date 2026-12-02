@@ -108,7 +108,7 @@ Differences that stop compilation or change a type, from [`odds-feed/src/test/re
 
 ## 5. Check the behaviour
 
-The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system-tests/KNOWN-DIFFERENCES.md) (KD-1 to KD-45; KD-8 and KD-10 were withdrawn), summarized in each release's notes and, one line each, in the table below. The ones most clients meet:
+The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system-tests/KNOWN-DIFFERENCES.md) (KD-1 to KD-46; KD-8 and KD-10 were withdrawn), summarized in each release's notes and, one line each, in the table below. The ones most clients meet:
 
 - **Start with the API down (KD-36).** 0.0.x's start fetched whoami once and failed within seconds when the API was down. 1.0's start fetches whoami and the producer list, and tries again, a second apart, until both answered or the startup deadline passed: three HTTP timeouts, **90 seconds by default**. A first manager call or a readiness check that failed fast now waits up to 90 s, and so does each retry, because a failed start keeps nothing. If you want a quick failure, set `setStartupTimeout(Duration.ofSeconds(10))`; it also rides out only an outage that short. A feed you give up on must be closed: its events thread and watchdog stay until `close()`.
 - **`open()` is one-shot (KD-34).** After a failure, `close()` and build a new `OddsFeed`.
@@ -169,6 +169,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 | 43 | A step of the wall clock does not move the recovery's deadlines. | Nothing. |
 | 44 | A negative initial snapshot interval is refused. | Do not pass one. |
 | 45 | A token that is not visible ASCII (a trailing newline, a space, a control or non-ASCII character) is refused by `setAccessToken`. | Trim what you read from a file or the environment. |
+| 46 | A producer enabled again with `setProducerState` is down with `ENABLED_AGAIN` until a recovery of what it sent while disabled completes, however short the disable. | Expect a down and an up at each enable. |
 
 Then use the new things: node ids and the other [onboarding checklist](integration-guide.md#onboarding-checklist) items, `getHealth()` (it has a part for the API, which reads `STALLED` when the API refuses the access token), `onHealthEvent`, the eager preload, `Tournament.getIconPath()`, `Tournament.getCompetitorIds()` and `Sport.getTournamentIds()`, and the [examples](../examples/odds-feed-1.0).
 
