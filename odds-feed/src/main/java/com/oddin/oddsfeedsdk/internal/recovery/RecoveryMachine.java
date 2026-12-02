@@ -1545,7 +1545,10 @@ final class RecoveryMachine {
      * period was too short for a message or a tick, so every session that remembered a disabled start has a gap
      * from there, joined with the one it has. The producer is down for them, and a recovery from the earliest is
      * asked for through the usual path, with its limits, backoff and the window's clamp; it is up once a recovery
-     * that covers them completes. A recovery in flight was asked for before the disable, so it covers none of them.
+     * that covers them completes. Down with {@link StatusCause#ENABLED_AGAIN}, unless a gap of a stronger cause is
+     * open, which keeps its own: a safety net reset's, as {@link #downWhileResetting} puts it, or the producer's
+     * own gap, which keeps the cause the producer is down for. A lost queue's gap and a discarded recovery's are
+     * no stronger: what the sessions dropped is what is recovered now. A recovery in flight was asked for before the disable, so it covers none of them.
      * The inactivity counts from now: a producer disabled longer than the maximum inactivity is not silent for
      * that. An enable with no disable before it changes nothing.
      */
@@ -1564,7 +1567,12 @@ final class RecoveryMachine {
                 lane.disabledFrom = NOT_DISABLED;
             }
         }
-        if (hasDownGaps(track)) {
+        if (hasAfterResetGap(track)) {
+            markDown(track, StatusCause.SAFETY_NET_RESET);
+        } else if (track.gap != null && track.down) {
+            // an unsubscribed alive or a silence opened it, before the disable, and the producer is down for it
+            LOG.debug("Producer {} enabled again with its own gap open: it stays down for {}", track.id, track.cause);
+        } else if (hasDownGaps(track)) {
             markDown(track, StatusCause.ENABLED_AGAIN);
         }
         maybeRequest(track, mono);

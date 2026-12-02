@@ -342,6 +342,34 @@ class DisabledPeriodTest {
     }
 
     @Test
+    void theProducersOwnGapOpenAtTheEnableKeepsItsCauseAndTheDisabledTimeIsRecoveredAfterIt() {
+        long atDisable = upWithACheckpoint();
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(LIVE);
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.UNSUBSCRIBED);
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause())
+                .as("the stronger cause of the gap the producer opened itself")
+                .isEqualTo(StatusCause.UNSUBSCRIBED);
+        feed.complete(inFlight, 1);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("the disabled time is not covered yet")
+                .isTrue();
+        Outbox.Call.Snapshot after = feed.lastSnapshot(LIVE);
+        assertThat(after.requestId()).isNotEqualTo(inFlight.requestId());
+        assertThat(after.after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+        feed.complete(after, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.ENABLED_AGAIN);
+    }
+
+    @Test
     void aSecondDisableKeepsTheFirstStartAndASecondEnableDoesNothingNew() {
         long atDisable = upWithACheckpoint();
         feed.producers.setProducerState(LIVE, false);

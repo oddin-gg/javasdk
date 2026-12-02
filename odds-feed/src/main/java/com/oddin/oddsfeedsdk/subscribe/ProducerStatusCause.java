@@ -55,7 +55,9 @@ public enum ProducerStatusCause {
      * Down: the client disabled the producer with {@code setProducerState} and enabled it again. The
      * sessions dropped the producer's messages meanwhile, so each misses what came after where it had
      * got to at the disable, however short the disabled period was; a recovery from there is asked for,
-     * and the producer is up when it completes. Reason {@code OTHER}.
+     * and the producer is up when it completes. A safety-net reset's gap, or the producer's own gap after an
+     * alive that said unsubscribed or a silence, open at the enable keeps its own cause instead. Reason {@code
+     * OTHER}.
      */
     ENABLED_AGAIN
 }
