@@ -163,13 +163,14 @@ class QueueEpochTest {
         feed.machine.resetDone(1, feed.resetNumbers.getLast(), true, 1, 2);
         recoveredFromTheLoss();
         assertThat(preCause())
-                .as("recovered, and late still by the old queue's samples")
-                .isEqualTo(StatusCause.PROCESSING_DELAY);
+                .as("recovered: how late the session was went with the queue the reset replaced, and the recovery"
+                        + " after the reset asked from where it was late")
+                .isEqualTo(StatusCause.RECOVERY_COMPLETED);
 
         // the queue the reset bound
         live(2, Duration.ZERO);
         feed.advance(Duration.ofMillis(10));
-        assertThat(preCause()).isEqualTo(StatusCause.DELAY_STABILIZED);
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
         // the queue it closed
         live(1, LATE);
         feed.advance(Duration.ofMillis(10));

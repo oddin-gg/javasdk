@@ -1119,6 +1119,10 @@ class RecoveryMachineTest {
                     .as("from the oldest gap: the silence's, at the last alive before")
                     .isBeforeOrEqualTo(Instant.ofEpochMilli(processed));
             feed.complete(first, 1);
+            // the session has handled something it took since, which moves no checkpoint: nothing it took before the
+            // snapshot complete is still on its way to the machine, so a loss starts where the completion moved it
+            long stamp = feed.now() + Duration.ofHours(1).toMillis();
+            feed.machine.sessionAlive(1, PRE, stamp, feed.now(), Stamp.of(feed.now()), false);
             String which = aheadAlives + " alives ahead, the request at " + Instant.ofEpochMilli(requestedAt);
             assertThat(feed.machine.checkpoint(1, PRE))
                     .as("the checkpoint once the snapshot completed, " + which)
@@ -1175,6 +1179,10 @@ class RecoveryMachineTest {
         long requestedAt = feed.now();
         assertThat(first.after()).isEqualTo(Instant.ofEpochMilli(requestedAt - 2_000));
         feed.complete(first, 1);
+        // the session has handled something it took since, which moves no checkpoint: nothing it took before the
+        // snapshot complete is still on its way to the machine, so a loss starts where the completion moved it
+        long stamp = feed.now() + lead;
+        feed.machine.sessionAlive(1, PRE, stamp, stamp, Stamp.of(feed.now()), false);
         assertThat(feed.machine.checkpoint(1, PRE))
                 .as("the request's time, no later than the SDK's clock")
                 .isEqualTo(requestedAt);
@@ -2904,7 +2912,7 @@ class RecoveryMachineTest {
     }
 
     @Test
-    void aSessionThatProcessesLateTakesTheProducerDownWithoutARecoveryUntilItCatchesUp() {
+    void aSessionThatProcessesLateTakesTheProducerDownAndOnTimeAgainAsksForWhatItMayHaveMissed() {
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -2919,9 +2927,16 @@ class RecoveryMachineTest {
 
         feed.live(1, PRE, Duration.ofSeconds(1));
         feed.advance(Duration.ofMillis(10));
+        // nothing is asked while the session is late; on time again, a recovery from where it began to be late
+        assertThat(feed.snapshots(PRE)).hasSize(2);
+        ProducerStatusChange onTime = requireNonNull(feed.lastStatus(PRE));
+        assertThat(onTime.down()).isTrue();
+        assertThat(onTime.cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+        assertThat(onTime.delayed()).isFalse();
+        feed.complete(feed.lastSnapshot(PRE), 1);
         ProducerStatusChange back = requireNonNull(feed.lastStatus(PRE));
         assertThat(back.down()).isFalse();
-        assertThat(back.cause()).isEqualTo(StatusCause.DELAY_STABILIZED);
+        assertThat(back.cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
         assertThat(back.reason()).isEqualTo(ProducerStatusReason.RETURNED_FROM_INACTIVITY);
         assertThat(back.delayed()).isFalse();
     }
@@ -3091,6 +3106,9 @@ class RecoveryMachineTest {
         feed.open(2, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1, 2);
+        // session 1 has handled something it took after its first recoveries' snapshot completes, which moves no
+        // checkpoint: a loss starts where they moved it
+        feed.machine.sessionAlive(1, LIVE, feed.now(), Stamp.of(feed.now()), false);
         feed.clock.advance(Duration.ofSeconds(10));
         // session 2 has taken a live message since, session 1 nothing: their checkpoints differ
         feed.live(2, LIVE, Duration.ZERO);
@@ -3628,6 +3646,9 @@ class RecoveryMachineTest {
         var split = splitFeed();
         split.bothUp(1);
         Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        // session 1 has handled something it took after its snapshot complete, which moves no checkpoint: a loss
+        // starts where the completion moved it
+        split.machine.sessionAlive(1, LIVE, split.now(), Stamp.of(split.now()), false);
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
         Outbox.Call.Snapshot refused = split.lastSnapshot(LIVE);
@@ -3762,6 +3783,11 @@ class RecoveryMachineTest {
         split.advance(Duration.ofSeconds(1));
         assertThat(split.producers.isProducerDown(LIVE)).isTrue();
         split.complete(again, 1);
+        // and what session 1's queue may have dropped while it was late is asked for once the retry is done
+        Outbox.Call.Snapshot delay = split.lastSnapshot(LIVE);
+        assertThat(delay.requestId()).isNotEqualTo(again.requestId());
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        split.complete(delay, 1);
         assertThat(split.producers.isProducerDown(LIVE)).isFalse();
     }
 
@@ -3882,6 +3908,9 @@ class RecoveryMachineTest {
         Harness split = splitFeedRecoveringLivesOwnGap();
         Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
         split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        // and has handled something it took since, which moves no checkpoint: nothing it took before its marker is
+        // still on its way to the machine
+        split.machine.sessionAlive(1, LIVE, split.now(), Stamp.of(split.now()), false);
         long checkpoint = split.machine.checkpoint(1, LIVE);
         assertThat(Instant.ofEpochMilli(checkpoint))
                 .as("its marker moved it to the request")
@@ -3906,6 +3935,9 @@ class RecoveryMachineTest {
         Outbox.Call.Snapshot next = split.lastSnapshot(LIVE);
         assertThat(next.requestId()).as("asked for the session opened").isNotEqualTo(recovery.requestId());
         split.complete(next, 1, 3);
+        // and has handled something it took since, which moves no checkpoint: nothing it took before its marker is
+        // still on its way to the machine
+        split.machine.sessionAlive(3, LIVE, split.now(), Stamp.of(split.now()), false);
         long checkpoint = split.machine.checkpoint(3, LIVE);
         assertThat(Instant.ofEpochMilli(checkpoint)).isAfter(recovery.after());
 
@@ -6379,9 +6411,15 @@ class RecoveryMachineTest {
         assertThat(late.cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
         assertThat(feed.statuses(PRE)).noneMatch(change -> change.cause() == StatusCause.RECOVERY_COMPLETED);
 
+        // on time again: what the queue may have dropped while the session was late is asked for, and the
+        // producer is up once that completes
         feed.live(1, PRE, Duration.ofSeconds(1));
         feed.advance(Duration.ofMillis(10));
-        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.DELAY_STABILIZED);
+        Outbox.Call.Snapshot delay = feed.lastSnapshot(PRE);
+        assertThat(delay.requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+        feed.complete(delay, 1);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
     }
 
     @Test
@@ -6466,6 +6504,8 @@ class RecoveryMachineTest {
         assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
         feed.live(1, PRE, Duration.ofSeconds(1));
         feed.advance(Duration.ofMillis(10));
+        // up once the recovery of what the queue may have dropped while the session was late completes
+        feed.complete(feed.lastSnapshot(PRE), 1);
         assertThat(feed.statuses(PRE))
                 .filteredOn(change -> !change.down())
                 .extracting(ProducerStatusChange::cause)
