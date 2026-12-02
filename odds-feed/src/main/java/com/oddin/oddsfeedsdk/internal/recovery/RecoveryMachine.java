@@ -1775,8 +1775,9 @@ final class RecoveryMachine {
 
     /**
      * Where a recovery starts: the oldest open gap, clamped to the producer's stateful recovery
-     * window and capped at the producer's now; for none, 0.0.x's initial snapshot interval when
-     * set, else 0 for a full snapshot.
+     * window and capped at the producer's now, but never before the window's start, where a
+     * producer ahead of the SDK by more than its window would put it; for none, 0.0.x's initial
+     * snapshot interval when set, else 0 for a full snapshot.
      */
     private long after(Track track, long oldestGap) {
         return after(track, oldestGap, 0);
@@ -1786,12 +1787,15 @@ final class RecoveryMachine {
     private long after(Track track, long oldestGap, long margin) {
         long after = oldestGap;
         int window = track.producer.getStatefulRecoveryWindowInMinutes();
-        if (after != 0 && window > 0) {
-            // the window counts back from now by the producer's clock, as the gaps' starts are
-            after = Math.max(
-                    after, producerNow(track) - Duration.ofMinutes(window).toMillis() + margin);
+        if (after == 0 || window <= 0) {
+            return capped(track, after);
         }
-        return capped(track, after);
+        // the window counts back from now by the producer's clock, as the gaps' starts are
+        long windowStart = producerNow(track) - Duration.ofMinutes(window).toMillis() + margin;
+        // a producer's clock ahead of the SDK's by more than its window: the cap at the SDK's clock would
+        // ask from before the window, which the API refuses; the window's start is all there is to ask for,
+        // as for any gap older than the window. Only the start asked for lies ahead of the SDK's clock then.
+        return Math.max(capped(track, Math.max(after, windowStart)), windowStart);
     }
 
     /**

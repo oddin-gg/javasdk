@@ -370,6 +370,56 @@ class RecoveryMachineTest {
                 .isEqualTo(producerNow);
     }
 
+    /**
+     * A producer's clock steadily ahead of the SDK's by more than its stateful window, 90 minutes
+     * against 60: the session takes live messages after the first recovery, then loses its queue.
+     * The recovery after the loss asks from the window's start, all there is to ask for, with the
+     * warning of a recovery clamped to the window: capped at the SDK's clock, its start would lie half
+     * an hour before the window, which the API refuses. The checkpoint stays at the SDK's clock.
+     */
+    @Test
+    void aRecoveryOfAProducerAheadOfTheSdkByMoreThanItsWindowAsksFromTheWindowsStart() {
+        long lead = Duration.ofMinutes(90).toMillis();
+        var feed = new Harness(Harness.settings(), false, 60);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        long ahead = feed.now() + lead;
+        // ahead for longer than the alive dispatcher's minute, so marked as stamped
+        feed.machine.alive(PRE, ahead, ahead, feed.feedClock.stamp(), true);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        for (int i = 0; i < 3; i++) {
+            feed.clock.advance(Duration.ofSeconds(10));
+            ahead = feed.now() + lead;
+            feed.machine.alive(PRE, ahead, ahead, feed.feedClock.stamp(), true);
+            feed.machine.processed(1, PRE, ahead, ahead, feed.feedClock.stamp(), 0);
+        }
+        long checkpoint = feed.machine.checkpoint(1, PRE);
+        assertThat(checkpoint).as("the checkpoint, at the SDK's clock").isEqualTo(feed.now());
+        int before = feed.snapshots(PRE).size();
+        try (var log = LogCapture.of(RecoveryMachine.class)) {
+            feed.machine.channelLost(1);
+            feed.machine.channelReopened(1);
+            ahead = feed.now() + lead;
+            feed.machine.alive(PRE, ahead, ahead, feed.feedClock.stamp(), true);
+            assertThat(feed.snapshots(PRE)).as("a recovery after the loss").hasSize(before + 1);
+            var recovery = feed.lastSnapshot(PRE);
+            var windowStart = Instant.ofEpochMilli(
+                    feed.now() + lead - Duration.ofMinutes(60).toMillis());
+            assertThat(recovery.after()).as("the recovery's start").isEqualTo(windowStart);
+            assertThat(log.lines())
+                    .contains("WARN Recovery " + recovery.requestId() + " of producer 1: the gap began at "
+                            + Instant.ofEpochMilli(checkpoint)
+                            + ", before the producer's stateful recovery window of 60"
+                            + " minutes; asking from " + windowStart
+                            + ", so PT30M of what the producer sent cannot be recovered");
+        }
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("the checkpoint once the recovery completed, at the SDK's clock when it was asked for")
+                .isEqualTo(feed.now());
+        assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(feed.now()));
+    }
+
     /** What a recovery clamped to the stateful window of 4320 minutes logs, at the level. */
     private static String clampLine(String level, Outbox.Call.Snapshot recovery, long gapStart) {
         var after = requireNonNull(recovery.after());
