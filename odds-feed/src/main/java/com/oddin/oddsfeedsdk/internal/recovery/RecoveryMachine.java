@@ -364,6 +364,10 @@ final class RecoveryMachine {
      * client set, or from nothing - a full snapshot. Each producer asks at its first alive, as in
      * 0.0.x, once the transport has reported its first {@link #connectionUp}.
      *
+     * <p>What a producer the client has disabled by then sends from now on is dropped until the enable,
+     * and before its first alive its clock is not known: that alive caps the sessions' starts at the
+     * start as well, as at a {@link #producerDisabled disable} before its first alive.
+     *
      * <p>A gap a session's lane got before - the connection down or its channel lost, told before
      * the start - is replaced, not joined: nothing was received before the start, so there is
      * nothing more to miss than the seed says, and joining it at the checkpoint 0 it started from
@@ -383,6 +387,13 @@ final class RecoveryMachine {
                 // the start it got - an initial interval counted back from now, say - is where a
                 // later loss starts too, while the session has processed nothing to move it
                 lane.checkpoint = gap.from;
+            }
+        }
+        for (Track track : tracks.values()) {
+            if (track.lastAliveAt == 0 && !producers.enabledIn(track.id, track.stateEpoch)) {
+                // disabled before the start, as far as the machine was told: what it sends from now on is dropped
+                // until the enable, and its first alive, which comes after, places the start on its clock
+                track.disabledClock = clock.stamp();
             }
         }
     }
@@ -894,6 +905,13 @@ final class RecoveryMachine {
             long at = Math.min(point, pointAt(track, firstClock));
             track.firstPoint = Math.min(track.firstPoint, at);
             capSeeds(track, at);
+            Stamp disabledClock = track.disabledClock;
+            if (disabledClock != null) {
+                // disabled before this alive told the producer's clock: what it dropped came after the disable, which
+                // a start ahead of that clock, kept as the disabled start, must not pass
+                track.disabledClock = null;
+                capSeeds(track, pointAt(track, disabledClock));
+            }
         } else if (!track.everRecovered && track.active == null) {
             // no recovery completed nor in flight: an alive that places the producer's clock at the first alive's
             // receipt earlier than it was placed - the first stamped ahead, say - takes the sessions' starts back
@@ -1525,7 +1543,9 @@ final class RecoveryMachine {
      * disabled start holds the resume point back and keeps the producer from coming up, and once the producer is
      * {@link #producerEnabled enabled again} it is a gap. A second disable before an enable changes nothing: the
      * first start is kept. Before the start nothing is remembered: every session starts from the seed then, which
-     * the disabled time comes after.
+     * the disabled time comes after. Before the producer's first alive its clock is not known, and a start ahead of
+     * it, which the first alive caps, is no start for the disabled time: the first alive caps the starts at the
+     * disable as well.
      *
      * @param epoch the producer's {@link Producers#enableEpoch} this change raised it to
      */
@@ -1540,6 +1560,9 @@ final class RecoveryMachine {
             return;
         }
         track.disabled = true;
+        if (track.lastAliveAt == 0 && track.disabledClock == null) {
+            track.disabledClock = clock.stamp();
+        }
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
@@ -3738,6 +3761,12 @@ final class RecoveryMachine {
          * changed the state and the machine has not been told yet (see {@link RecoveryMachine#enabledAsHeard}).
          */
         long stateEpoch;
+        /**
+         * The SDK's clock at a disable the machine was told of before the producer's first alive, which places it on
+         * the producer's clock; null for none.
+         */
+        @Nullable
+        Stamp disabledClock;
         /**
          * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read, taken when it was
          * delivered: an alive read while the producer was disabled, or that came while it was disabled, is ignored,
