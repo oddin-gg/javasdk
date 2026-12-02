@@ -149,6 +149,15 @@ final class RecoveryMachine {
      */
     private static final Duration WINDOW_MARGIN = Duration.ofMinutes(10);
 
+    /**
+     * How long an alive's offset counts for the stateful recovery window's start, by the monotonic clock:
+     * the minute the alive dispatcher keeps the offsets for its marks.
+     */
+    private static final long OFFSET_MINUTE = Duration.ofMinutes(1).toMillis();
+
+    /** The most offsets a producer keeps for the window's start, as the alive dispatcher keeps at most. */
+    private static final int OFFSETS_KEPT = 64;
+
     /** A sample's age when the producer's clock offset is not known. */
     private static final long UNKNOWN_AGE = Long.MIN_VALUE;
 
@@ -822,6 +831,7 @@ final class RecoveryMachine {
         track.offset = received.wall() - generatedAt;
         track.markOffset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
+        keepOffset(track, ClockOffset.measured(generatedAt, received), received.mono());
         Stamp firstClock = track.firstClock;
         if (firstClock == null) {
             firstClock = received;
@@ -1874,7 +1884,8 @@ final class RecoveryMachine {
      * Where a recovery starts: the oldest open gap, clamped to the producer's stateful recovery
      * window and capped at the producer's now, but never before the window's start, where a
      * producer ahead of the SDK by more than its window would put it; for none, 0.0.x's initial
-     * snapshot interval when set, else 0 for a full snapshot.
+     * snapshot interval when set, else 0 for a full snapshot. The window counts back from the
+     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}).
      */
     private long after(Track track, long oldestGap) {
         return after(track, oldestGap, 0);
@@ -1887,12 +1898,44 @@ final class RecoveryMachine {
         if (after == 0 || window <= 0) {
             return capped(track, after);
         }
-        // the window counts back from now by the producer's clock, as the gaps' starts are
-        long windowStart = producerNow(track) - Duration.ofMinutes(window).toMillis() + margin;
-        // a producer's clock ahead of the SDK's by more than its window: the cap at the SDK's clock would
-        // ask from before the window, which the API refuses; the window's start is all there is to ask for,
-        // as for any gap older than the window. Only the start asked for lies ahead of the SDK's clock then.
+        // the window counts back from now by the producer's clock, as the gaps' starts are; by the earliest the
+        // alives of the minute show, so one stamped ahead moves the start past nothing the producer sent
+        long windowStart = windowNow(track) - Duration.ofMinutes(window).toMillis() + margin;
+        // a producer's clock ahead of the SDK's by more than its window, as every alive of the minute shows it: the
+        // cap at the SDK's clock would ask from before the window, which the API refuses; the window's start is all
+        // there is to ask for, as for any gap older than the window. Only the start asked for lies ahead of the SDK's
+        // clock then.
         return Math.max(capped(track, Math.max(after, windowStart)), windowStart);
+    }
+
+    /**
+     * The producer's clock now as the earliest of the alives of the last minute shows it, by the largest of
+     * their offsets as of this moment: what the stateful recovery window counts back from. The last alive's
+     * alone, stamped ahead of a producer on time or at the SDK's clock by a producer behind, would move the
+     * window's start past the producer's clock and a recovery's start with it, so what lies between is never
+     * asked for. A producer ahead of the SDK by more than its window has its window's start ahead of the
+     * SDK's clock only once every alive of the minute shows it so, a minute after its clock went ahead.
+     */
+    private long windowNow(Track track) {
+        var now = clock.stamp();
+        long largest = offsetAt(track, now);
+        for (Measured measured : track.offsets) {
+            largest = Math.max(largest, measured.offset().at(now));
+        }
+        return now.wall() - largest;
+    }
+
+    /**
+     * Keeps the offset an alive shows among those of the last minute, as the alive dispatcher keeps them for
+     * its marks: the newest one older than the minute stays, as the one before a lone alive.
+     */
+    private static void keepOffset(Track track, ClockOffset offset, long mono) {
+        List<Measured> offsets = track.offsets;
+        offsets.add(new Measured(offset, mono));
+        while (offsets.size() > OFFSETS_KEPT
+                || (offsets.size() > 1 && offsets.get(1).mono() < mono - OFFSET_MINUTE)) {
+            offsets.removeFirst();
+        }
     }
 
     /**
@@ -1908,8 +1951,9 @@ final class RecoveryMachine {
     /**
      * The producer's clock now as its last alive shows it: the SDK's wall clock less that alive's
      * offset, as of this moment. Two readings of one clock, for what is compared with the producer's
-     * own timestamps: a message's age, whether a message was sent before a request, the stateful
-     * recovery window, a checkpoint after the producer's clock. Points are placed by {@link #pointNow}.
+     * own timestamps: a message's age, whether a message was sent before a request, a checkpoint
+     * after the producer's clock. Points are placed by {@link #pointNow}, the stateful recovery
+     * window's start by {@link #windowNow}.
      */
     private long producerNow(Track track) {
         var now = clock.stamp();
@@ -3249,6 +3293,11 @@ final class RecoveryMachine {
         /** The SDK's wall clock minus its monotonic one, at the reading the offset was measured on. */
         long skew;
         /**
+         * The offsets the alives of the last minute showed, measured on their stamps as {@link #offset} is, oldest
+         * first, with the newest one older than the minute: what the stateful recovery window's start is read by.
+         */
+        final List<Measured> offsets = new ArrayList<>();
+        /**
          * When the SDK received the earliest alive of the producer the machine was told of, null before; and
          * {@link #firstPoint}, the producer's clock then, as a point is placed at it, the earliest any alive has
          * placed it: while the producer has neither completed a recovery nor one in flight, an alive that places it
@@ -3565,6 +3614,9 @@ final class RecoveryMachine {
 
     /** What a lane may still hold of completed recoveries: see {@link Lane#owed}. */
     private record Owed(long from, long until) {}
+
+    /** The offset an alive showed, and when the SDK received it, on the monotonic clock. */
+    private record Measured(ClockOffset offset, long mono) {}
 
     /** An event recovery waiting for a session's reset to be done. */
     private record DeferredEvent(
