@@ -321,9 +321,11 @@ jobs:
     # deliver against a real broker (a Testcontainer, so it needs the runner's Docker). Each prints
     # its seed, and -Dstress.seed=N reruns it. It runs beside the other jobs, so it adds no wall-clock
     # time. odds-feed and test-fakes do not use the legacy SDK, so scripts/fetch-sdk.sh is not needed.
+    # It also runs the delay gap's randomized invariant test on more seeds than the build job's sixteen.
     name: Stress
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # the job took about five minutes; the invariant test's 2000 seeds add about two and a half locally
+    timeout-minutes: 20
     # the repository is all it reads
     permissions:
       contents: read
@@ -355,11 +357,14 @@ jobs:
       - name: Run the stress scenarios
         # -Dgroups=stress runs the tagged scenarios and nothing else, and -Dstress.excluded=none
         # lifts the exclusion the normal build has. Nothing is packaged, so it stops at test.
+        # -Drecovery.invariant.seeds: how many seeds the randomized invariant test runs, each in
+        # four variants, from seed 1000; a failure prints its seed and the steps that led to it.
         run: >-
           ./mvnw --batch-mode --no-transfer-progress ${REVISION:+-Drevision=$REVISION}
           -pl odds-feed -am test
           -Dgroups=stress -Dstress.excluded=none -Djacoco.skip=true
           -Dsurefire.failIfNoSpecifiedTests=false
+          -Drecovery.invariant.seeds=2000
         env:
           REVISION: '${{ inputs.revision }}'
 
