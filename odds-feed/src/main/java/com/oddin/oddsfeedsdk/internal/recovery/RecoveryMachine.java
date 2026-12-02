@@ -1206,8 +1206,11 @@ final class RecoveryMachine {
      * is told the same: the gap its reset leaves starts at its checkpoint,
      * which may be past where the discarded recovery began, and the recoveries the reset gives up are only those
      * still in flight. Once the feed is closing, see {@link #discardedAtClose}.
+     *
+     * @param eventRecovery whether the request was an event recovery, as the actor asked for it: one the machine no
+     *     longer remembers asks for nothing, as one in flight asks for nothing of a session it does not wait for
      */
-    void recoveryDiscarded(int id, long producerId, long requestId) {
+    void recoveryDiscarded(int id, long producerId, long requestId, boolean eventRecovery) {
         Track track = known(producerId);
         if (track == null || requestId == 0) {
             return;
@@ -1260,16 +1263,25 @@ final class RecoveryMachine {
                 droppedAgain(track, session, finished.from());
                 downWhileDropped(track);
             }
-        } else if (track.ended.stream().noneMatch(one -> one.requestId() == requestId)
+        } else if (!eventRecovery
+                && track.ended.stream().noneMatch(one -> one.requestId() == requestId)
                 && track.endedEvents.stream().noneMatch(one -> one.requestId() == requestId)) {
             forgottenDiscarded(track, session, requestId);
         }
     }
 
     /**
-     * A session that takes no snapshot completes discarded a message of a request the actor asked for and the
-     * machine no longer remembers: a completed recovery that left the last eight, or a request that ended without
-     * completing or an event recovery, which the machine cannot tell from it once it has forgotten them. While the
+     * {@link #recoveryDiscarded} of a request whose kind the caller does not know: taken as a recovery of the
+     * producer, unless the machine still remembers it as an event recovery.
+     */
+    void recoveryDiscarded(int id, long producerId, long requestId) {
+        recoveryDiscarded(id, producerId, requestId, false);
+    }
+
+    /**
+     * A session that takes no snapshot completes discarded a message of a recovery of the producer the actor asked
+     * for and the machine no longer remembers: a completed recovery that left the last eight, or a request that
+     * ended without completing, which the machine cannot tell from it once it has forgotten them. While the
      * lane may still hold what a completed recovery sent ({@link Lane#owed}), the request may be one of those, and
      * the lane gets the gap from where its queue may hold them from ({@link #heldFrom}), as for a completed recovery
      * the machine remembers; the cost when it was none of them is one recovery more. Once per request among the

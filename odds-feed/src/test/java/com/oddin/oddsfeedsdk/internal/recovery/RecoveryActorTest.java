@@ -417,6 +417,57 @@ class RecoveryActorTest {
         assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
     }
 
+    /**
+     * A low priority session, which takes no snapshot completes and is still behind the payload of the producer's
+     * first recovery, discards the payload of an event recovery that completed on the high priority marker, while
+     * the client has the producer disabled: as when it discards that of an event recovery in flight, nothing is
+     * asked for, and the producer is not put down for it, once the client enables it again either.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLowPrioritySessionsDiscardOfACompletedEventRecoveryAsksForNothing() throws Exception {
+        RecoveryActor actor = actor(settings());
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        SessionFacts low =
+                actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
+        var discardTaken = new AtomicBoolean();
+        var ticksAfter = new CountDownLatch(3);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.RecoveryDiscarded) {
+                discardTaken.set(true);
+            } else if (fact instanceof RecoveryActor.Fact.Tick && discardTaken.get()) {
+                ticksAfter.countDown();
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        high.snapshotComplete(PRE, first.requestId());
+        awaitUp(PRE);
+        long eventId = endedEventRecovery(actor, high);
+        long requested = actor.counters().requested();
+        statuses.clear();
+
+        producers.setProducerState(PRE, false);
+        low.recoveryDiscarded(PRE, eventId);
+        assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("ticks after the discard was handled")
+                .isTrue();
+        var enabledTicks = new CountDownLatch(3);
+        Actors.beforeTick(actor, enabledTicks::countDown);
+        producers.setProducerState(PRE, true);
+        assertThat(enabledTicks.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("ticks after the enabling")
+                .isTrue();
+
+        assertThat(actor.counters().requested()).as("no recovery asked for").isEqualTo(requested);
+        assertThat(statuses)
+                .as("the producer not put down")
+                .noneMatch(change -> change.producerId() == PRE && change.down());
+    }
+
     /** Until the wall clock is past {@code epochMillis}. */
     private static void awaitPast(long epochMillis) throws InterruptedException {
         while (System.currentTimeMillis() <= epochMillis) {

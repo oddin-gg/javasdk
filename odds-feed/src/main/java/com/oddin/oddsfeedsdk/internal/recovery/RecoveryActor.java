@@ -132,9 +132,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * with them under {@link #ISSUED_KEPT}. A snapshot complete of any other is one no recovery of
      * this feed awaits, and is dropped as it is posted. The ids in flight are a recovery per
      * producer and at most 128 event recoveries each, never forgotten, so the set stays within the
-     * cap unless more than that are in flight. Written by the actor's thread only, read by any.
+     * cap unless more than that are in flight. Each with whether it was an event recovery: a discard
+     * of one the machine no longer remembers is then still told apart from a recovery of the producer.
+     * Written by the actor's thread only, read by any.
      */
-    private final Set<Long> issued = ConcurrentHashMap.newKeySet();
+    private final Map<Long, Boolean> issued = new ConcurrentHashMap<>();
     /** The same ids, oldest first, for taking the oldest ended one out; the actor's thread only. */
     private final ArrayDeque<Long> issuedOrder = new ArrayDeque<>();
     /**
@@ -365,7 +367,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 // essential facts are never dropped, so a flood of them is stopped here: one of a
                 // request this feed never asked for completes nothing, and one queued already is
                 // all the actor needs of it
-                if (!issued.contains(requestId)) {
+                if (!issued.containsKey(requestId)) {
                     strayComplete(requestId, counters.unknownCompletions.incrementAndGet());
                     return;
                 }
@@ -379,10 +381,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             public void recoveryDiscarded(long producerId, long requestId) {
                 // never dropped, as the completion it belongs to: a recovery counted as delivered is wrong. One of
                 // a request this feed never asked for marks nothing, and the completion counts that
-                if (!issued.contains(requestId)) {
+                Boolean event = issued.get(requestId);
+                if (event == null) {
                     return;
                 }
-                var discarded = new Fact.RecoveryDiscarded(id, producerId, requestId);
+                var discarded = new Fact.RecoveryDiscarded(id, producerId, requestId, event);
                 if (discardsQueued.add(discarded) && !postEssential(discarded)) {
                     discardsQueued.remove(discarded);
                 }
@@ -876,9 +879,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     completesQueued.remove(fact);
                     machine.snapshotComplete(session, producer, requestId);
                 }
-                case Fact.RecoveryDiscarded(var session, var producer, var requestId) -> {
+                case Fact.RecoveryDiscarded(var session, var producer, var requestId, var event) -> {
                     discardsQueued.remove(fact);
-                    machine.recoveryDiscarded(session, producer, requestId);
+                    machine.recoveryDiscarded(session, producer, requestId, event);
                 }
                 case Fact.ChannelLost(var session) -> machine.channelLost(session);
                 case Fact.ChannelReopened(var session) -> machine.channelReopened(session);
@@ -1002,7 +1005,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         @Override
         public void request(Call call) {
             // remembered before it goes out, so its snapshot complete, which can only come after, is known
-            if (issued.add(call.requestId())) {
+            if (issued.putIfAbsent(call.requestId(), call instanceof Outbox.Call.Event) == null) {
                 issuedOrder.addLast(call.requestId());
                 if (issuedOrder.size() > issuedKept) {
                     evictOldestEnded();
@@ -1311,7 +1314,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
         record SnapshotComplete(int session, long producerId, long requestId) implements Fact {}
 
-        record RecoveryDiscarded(int session, long producerId, long requestId) implements Fact {}
+        /**
+         * A session discarded what the request sent.
+         *
+         * @param eventRecovery whether the request was an event recovery, as the actor asked for it
+         */
+        record RecoveryDiscarded(int session, long producerId, long requestId, boolean eventRecovery) implements Fact {}
 
         record ChannelLost(int session) implements Fact {}
 
