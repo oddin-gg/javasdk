@@ -827,10 +827,11 @@ final class RecoveryMachine {
             long at = Math.min(point, pointAt(track, firstClock));
             track.firstPoint = Math.min(track.firstPoint, at);
             capSeeds(track, at);
-        } else if (track.lastRequestId == 0) {
-            // nothing asked for yet: an alive that places the producer's clock at the first alive's receipt
-            // earlier than it was placed - the first stamped ahead, say - takes the sessions' starts back to it,
-            // as the two joined in one slot would; once a recovery was asked for, no alive lowers them
+        } else if (!track.everRecovered && track.active == null) {
+            // no recovery completed nor in flight: an alive that places the producer's clock at the first alive's
+            // receipt earlier than it was placed - the first stamped ahead, say - takes the sessions' starts back
+            // to it, as the two joined in one slot would; after a request refused or given up it still may, but
+            // not while one is in flight nor once one has completed
             long at = pointAt(track, firstClock);
             if (at < track.firstPoint) {
                 track.firstPoint = at;
@@ -869,8 +870,8 @@ final class RecoveryMachine {
      * has handled an alive of the producer, the sessions' starts are capped at the producer's clock as this
      * one shows it at its own receipt, as {@link #alive} would have capped them had it been handled on its
      * own, not at the receipt of the later one it does hand over. Only lowered, so the earliest wins. The
-     * earliest receipt told is the first alive's, which a later alive places again until the first recovery is
-     * asked for. One {@link #alive} would ignore is ignored here too; after the first alive it changes nothing.
+     * earliest receipt told is the first alive's, which a later alive places again until the producer has a
+     * recovery in flight or completed. One {@link #alive} would ignore is ignored here too; after the first alive it changes nothing.
      *
      * @param markAt as for {@link #alive}
      */
@@ -2346,7 +2347,7 @@ final class RecoveryMachine {
      * capped at that now, or at the start an initial snapshot interval counts back from it ({@link
      * #unrecoveredStart}), as {@link #seed} caps it from then on. A mark a session took before, by the SDK's
      * clock as the dispatchers read it then, is capped the same: lowered, it only makes a recovery larger.
-     * Only before the producer's first recovery is asked for.
+     * Only while the producer has neither completed a recovery nor one in flight.
      */
     private void capSeeds(Track track, long now) {
         now = unrecoveredStart(track, now);
@@ -3200,8 +3201,8 @@ final class RecoveryMachine {
         /**
          * When the SDK received the earliest alive of the producer the machine was told of, null before; and
          * {@link #firstPoint}, the producer's clock then, as a point is placed at it, the earliest any alive has
-         * placed it: until the producer's first recovery is asked for, an alive that places it earlier takes
-         * the sessions' starts back to it.
+         * placed it: while the producer has neither completed a recovery nor one in flight, an alive that places it
+         * earlier takes the sessions' starts back to it.
          */
         @Nullable
         Stamp firstClock;

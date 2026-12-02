@@ -483,6 +483,44 @@ class RecoveryMachineTest {
         assertThat(feed.machine.checkpoint(1, PRE))
                 .as("the session's start once the recovery was asked for")
                 .isEqualTo(first - behind);
+
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        long completed = feed.machine.checkpoint(1, PRE);
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.machine.alive(PRE, feed.now() - 3 * behind, feed.feedClock.stamp(), true);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("the session's checkpoint once the recovery completed")
+                .isEqualTo(completed);
+    }
+
+    /**
+     * As above, but the session's queue is bound, so the first alive, stamped ahead, asks for the first
+     * recovery at once, from the SDK's clock, and the API refuses it. With no recovery completed nor in
+     * flight, the alive ten seconds later, stamped right, still takes the session's start back to the
+     * producer's clock at the first alive, and the recovery asked for again starts there.
+     */
+    @Test
+    void aLaterAliveAfterARefusedFirstRecoveryStillTakesTheStartBackToTheProducersClockAtTheFirstAlive() {
+        long behind = Duration.ofSeconds(30).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                PRE, feed.now() + Duration.ofSeconds(59).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(1));
+        long first = feed.now();
+        feed.machine.alive(PRE, first + Duration.ofSeconds(20).toMillis(), first, feed.feedClock.stamp(), true);
+        var refused = feed.lastSnapshot(PRE);
+        assertThat(refused.after()).as("the first recovery's start").isEqualTo(Instant.ofEpochMilli(first));
+        feed.refuse(refused);
+
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.machine.alive(PRE, feed.now() - behind, feed.feedClock.stamp(), true);
+        assertThat(feed.machine.checkpoint(1, PRE)).as("the session's start").isEqualTo(first - behind);
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(refused.requestId());
+        assertThat(again.after())
+                .as("the start of the recovery asked for again")
+                .isEqualTo(Instant.ofEpochMilli(first - behind));
     }
 
     /**

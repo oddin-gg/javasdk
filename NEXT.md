@@ -765,10 +765,11 @@ and REST workers post facts to it; it decides and posts work out.
   would move every later loss's start past what came in between. That now is the producer's
   clock as the alive showed it at its own receipt, not when the actor handled it; of the alives
   joined in one slot while the actor was busy, each one's clock at its receipt counts, the
-  earliest winning. Until the producer's first recovery is asked for, an alive that places the
+  earliest winning. While the producer has neither completed a recovery nor one in flight - also
+  after a first request the API refused or that was given up - an alive that places the
   producer's clock at the first alive's receipt earlier than it was placed - the first stamped
-  ahead, say - takes the cap back to it; once a recovery was asked for, no alive lowers the
-  points. With no start set and an initial snapshot interval, the cap counts the interval
+  ahead, say - takes the cap back to it; while a recovery is in flight, and once one has
+  completed, no alive lowers the points. With no start set and an initial snapshot interval, the cap counts the interval
   back from the producer's clock, so a producer behind the SDK's keeps the whole interval. To resume after a
   restart, a client persists the producer's resume point, the oldest of its open gaps'
   starts and its sessions' checkpoints - for a session that does not see a recovery's
