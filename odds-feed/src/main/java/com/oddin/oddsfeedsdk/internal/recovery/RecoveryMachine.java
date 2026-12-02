@@ -816,7 +816,8 @@ final class RecoveryMachine {
         track.markOffset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
         if (first) {
-            capSeeds(track);
+            // the producer's clock as this alive shows it at its receipt, not when the actor handles it
+            capSeeds(track, point);
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, received.wall()));
         if (track.inactive) {
@@ -843,6 +844,23 @@ final class RecoveryMachine {
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
     void alive(long producerId, long generatedAt, Stamp received, boolean subscribed) {
         alive(producerId, generatedAt, generatedAt, received, subscribed);
+    }
+
+    /**
+     * An alive the actor joined with others in one slot and does not hand over itself: before the machine
+     * has handled an alive of the producer, the sessions' starts are capped at the producer's clock as this
+     * one shows it at its own receipt, as {@link #alive} would have capped them had it been handled on its
+     * own, not at the receipt of the later one it does hand over. Only lowered, so the earliest wins. One
+     * {@link #alive} would ignore is ignored here too; after the first alive it changes nothing.
+     *
+     * @param markAt as for {@link #alive}
+     */
+    void clockSeen(long producerId, long generatedAt, long markAt, Stamp received) {
+        Track track = known(producerId);
+        if (track == null || !enabled(track) || generatedAt <= 0 || track.lastAliveAt != 0) {
+            return;
+        }
+        capSeeds(track, Math.min(markAt, received.wall()));
     }
 
     /**
@@ -2291,13 +2309,12 @@ final class RecoveryMachine {
     }
 
     /**
-     * The producer's first alive has told its now: what the sessions took of the client's start before
-     * it, their checkpoints and the starts of their gaps, is capped at that now, as {@link #seed} caps
-     * it from then on. A mark a session took before, by the SDK's clock as the dispatchers read it
-     * then, is capped the same: lowered, it only makes a recovery larger.
+     * The producer's first alive has told its now, {@code now}, as it showed it at its receipt: what the
+     * sessions took of the client's start before it, their checkpoints and the starts of their gaps, is
+     * capped at that now, as {@link #seed} caps it from then on. A mark a session took before, by the SDK's
+     * clock as the dispatchers read it then, is capped the same: lowered, it only makes a recovery larger.
      */
-    private void capSeeds(Track track) {
-        long now = pointNow(track);
+    private void capSeeds(Track track, long now) {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
