@@ -3315,6 +3315,11 @@ final class RecoveryMachine {
         return lane == null ? -1 : lane.checkpoint;
     }
 
+    /** How many offsets the producer keeps for the stateful recovery window's start, for a test. */
+    int offsetsKept(long producerId) {
+        return track(producerId).offsets.size();
+    }
+
     // ---- the state
 
     /** One producer, as the actor tracks it. */
