@@ -143,8 +143,9 @@ class DisabledPeriodTest {
                 .isEqualTo(atDisable);
         hourWindow.alive(LIVE);
         assertThat(hourWindow.lastSnapshot(LIVE).after())
-                .as("from the window's start, as the clamp asks for any gap older than the window")
-                .isEqualTo(hourWindow.clock.instant().minus(Duration.ofHours(1)));
+                .as("from a minute past the window's start, as the clamp asks for any gap older than the window")
+                .isEqualTo(
+                        hourWindow.clock.instant().minus(Duration.ofHours(1)).plus(RecoveryMachine.WINDOW_EDGE_MARGIN));
         assertThat(requireNonNull(hourWindow.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
     }
 

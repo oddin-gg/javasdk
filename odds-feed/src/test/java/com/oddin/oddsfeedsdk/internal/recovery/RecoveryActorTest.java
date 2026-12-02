@@ -673,7 +673,10 @@ class RecoveryActorTest {
      * A low priority session, which takes no snapshot completes and is still behind the payload of the producer's
      * first recovery, discards the payload of an event recovery that completed on the high priority marker, while
      * the client has the producer disabled: as when it discards that of an event recovery in flight, nothing is
-     * asked for, and the producer is not put down for it, once the client enables it again either.
+     * asked for, and the producer is not put down for it, once the client enables it again either: the enable asks
+     * for the disabled time alone, and puts the producer down for that alone. Once that is recovered, the session
+     * discards the payload of one more such event recovery, with the producer enabled: nothing is asked for and the
+     * producer stays up.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -714,6 +717,34 @@ class RecoveryActorTest {
                 .as("ticks after the enabling")
                 .isTrue();
 
+        assertThat(actor.counters().requested())
+                .as("the recovery of the disabled time alone")
+                .isEqualTo(requested + 1);
+        assertThat(statuses)
+                .as("the producer put down for the enable alone")
+                .filteredOn(change -> change.producerId() == PRE && change.down())
+                .extracting(ProducerStatusChange::cause)
+                .containsOnly(StatusCause.ENABLED_AGAIN);
+
+        Request disabledTime = api.next();
+        high.snapshotComplete(PRE, disabledTime.requestId());
+        awaitUp(PRE);
+        long nextEventId = endedEventRecovery(actor, high);
+        requested = actor.counters().requested();
+        statuses.clear();
+        var nextDiscardTaken = new AtomicBoolean();
+        var ticksAfterNext = new CountDownLatch(3);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.RecoveryDiscarded) {
+                nextDiscardTaken.set(true);
+            } else if (fact instanceof RecoveryActor.Fact.Tick && nextDiscardTaken.get()) {
+                ticksAfterNext.countDown();
+            }
+        };
+        low.recoveryDiscarded(PRE, nextEventId);
+        assertThat(ticksAfterNext.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("ticks after the next discard was handled")
+                .isTrue();
         assertThat(actor.counters().requested()).as("no recovery asked for").isEqualTo(requested);
         assertThat(statuses)
                 .as("the producer not put down")
