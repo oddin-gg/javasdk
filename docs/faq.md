@@ -88,7 +88,10 @@ Unacknowledged messages pile up on that session's queue on the broker, up to the
 the broker then stops delivering to that queue only. Other sessions go on. If the session stays
 far behind, the safety net asks for a recovery and replaces its channel, dropping the backlog, up to
 three times per ten minutes; after that the session is marked lagging (`onSessionLagChange`,
-`getHealth()`). A callback running longer than the stall limit is reported `STALLED`.
+`getHealth()`). A callback running longer than the stall limit is reported `STALLED`. A session more than
+the maximum inactivity behind takes its producers down (`PROCESSING_QUEUE_DELAY_VIOLATION`) and, once on
+time again, recovers what the broker may have dropped before they come up; see
+[a slow listener](integration-guide.md#a-slow-listener-and-the-processing-delay).
 
 ### A fixture change I expected did not arrive.
 
@@ -128,11 +131,22 @@ sport whose tournaments cannot load fails the call under `THROW`, and is left ou
 
 `onProducerStatusChange` gives 0.0.x's reason; `onProducerCauseChange` gives the cause in detail:
 `UNSUBSCRIBED`, `ALIVE_INTERVAL_VIOLATION` (no alive for longer than the maximum inactivity, 20 s
-by default), `PROCESSING_QUEUE_DELAY_VIOLATION` (a session processes the producer too late),
+by default), `PROCESSING_QUEUE_DELAY_VIOLATION` (a session processes the producer too late, and until
+what the broker may have dropped meanwhile is recovered),
 `CONNECTION_LOST`, `CHANNEL_LOST`, `SESSION_OPENED`, `SAFETY_NET_RESET`, `RECOVERY_FAILED`,
 `RECOVERY_DISCARDED` (a recovery arrived while you had the producer disabled, and is asked for again),
 `ENABLED_AGAIN` (you disabled the producer and enabled it again; what it sent meanwhile is recovered). It
 comes back up when the recovery completes.
+
+### A producer stays down after my listener is fast again.
+
+That is the processing delay. A session that took the producer's messages more than the maximum inactivity
+(20 s by default) late may have lost the oldest ones to a queue length limit on the broker, so once it is on
+time again the SDK asks for a recovery from where it was late from, and the producer is up when that
+recovery completes (`RETURNED_FROM_INACTIVITY`). It waits for the recovery, not for you. At most one such
+recovery goes out per producer in three times the maximum inactivity, and the time a session spends on
+a recovery's own replay does not count as delay. To avoid it, keep listeners fast; see
+[a slow listener](integration-guide.md#a-slow-listener-and-the-processing-delay).
 
 ### What happens when I disable a producer and enable it again?
 
