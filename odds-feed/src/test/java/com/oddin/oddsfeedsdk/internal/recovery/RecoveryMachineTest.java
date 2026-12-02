@@ -4983,6 +4983,38 @@ class RecoveryMachineTest {
         assertThat(feed.statuses).as("status changes").hasSize(told);
     }
 
+    @Test
+    void theApisAcceptanceAfterTheDiscardOfASessionThatClosedAtShutdownCountsTheRecoveryAsNotDelivered() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(LIVE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
+
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.closing();
+        feed.close(1);
+        feed.machine.recoveryDiscarded(1, LIVE, recovery.requestId());
+        // the API's answer comes after the discard: no session is left to wait for
+        feed.accept(recovery);
+
+        assertThat(feed.counters.completed()).as("completions").isZero();
+        assertThat(feed.counters.abandoned()).isEqualTo(1);
+    }
+
+    @Test
+    void aDiscardAtShutdownOfARequestNeitherInFlightNorAmongTheCompletedOnesLeavesThePointAsItIs() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        Instant before = feed.timestampForRecovery(LIVE);
+        assertThat(before).isNotNull();
+
+        feed.machine.closing();
+        feed.machine.recoveryDiscarded(1, LIVE, feed.lastSnapshot(LIVE).requestId() + 1_000);
+
+        assertThat(feed.timestampForRecovery(LIVE)).isEqualTo(before);
+    }
+
     // ---- event recoveries
 
     @Test

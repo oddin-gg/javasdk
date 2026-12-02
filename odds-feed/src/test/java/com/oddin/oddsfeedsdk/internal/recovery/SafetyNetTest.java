@@ -3761,6 +3761,8 @@ class SafetyNetTest {
         Harness feed = liveDownForAResetWithNothingLeftToWaitFor();
         feed.machine.closing();
         feed.producers.setProducerState(LIVE, true);
+        // its first alive since it was enabled, which alone would let the tick bring it up
+        feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
     }
