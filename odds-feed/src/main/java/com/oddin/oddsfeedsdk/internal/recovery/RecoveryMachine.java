@@ -784,11 +784,12 @@ final class RecoveryMachine {
      * @param received when the SDK received it: the wall reading is compared with the producer's
      *     clock and published, the monotonic one measures the alive interval and orders it against
      *     the recovery's acceptance
+     * @param epoch the producer's enable epoch when the actor received the alive, {@link
+     *     Producers#enableEpoch}: an alive that came while the client had the producer disabled, and is
+     *     handled once it is enabled again, is no alive read since the enabling
      */
-    void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+    void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
         Track track = known(producerId);
-        // taken before the producer's state is read, so an alive never counts in a newer epoch than it was read in
-        long epoch = producers.enableEpoch(producerId);
         if (track == null || !enabled(track)) {
             return;
         }
@@ -864,6 +865,11 @@ final class RecoveryMachine {
             markDown(track, StatusCause.UNSUBSCRIBED);
         }
         maybeRequest(track, mono);
+    }
+
+    /** An alive received now: its epoch is the producer's now, taken before its state is read. */
+    void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+        alive(producerId, generatedAt, markAt, received, subscribed, producers.enableEpoch(producerId));
     }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
@@ -3271,8 +3277,9 @@ final class RecoveryMachine {
         /** Whether the tick has seen the producer disabled since it was last enabled. */
         boolean disabledNoticed;
         /**
-         * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read: an alive read while
-         * the producer was disabled is ignored, so it is not one. The tick brings the producer up only when this is the
+         * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read, taken when the actor
+         * received it: an alive read while the producer was disabled is ignored, so it is not one, and one that came
+         * while it was disabled counts in the epoch it came in. The tick brings the producer up only when this is the
          * epoch it has now, so an alive from before the client disabled it says nothing of it.
          */
         long aliveEpoch;

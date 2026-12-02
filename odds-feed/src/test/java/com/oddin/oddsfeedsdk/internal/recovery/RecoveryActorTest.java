@@ -300,6 +300,69 @@ class RecoveryActorTest {
                 .isEqualTo(Instant.ofEpochMilli(first.wall() - behind));
     }
 
+    /**
+     * An alive that came while the client had the producer disabled, which the actor handles only once the client
+     * has enabled it again, is no alive read since the enabling: the producer, whose first recovery completed while
+     * it was disabled, stays down at the ticks after it, and comes up after the next alive.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveThatCameWhileTheProducerWasDisabledBringsNothingUpWhenItIsHandledAfterTheEnabling()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var holding = new AtomicBoolean();
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var released = new AtomicBoolean();
+        var ticksAfter = new CountDownLatch(3);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Alives && holding.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else if (fact instanceof RecoveryActor.Fact.Tick && released.get()) {
+                ticksAfter.countDown();
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        // the marker was taken while the producer was enabled; the actor completes the recovery once it is disabled
+        producers.setProducerState(PRE, false);
+        session.snapshotComplete(PRE, first.requestId());
+
+        holding.set(true);
+        try {
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), true);
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the alive's fact taken")
+                    .isTrue();
+            producers.setProducerState(PRE, true);
+            released.set(true);
+        } finally {
+            release.countDown();
+        }
+        assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("ticks after the alive was handled")
+                .isTrue();
+        assertThat(statuses).as("nothing told up").noneMatch(change -> change.producerId() == PRE && !change.down());
+        assertThat(producers.isProducerDown(PRE)).isTrue();
+
+        statuses.clear();
+        now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(up.down()).isFalse();
+        assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
     /** Until the wall clock is past {@code epochMillis}. */
     private static void awaitPast(long epochMillis) throws InterruptedException {
         while (System.currentTimeMillis() <= epochMillis) {
