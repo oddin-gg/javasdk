@@ -137,7 +137,8 @@ comes back up when the recovery completes.
 ### What happens when I disable a producer and enable it again?
 
 While it is disabled the feed drops its messages and asks for no recovery of it, and its status does not
-change. When you enable it again it is down with `ENABLED_AGAIN`, and a recovery from where each session had
+change. When you enable it again it is down with `ENABLED_AGAIN` (or `SAFETY_NET_RESET`, `UNSUBSCRIBED` or
+`ALIVE_INTERVAL_VIOLATION` when that gap was still open), and a recovery from where each session had
 got to when you disabled it is asked for, however short the disabled time was; it is up once that recovery
 completes. A producer disabled for longer than its stateful recovery window is recovered from the window's
 start. `getTimestampForRecovery()` does not move past where the sessions had got to while the producer is

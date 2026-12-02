@@ -1120,7 +1120,11 @@ and REST workers post facts to it; it decides and posts work out.
   The disabled start holds the resume point back, so a feed closed while the producer is disabled
   publishes a point no later than it, and a restart from that point recovers the disabled time. At
   the enable each of those sessions has a gap from its disabled start, joined with the one it has;
-  the producer is down with the cause `ENABLED_AGAIN` (reason `OTHER`), and a recovery from the
+  the producer is down with the cause `ENABLED_AGAIN` (reason `OTHER`) - unless a gap of a stronger
+  cause is open then, which keeps its own: a safety-net reset's gap keeps `SAFETY_NET_RESET`, and
+  the producer's own gap, from an unsubscribed alive or a silence before the disable, keeps the
+  cause the producer is down for; a lost channel's or connection's gap and a discarded recovery's
+  are no stronger - and a recovery from the
   earliest start is asked for through the usual path, so the limits, the backoff, the deadlines
   and the clamp to the stateful recovery window apply: a producer disabled for longer than its
   window is asked from the window's start, as any gap that old. It is up once a recovery that
@@ -1135,7 +1139,10 @@ and REST workers post facts to it; it decides and posts work out.
   producer disabled before `open()` has no disabled start, as the gap every session starts with
   covers it; each enable asks for one recovery at most, under the usual limits, and no rate limit
   of its own. The producer manager hands every change of a producer's state to the recovery actor
-  as an essential fact, in the order the changes were made, under a lock of its own. 0.0.x
+  as an essential fact, in the order the changes were made, under a lock of its own, so a disable
+  and an enable between two ticks are both seen; the actor handles the disable before any message
+  or alive a session takes after the enable, and until it has handled the enable the producer
+  counts as disabled for the tick and its disabled starts keep it down at a completion. 0.0.x
   recovered nothing after a short disable and, after one longer than the maximum inactivity, took
   the producer down with `ALIVE_INTERVAL_VIOLATION` and recovered from its last alive (KD-46).
 - The safety net. Message rates depend on what a client has booked, and the SDK does
@@ -1241,9 +1248,8 @@ and REST workers post facts to it; it decides and posts work out.
     messages on time again does not bring up. It is applied where every request of the producer
     passes, so an alive that comes before the tick does not send the recovery while the producer
     reports up, and at the tick for one whose request is still held back. The enable itself puts the producer
-    down first, with `ENABLED_AGAIN`, and joins the gaps of the disabled starts to the reset's (section 4,
-    the bullet on disabled producers), so this rule keeps the cause only of a producer that is up then, or
-    down for the processing delay. A producer that is down and enabled, whatever the
+    down for the reset when the reset's gap is open then, rather than with `ENABLED_AGAIN`, and joins the gaps
+    of the disabled starts to it (section 4, the bullet on disabled producers). A producer that is down and enabled, whatever the
     cause, comes up at the tick once nothing is missing, that is with no gap and no recovery in flight,
     connected and its first recovery done: a recovery that completed in the actor after the client
     disabled it - every session had taken its `snapshot_complete` while it was enabled - raised no change
