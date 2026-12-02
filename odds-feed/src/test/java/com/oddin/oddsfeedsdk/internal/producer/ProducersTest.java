@@ -173,6 +173,51 @@ class ProducersTest {
                 .isEqualTo(enabled);
     }
 
+    /**
+     * The state of an epoch is the one the producer had in it, starting from the one the list gave: of the epoch it
+     * has now, of the one before, and of an earlier reading of the count with one change of the producer since. A
+     * reading with two changes of it since tells disabled: a disable came after it.
+     */
+    @Test
+    void theStateOfAnEpochIsTheOneTheProducerHadInIt() {
+        api.respond(
+                PRODUCERS_PATH,
+                200,
+                fixture().replace("active=\"true\" scope=\"live\"", "active=\"false\" scope=\"live\""));
+        Producers producers = new Producers(client.fetchProducers());
+        assertThat(producers.isProducerEnabled(2L)).as("inactive in the list").isFalse();
+
+        for (long producer : List.of(1L, 2L)) {
+            long twoBack = -1;
+            for (int change = 0; change < 3; change++) {
+                long epoch = producers.enableEpoch(producer);
+                boolean enabled = producers.isProducerEnabled(producer);
+                long read = producers.stateChanges();
+                assertThat(producers.enabledIn(producer, epoch))
+                        .as("producer " + producer + " in epoch " + epoch)
+                        .isEqualTo(enabled);
+                // another producer's change moves the count, not this producer's state
+                producers.setProducerState(3 - producer, !producers.isProducerEnabled(3 - producer));
+                producers.setProducerState(producer, !enabled);
+                assertThat(producers.enabledIn(producer, epoch))
+                        .as("producer " + producer + " in the epoch before")
+                        .isEqualTo(enabled);
+                assertThat(producers.enabledIn(producer, producers.enableEpochAt(producer, read)))
+                        .as("producer " + producer + " as of a reading with one change since")
+                        .isEqualTo(enabled);
+                if (twoBack >= 0) {
+                    assertThat(producers.enabledIn(producer, producers.enableEpochAt(producer, twoBack)))
+                            .as("producer " + producer + " as of a reading with two changes since")
+                            .isFalse();
+                }
+                twoBack = read;
+            }
+        }
+        assertThat(producers.enabledIn(99L, 0))
+                .as("a producer the list does not have")
+                .isFalse();
+    }
+
     @Test
     void theListenerHearsEachChangeOfAProducersStateOnceAndNothingElse() {
         api.respond(PRODUCERS_PATH, 200, fixture());

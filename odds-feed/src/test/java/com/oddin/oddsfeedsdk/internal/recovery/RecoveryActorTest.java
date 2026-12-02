@@ -523,30 +523,23 @@ class RecoveryActorTest {
     }
 
     /**
-     * An alive that came while the client had the producer disabled, which the actor handles only once the client
-     * has enabled it again, is no alive read since the enabling: the producer, whose first recovery completed while
-     * it was disabled, stays down at the ticks after it, and comes up once the recovery of what it dropped while it
-     * was disabled completes.
+     * An alive that came while the client had the producer disabled is dropped as it comes: handled once the client
+     * has enabled the producer again, it would be no alive read since the enabling. The producer, whose first
+     * recovery completed while it was disabled, stays down at the ticks after the enable, and comes up once the
+     * recovery of what it dropped while it was disabled completes.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-    void anAliveThatCameWhileTheProducerWasDisabledBringsNothingUpWhenItIsHandledAfterTheEnabling()
-            throws InterruptedException {
+    void anAliveThatCameWhileTheProducerWasDisabledReachesNothingAndBringsNothingUp() throws InterruptedException {
         RecoveryActor actor = actor(settings());
         SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
-        var holding = new AtomicBoolean();
-        var taken = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
+        var counting = new AtomicBoolean();
+        var alivesHandled = new AtomicInteger();
         var released = new AtomicBoolean();
         var ticksAfter = new CountDownLatch(3);
         actor.beforeHandle = fact -> {
-            if (fact instanceof RecoveryActor.Fact.Alives && holding.compareAndSet(true, false)) {
-                taken.countDown();
-                try {
-                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+            if (fact instanceof RecoveryActor.Fact.Alives && counting.get()) {
+                alivesHandled.incrementAndGet();
             } else if (fact instanceof RecoveryActor.Fact.Tick && released.get()) {
                 ticksAfter.countDown();
             }
@@ -560,20 +553,15 @@ class RecoveryActorTest {
         producers.setProducerState(PRE, false);
         session.snapshotComplete(PRE, first.requestId());
 
-        holding.set(true);
-        try {
-            now = System.currentTimeMillis();
-            actor.alive(PRE, now, Stamp.of(now), true);
-            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
-                    .as("the alive's fact taken")
-                    .isTrue();
-            producers.setProducerState(PRE, true);
-            released.set(true);
-        } finally {
-            release.countDown();
-        }
+        counting.set(true);
+        now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        awaitIdle(actor);
+        assertThat(alivesHandled).as("dropped as it came").hasValue(0);
+        producers.setProducerState(PRE, true);
+        released.set(true);
         assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
-                .as("ticks after the alive was handled")
+                .as("ticks after the enable")
                 .isTrue();
         assertThat(statuses).as("nothing told up").noneMatch(change -> change.producerId() == PRE && !change.down());
         assertThat(producers.isProducerDown(PRE)).isTrue();
@@ -589,9 +577,10 @@ class RecoveryActorTest {
 
     /**
      * An alive the broker delivered while the client had the producer disabled, which the alive dispatcher decodes
-     * and hands to the actor only once the client has enabled the producer again, is no alive read since the
-     * enabling: the producer, whose first recovery completed while it was disabled, stays down at the ticks after
-     * it, and comes up after the next alive.
+     * and hands to the actor only once the client has enabled the producer again, counts in the enable epoch it was
+     * delivered in: it is dropped as it comes, so it is no alive read since the enabling. The producer, whose first
+     * recovery completed while it was disabled, stays down at the ticks after it, and comes up once the recovery of
+     * what it dropped while it was disabled completes.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -601,8 +590,9 @@ class RecoveryActorTest {
         SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
         var completeTaken = new AtomicBoolean();
         var completeHandled = new CountDownLatch(1);
-        var handedOver = new AtomicBoolean();
-        var slotTaken = new CountDownLatch(1);
+        var counting = new AtomicBoolean();
+        var alivesHandled = new AtomicInteger();
+        var handedOver = new CountDownLatch(1);
         var ticksAfter = new CountDownLatch(3);
         actor.beforeHandle = fact -> {
             if (fact instanceof RecoveryActor.Fact.SnapshotComplete) {
@@ -611,9 +601,9 @@ class RecoveryActorTest {
                 // the actor's one thread took the tick after the snapshot complete: that is handled
                 completeHandled.countDown();
             }
-            if (fact instanceof RecoveryActor.Fact.Alives && handedOver.get()) {
-                slotTaken.countDown();
-            } else if (fact instanceof RecoveryActor.Fact.Tick && slotTaken.getCount() == 0) {
+            if (fact instanceof RecoveryActor.Fact.Alives && counting.get()) {
+                alivesHandled.incrementAndGet();
+            } else if (fact instanceof RecoveryActor.Fact.Tick && handedOver.getCount() == 0) {
                 ticksAfter.countDown();
             }
         };
@@ -647,8 +637,9 @@ class RecoveryActorTest {
                             Stamp received,
                             boolean subscribed,
                             long changes) {
-                        handedOver.set(true);
+                        counting.set(true);
                         actor.alive(producerId, generatedAt, markAt, received, subscribed, changes);
+                        handedOver.countDown();
                     }
                 },
                 producers::stateChanges)) {
@@ -657,19 +648,22 @@ class RecoveryActorTest {
             dispatcher.accept(aliveDelivery(PRE, now, Stamp.of(now)));
             producers.setProducerState(PRE, true);
             dispatcher.start();
-            assertThat(slotTaken.await(WAIT_SECONDS, TimeUnit.SECONDS))
-                    .as("the alive's slot taken")
+            assertThat(handedOver.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the alive handed to the actor")
                     .isTrue();
+            awaitIdle(actor);
             assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
-                    .as("ticks after the alive was handled")
+                    .as("ticks after the alive was handed over")
                     .isTrue();
         }
+        assertThat(alivesHandled).as("dropped as it came").hasValue(0);
         assertThat(statuses).as("nothing told up").noneMatch(change -> change.producerId() == PRE && !change.down());
         assertThat(producers.isProducerDown(PRE)).isTrue();
 
         statuses.clear();
-        now = System.currentTimeMillis();
-        actor.alive(PRE, now, Stamp.of(now), true);
+        Request second = api.next();
+        assertThat(second.requestId()).as("the recovery of the disabled time").isNotEqualTo(first.requestId());
+        session.snapshotComplete(PRE, second.requestId());
         ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
         assertThat(up.down()).isFalse();
         assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
@@ -832,6 +826,61 @@ class RecoveryActorTest {
                 Instant.ofEpochMilli(received.wall()),
                 received.mono(),
                 null);
+    }
+
+    /**
+     * Alives of one producer the actor has not taken yet share a slot, which keeps only some of them. One the alive
+     * channel received while the client had the producer disabled is dropped as it arrives, so it takes no place in
+     * the slot of those received after the enable: the first unsubscribed alive since the enable is handed over and
+     * gives up the recovery the producer accepted before and lost, and the next is asked for.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveReceivedWhileTheProducerWasDisabledTakesNoPlaceAmongTheAlivesReceivedAfterTheEnable()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.StateChanged && taken.getCount() > 0) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        // the API's acceptance handled
+        awaitHandled(actor);
+
+        producers.setProducerState(PRE, false);
+        try {
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the disable's fact taken")
+                    .isTrue();
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), false);
+            producers.setProducerState(PRE, true);
+            // the producer lost the recovery it accepted, and says so; then something else subscribed it again
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), false);
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), true);
+        } finally {
+            release.countDown();
+        }
+
+        Request second = api.next();
+        assertThat(second.requestId())
+                .as("the first given up for the unsubscribed alive since the enable")
+                .isNotEqualTo(first.requestId());
     }
 
     /** Until the wall clock is past {@code epochMillis}. */

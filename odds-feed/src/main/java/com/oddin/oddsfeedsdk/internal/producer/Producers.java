@@ -89,6 +89,7 @@ public final class Producers implements ProducerManager {
                             producer.getStatefulRecoveryWindowInMinutes(),
                             producer.isActive(),
                             0,
+                            0,
                             true,
                             0,
                             0,
@@ -265,11 +266,31 @@ public final class Producers implements ProducerManager {
     /**
      * The producer's enable epoch as of an earlier reading of {@link #stateChanges}: the epoch it has now when it
      * has not been enabled or disabled since, else {@code stateChanges} itself, lower than the epoch it has now and
-     * than any it gets later, so what arrived then counts in none of them. A change under way at the reading counts
-     * as after it, as the count is raised only once the change is written: the earlier epoch is the cautious one.
+     * than any it gets later, so what arrived then counts in none of them; {@link #enabledIn} tells whether the
+     * producer was enabled then. A change under way at the reading counts as after it, as the count is raised only
+     * once the change is written: the earlier epoch is the cautious one.
      */
     public long enableEpochAt(long id, long stateChanges) {
         return Math.min(enableEpoch(id), stateChanges);
+    }
+
+    /**
+     * Whether the producer was enabled in {@code epoch}, an enable epoch it had or one {@link #enableEpochAt} gave:
+     * in the epoch it has now or the one before, the state it had then. In an earlier one, with the producer
+     * enabled or disabled twice or more since, false: a disable came after it, so what arrived then tells nothing of
+     * the producer as it is now; a change between the two readings of the actor makes it so too, which is the
+     * cautious answer. False for a producer the list does not have.
+     */
+    public boolean enabledIn(long id, long epoch) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        if (epoch >= now.enableEpoch()) {
+            return now.enabled();
+        }
+        return epoch >= now.previousEnableEpoch() && !now.enabled();
     }
 
     /**
