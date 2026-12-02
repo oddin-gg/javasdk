@@ -3808,6 +3808,45 @@ class RecoveryActorTest {
     }
 
     @Test
+    void aResetReportsTheQueueItClosedAndTheOneTheSessionReadsOnceItHasAChannelAgain() throws InterruptedException {
+        var gate = new Gate();
+        var actor = new RecoveryActor(
+                producers,
+                settings(Harness.settings().firstReissueBackoff(), Duration.ZERO),
+                api,
+                events(),
+                gate,
+                CLOCK);
+        this.actor = actor;
+        var reported = new LinkedBlockingQueue<RecoveryActor.Fact.ResetDone>();
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.ResetDone done) {
+                reported.add(done);
+            }
+        };
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        bothUp(actor, session);
+        transport.epoch.set(4);
+        // the new channel cannot be opened at once: the transport opens it later
+        transport.reopenLater = true;
+        stale(session);
+        api.next();
+        api.next();
+        assertThat(transport.resets.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        // a reconnect opens it, on a channel of its own: the epoch is read once the session reads again
+        transport.epoch.set(7);
+        transport.open = true;
+
+        RecoveryActor.Fact.ResetDone done = reported.poll(WAIT_SECONDS, TimeUnit.SECONDS);
+        assertThat(done).isNotNull();
+        assertThat(requireNonNull(done).replaced()).isTrue();
+        assertThat(done.ended()).as("the queue the reset closed").isEqualTo(4);
+        assertThat(done.epoch()).as("the queue the session reads now").isEqualTo(7);
+    }
+
+    @Test
     void aFloodOfAlivesTakesOneSlotPerProducerAndAnUnsubscribedOneInItStillOpensTheGap() throws InterruptedException {
         var wedge = new CountDownLatch(1);
         var wedging = new AtomicBoolean();

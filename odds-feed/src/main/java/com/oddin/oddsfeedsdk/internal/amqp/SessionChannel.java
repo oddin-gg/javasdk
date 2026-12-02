@@ -128,8 +128,23 @@ final class SessionChannel implements SessionTransport {
         this.told = told;
     }
 
-    /** Opens the channel on {@code on}, in a new epoch, the old epoch's deliveries taken out first. */
+    /**
+     * Opens the channel on {@code on}, in a new epoch, the old epoch's deliveries taken out first, and
+     * tells the session of it after a loss told.
+     */
     void open(Connection on) throws IOException {
+        open(on, false);
+    }
+
+    /**
+     * Opens the channel on {@code on}, as {@link #open(Connection)}, and tells the session of the new
+     * epoch whether a loss was told or not: a connect's, whose new connection replaced every queue.
+     */
+    void openConnected(Connection on) throws IOException {
+        open(on, true);
+    }
+
+    private void open(Connection on, boolean connect) throws IOException {
         lock.lock();
         try {
             if (closed) {
@@ -159,9 +174,9 @@ final class SessionChannel implements SessionTransport {
             // a cancel from here on or before marks this consumer, which isOpen reads
             current = consumer;
             streakEnded();
-            if (lossTold) {
+            if (lossTold || connect) {
                 lossTold = false;
-                told.reopened();
+                told.reopened(next);
             }
         } finally {
             lock.unlock();
@@ -260,7 +275,7 @@ final class SessionChannel implements SessionTransport {
             Deliveries consumer = current;
             if (consumer != null && consumer.lostToTheBroker() && !lossTold && !closed) {
                 lossTold = true;
-                told.lost();
+                told.lost(consumer.epochOfChannel);
             }
             return tryReset();
         } finally {
@@ -573,7 +588,7 @@ final class SessionChannel implements SessionTransport {
             try {
                 if (ofEpoch == epoch.get() && !lossTold && !closed) {
                     lossTold = true;
-                    told.lost();
+                    told.lost(ofEpoch);
                 }
             } finally {
                 lock.unlock();

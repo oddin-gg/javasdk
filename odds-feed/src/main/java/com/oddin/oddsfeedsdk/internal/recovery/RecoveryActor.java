@@ -376,17 +376,19 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         int id = info.id();
         return new SessionFacts() {
             @Override
-            public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
-                post(samples, new Fact.Processed(id, producerId, generatedAt, markAt, taken, requestId));
+            public void processed(
+                    long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
+                post(samples, new Fact.Processed(id, producerId, generatedAt, markAt, taken, epoch, requestId));
             }
 
             @Override
-            public void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
-                post(samples, new Fact.SessionAlive(id, producerId, generatedAt, markAt, taken, subscribed));
+            public void alive(
+                    long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
+                post(samples, new Fact.SessionAlive(id, producerId, generatedAt, markAt, taken, epoch, subscribed));
             }
 
             @Override
-            public void snapshotComplete(long producerId, long requestId) {
+            public void snapshotComplete(long producerId, long requestId, long epoch) {
                 // essential facts are never dropped, so a flood of them is stopped here: one of a
                 // request this feed never asked for completes nothing, and one queued already is
                 // all the actor needs of it
@@ -394,7 +396,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     strayComplete(requestId, counters.unknownCompletions.incrementAndGet());
                     return;
                 }
-                var complete = new Fact.SnapshotComplete(id, producerId, requestId);
+                var complete = new Fact.SnapshotComplete(id, producerId, requestId, epoch);
                 if (completesQueued.add(complete) && !postEssential(complete)) {
                     completesQueued.remove(complete);
                 }
@@ -415,13 +417,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             }
 
             @Override
-            public void channelLost() {
-                postEssential(new Fact.ChannelLost(id));
+            public void channelLost(long epoch) {
+                postEssential(new Fact.ChannelLost(id, epoch));
             }
 
             @Override
-            public void channelReopened() {
-                postEssential(new Fact.ChannelReopened(id));
+            public void channelReopened(long epoch) {
+                postEssential(new Fact.ChannelReopened(id, epoch));
             }
 
             @Override
@@ -910,20 +912,34 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 }
                 case Fact.Start(var at) -> machine.start(at);
                 case Fact.Alives(var producer, var slot) -> handOverAlives(producer, slot, finishing);
-                case Fact.Processed(var session, var producer, var generated, var mark, var taken, var requestId) ->
-                    machine.processed(session, producer, generated, mark, taken, requestId);
-                case Fact.SessionAlive(var session, var producer, var generated, var mark, var taken, var subscribed) ->
-                    machine.sessionAlive(session, producer, generated, mark, taken, subscribed);
-                case Fact.SnapshotComplete(var session, var producer, var requestId) -> {
+                case Fact.Processed(
+                        var session,
+                        var producer,
+                        var generated,
+                        var mark,
+                        var taken,
+                        var epoch,
+                        var requestId) ->
+                    machine.processed(session, producer, generated, mark, taken, epoch, requestId);
+                case Fact.SessionAlive(
+                        var session,
+                        var producer,
+                        var generated,
+                        var mark,
+                        var taken,
+                        var epoch,
+                        var subscribed) ->
+                    machine.sessionAlive(session, producer, generated, mark, taken, epoch, subscribed);
+                case Fact.SnapshotComplete(var session, var producer, var requestId, var epoch) -> {
                     completesQueued.remove(fact);
-                    machine.snapshotComplete(session, producer, requestId);
+                    machine.snapshotComplete(session, producer, requestId, epoch);
                 }
                 case Fact.RecoveryDiscarded(var session, var producer, var requestId, var event) -> {
                     discardsQueued.remove(fact);
                     machine.recoveryDiscarded(session, producer, requestId, event);
                 }
-                case Fact.ChannelLost(var session) -> machine.channelLost(session);
-                case Fact.ChannelReopened(var session) -> machine.channelReopened(session);
+                case Fact.ChannelLost(var session, var epoch) -> machine.channelLost(session, epoch);
+                case Fact.ChannelReopened(var session, var epoch) -> machine.channelReopened(session, epoch);
                 case Fact.Connection(var up) -> {
                     if (up) {
                         machine.connectionUp();
@@ -932,8 +948,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     }
                 }
                 case Fact.Answered(var requestId, var failure) -> machine.answered(requestId, failure);
-                case Fact.ResetDone(var session, var number, var replaced) ->
-                    machine.resetDone(session, number, replaced);
+                case Fact.ResetDone(var session, var number, var replaced, var ended, var epoch) ->
+                    machine.resetDone(session, number, replaced, ended, epoch);
                 case Fact.RecoverEvent(var producer, var event, var stateful, var reply) ->
                     machine.recoverEvent(producer, event, stateful, reply);
                 case Fact.StateChanged(var producer, var enabled, var epoch, var at) -> {
@@ -1198,7 +1214,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 workers.execute(() -> {
                     // the transport moves the epoch as it takes the old channel's deliveries out:
                     // the old queue is gone exactly when it moved, whatever came of the new one
-                    long before = transport == null ? 0 : transport.epoch();
+                    long before = epochOf(transport);
                     int dropped = transport == null ? 0 : transport.queue().size();
                     try {
                         if (transport != null) {
@@ -1213,13 +1229,20 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                             counters.resetDropped.addAndGet(dropped);
                             awaitOpen(session, transport);
                         }
-                        postEssential(new Fact.ResetDone(session, number, replaced));
+                        // the queue it reads now, once open: the reconnect's, should one have come meanwhile
+                        postEssential(new Fact.ResetDone(session, number, replaced, before, epochOf(transport)));
                     }
                 });
             } catch (RuntimeException | Error e) {
                 LOG.warn("The safety net could not reset session {}: the workers turned it away", session, e);
-                postEssential(new Fact.ResetDone(session, number, false));
+                long now = epochOf(transport);
+                postEssential(new Fact.ResetDone(session, number, false, now, now));
             }
+        }
+
+        /** The epoch of the queue the session reads, 0 for a session the actor has no transport of. */
+        private static long epochOf(@Nullable SessionTransport transport) {
+            return transport == null ? 0 : transport.epoch();
         }
 
         /**
@@ -1555,14 +1578,22 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         /** A producer's alive slot of id {@code slot} has something in it. */
         record Alives(long producerId, long slot) implements Fact {}
 
-        record Processed(int session, long producerId, long generatedAt, long markAt, Stamp taken, long requestId)
+        /** {@code epoch} is the epoch of the queue each session fact came from, its delivery's. */
+        record Processed(
+                int session, long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId)
                 implements Fact {}
 
         record SessionAlive(
-                int session, long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed)
+                int session,
+                long producerId,
+                long generatedAt,
+                long markAt,
+                Stamp taken,
+                long epoch,
+                boolean subscribed)
                 implements Fact {}
 
-        record SnapshotComplete(int session, long producerId, long requestId) implements Fact {}
+        record SnapshotComplete(int session, long producerId, long requestId, long epoch) implements Fact {}
 
         /**
          * A session discarded what the request sent.
@@ -1571,16 +1602,22 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
          */
         record RecoveryDiscarded(int session, long producerId, long requestId, boolean eventRecovery) implements Fact {}
 
-        record ChannelLost(int session) implements Fact {}
+        /** {@code epoch} is the epoch of the queue lost. */
+        record ChannelLost(int session, long epoch) implements Fact {}
 
-        record ChannelReopened(int session) implements Fact {}
+        /** {@code epoch} is the epoch of the queue bound. */
+        record ChannelReopened(int session, long epoch) implements Fact {}
 
         record Connection(boolean up) implements Fact {}
 
         record Answered(long requestId, @Nullable Exception failure) implements Fact {}
 
-        /** A reset done; {@code replaced} false when the workers would not take it. */
-        record ResetDone(int session, long number, boolean replaced) implements Fact {}
+        /**
+         * A reset done; {@code replaced} false when the workers would not take it. {@code ended} is the
+         * epoch of the queue the reset closed and {@code epoch} that of the queue read now: the same
+         * when nothing was replaced.
+         */
+        record ResetDone(int session, long number, boolean replaced, long ended, long epoch) implements Fact {}
 
         record RecoverEvent(long producerId, URN eventId, boolean stateful, CompletableFuture<@Nullable Long> reply)
                 implements Fact {}

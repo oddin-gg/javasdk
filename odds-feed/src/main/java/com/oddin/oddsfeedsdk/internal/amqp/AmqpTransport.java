@@ -439,7 +439,8 @@ public final class AmqpTransport implements AutoCloseable {
         // the channels, each of which can wait out a declare
         abortIfClosed(made);
         for (SessionChannel channel : channels) {
-            channel.open(made);
+            // each session hears its new queue's epoch: what the old connection's queues held is gone
+            channel.openConnected(made);
             abortIfClosed(made);
         }
     }
@@ -803,13 +804,13 @@ public final class AmqpTransport implements AutoCloseable {
         }
 
         @Override
-        public void lost() {
-            guard("lost", listener::lost);
+        public void lost(long epoch) {
+            guard("lost", () -> listener.lost(epoch));
         }
 
         @Override
-        public void reopened() {
-            guard("reopened", listener::reopened);
+        public void reopened(long epoch) {
+            guard("reopened", () -> listener.reopened(epoch));
         }
 
         private static void guard(String event, Runnable tell) {
