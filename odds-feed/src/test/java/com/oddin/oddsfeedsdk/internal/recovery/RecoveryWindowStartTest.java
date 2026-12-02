@@ -4,20 +4,35 @@ import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.oddin.oddsfeed.fakes.FeedMessages;
+import com.oddin.oddsfeedsdk.internal.amqp.Queues;
 import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
+import com.oddin.oddsfeedsdk.internal.amqp.SessionQueue;
+import com.oddin.oddsfeedsdk.internal.amqp.SessionTransport;
+import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.dispatch.AliveDispatcher;
 import com.oddin.oddsfeedsdk.internal.dispatch.ClockOffsets;
+import com.oddin.oddsfeedsdk.internal.producer.Producers;
+import com.oddin.oddsfeedsdk.internal.rest.Cancellation;
+import com.oddin.oddsfeedsdk.internal.rest.RecoveryRequests;
 import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.oddin.oddsfeedsdk.schema.utils.URN;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * The window's start a recovery asks from no earlier than, as the alives of the last minute show the
@@ -28,7 +43,6 @@ import org.junit.jupiter.api.Test;
 class RecoveryWindowStartTest {
 
     private static final long WAIT_SECONDS = 10;
-
     private final Harness feed = new Harness(Harness.settings(), false, 60);
     private final AliveChannel channel = new AliveChannel(feed);
 
@@ -108,6 +122,144 @@ class RecoveryWindowStartTest {
         assertThat(feed.timestampForRecovery(PRE)).as("the resume point").isEqualTo(Instant.ofEpochMilli(checkpoint));
         feed.open(2, MessageInterest.ALL);
         assertThat(feed.machine.checkpoint(2, PRE)).as("a session opened then").isEqualTo(checkpoint);
+    }
+
+    /**
+     * The client's start half an hour back, and the producer's first two alives joined in one slot while the actor
+     * is busy with the slot's fact: the first on time, the second stamped two hours ahead. The actor hands the
+     * machine the latest only, but the machine counts the window back from the first's clock as well: the first
+     * recovery starts at the client's start, not an hour past the producer's clock. Through the real alive
+     * dispatcher and actor.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveStampedAheadJoinedWithOneOnTimeMovesTheFirstRecoveryPastNothing() throws InterruptedException {
+        var clock = new Harness.Clock();
+        var feedClock = FeedClock.following(clock);
+        var producers = new Producers(Harness.list(60), clock);
+        long start = clock.millis() - Duration.ofMinutes(30).toMillis();
+        producers.setProducerRecoveryFromTimestamp(PRE, start);
+        var requests = new LinkedBlockingQueue<Optional<Instant>>();
+        RecoveryRequests api = new RecoveryRequests() {
+            @Override
+            public void postRecovery(
+                    String producer, long requestId, @Nullable Instant after, Cancellation cancellation) {
+                requests.add(Optional.ofNullable(after));
+            }
+
+            @Override
+            public void postEventOddsRecovery(
+                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
+
+            @Override
+            public void postEventStatefulRecovery(
+                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
+        };
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var holds = new AtomicBoolean(true);
+        var joined = new CountDownLatch(2);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+                var actor = new RecoveryActor(
+                        producers,
+                        Harness.settings(),
+                        api,
+                        new RecoveryEvents() {},
+                        workers,
+                        feedClock,
+                        new Random(1),
+                        RecoveryActor.CONTROL_CAPACITY,
+                        RecoveryActor.SAMPLE_CAPACITY);
+                var dispatcher = new AliveDispatcher(
+                        FeedDecoder.lenient(FeedDecoder.DEFAULT_MAX_BYTES),
+                        new ClockOffsets(producers),
+                        (producerId, generatedAt, markAt, received, subscribed) -> {
+                            actor.alive(producerId, generatedAt, markAt, received, subscribed);
+                            joined.countDown();
+                        })) {
+            actor.beforeHandle = fact -> {
+                if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
+                    taken.countDown();
+                    try {
+                        release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            };
+            actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), new OpenTransport());
+            dispatcher.start();
+            actor.start();
+            actor.up();
+            long onTime = clock.millis();
+            try {
+                dispatcher.accept(delivery(onTime, feedClock.stamp()));
+                // the actor has taken the slot's fact and holds it, the slot still open to join
+                assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                        .as("the slot's fact taken")
+                        .isTrue();
+                clock.advance(Duration.ofSeconds(10));
+                dispatcher.accept(delivery(clock.millis() + Duration.ofHours(2).toMillis(), feedClock.stamp()));
+                assertThat(joined.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                        .as("both alives in the slot")
+                        .isTrue();
+            } finally {
+                release.countDown();
+            }
+
+            Optional<Instant> after = requests.poll(WAIT_SECONDS, TimeUnit.SECONDS);
+            assertThat(after).as("the first recovery within the wait").isNotNull();
+            assertThat(after)
+                    .as("the first recovery's start: the client's, before the producer's clock")
+                    .contains(Instant.ofEpochMilli(start));
+            assertThat(start).isLessThanOrEqualTo(onTime);
+        }
+    }
+
+    /** A subscribed alive of the prematch producer stamped {@code stamp}, received at {@code received}. */
+    private static RawDelivery delivery(long stamp, Stamp received) {
+        byte[] body = FeedMessages.stampedAt(FeedMessages.alive((int) PRE, true), stamp)
+                .getBytes(StandardCharsets.UTF_8);
+        return new RawDelivery(
+                body,
+                body.length,
+                "-.-.-.alive.-.-.-.-",
+                0,
+                0,
+                Instant.ofEpochMilli(received.wall()),
+                received.mono(),
+                null);
+    }
+
+    /** A session's channel that is open and takes every reset. */
+    private static final class OpenTransport implements SessionTransport {
+        private final SessionQueue queue = Queues.holding(10, 3);
+
+        @Override
+        public void ack(RawDelivery delivery) {}
+
+        @Override
+        public void reset() {}
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public long epoch() {
+            return 0;
+        }
+
+        @Override
+        public long skippedAcks() {
+            return 0;
+        }
+
+        @Override
+        public SessionQueue queue() {
+            return queue;
+        }
     }
 
     /**

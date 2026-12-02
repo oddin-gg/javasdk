@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.InstantSource;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -845,6 +846,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 case Fact.Alives(var producer) -> {
                     AliveSlot slot = alives.remove(producer);
                     if (slot != null) {
+                        // every alive's offset before any of them can ask for a recovery: the window's start is
+                        // read by the earliest clock they show, not by the latest alive's alone
+                        for (AliveSlot.Seen alive : slot.all()) {
+                            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
+                        }
                         AliveSlot.Seen first = slot.first();
                         machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received());
                         AliveSlot.Seen lowest = slot.lowest();
@@ -1123,7 +1129,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * the last subscribed one before the first unsubscribed one, where a gap starts; that first
      * unsubscribed one, which opens the gap; and the latest. And, for the machine's first alive of the
      * producer (see {@link RecoveryMachine#clockSeen}), the first, received earliest, and the one that
-     * shows the producer's clock earliest at its own receipt. Guarded by its map's compute.
+     * shows the producer's clock earliest at its own receipt. And every alive, the newest {@link
+     * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by
+     * (see {@link RecoveryMachine#offsetSeen}). Guarded by its map's compute.
      */
     private static final class AliveSlot {
         record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
@@ -1141,6 +1149,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         private boolean afterUnsubscribed;
         /** The alive with the earliest point, the earlier received of two that tie; none without a positive stamp. */
         private @Nullable Seen lowest;
+        /** Every alive, oldest first, the newest {@link RecoveryMachine#OFFSETS_KEPT} of them. */
+        private final ArrayDeque<Seen> all = new ArrayDeque<>();
 
         AliveSlot(Seen first) {
             this.first = first;
@@ -1148,6 +1158,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         }
 
         void add(Seen alive) {
+            all.addLast(alive);
+            if (all.size() > RecoveryMachine.OFFSETS_KEPT) {
+                all.removeFirst();
+            }
             if (alive.generatedAt() > 0 && (lowest == null || alive.point() < lowest.point())) {
                 lowest = alive;
             }
@@ -1159,6 +1173,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 firstUnsubscribed = alive;
             }
             latest = alive;
+        }
+
+        /** Every alive, in the order they came, the newest {@link RecoveryMachine#OFFSETS_KEPT} of a flood. */
+        Collection<Seen> all() {
+            return all;
         }
 
         /** The alive that came first. */
