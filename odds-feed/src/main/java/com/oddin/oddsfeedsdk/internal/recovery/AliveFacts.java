@@ -19,6 +19,18 @@ public interface AliveFacts {
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed);
 
+    /**
+     * An alive arrived, read where the broker's delivery arrived and handed over later.
+     *
+     * @param stateChanges {@link com.oddin.oddsfeedsdk.internal.producer.Producers#stateChanges} as the delivery
+     *     arrived: the alive counts in the enable epoch its producer had then, not in one the client began while it
+     *     waited to be handed over
+     */
+    default void alive(
+            long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long stateChanges) {
+        alive(producerId, generatedAt, markAt, received, subscribed);
+    }
+
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
     default void alive(long producerId, long generatedAt, Stamp received, boolean subscribed) {
         alive(producerId, generatedAt, generatedAt, received, subscribed);

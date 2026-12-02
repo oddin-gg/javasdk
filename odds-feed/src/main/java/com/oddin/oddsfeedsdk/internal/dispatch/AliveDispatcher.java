@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,7 +65,8 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
     private final FeedDecoder decoder;
     private final ClockOffsets offsets;
     private final AliveFacts actor;
-    private final Queue<RawDelivery> alives = new ConcurrentLinkedQueue<>();
+    private final LongSupplier stateChanges;
+    private final Queue<Queued> alives = new ConcurrentLinkedQueue<>();
     /** How many alives are queued. */
     private final AtomicInteger size = new AtomicInteger();
     /** The bytes of the bodies of the alives queued. */
@@ -78,14 +80,29 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
     /** A test's hook, run in a hand-off just before the alive is queued. */
     volatile Runnable beforeQueued = () -> {};
 
+    /** An alive queued, with the producers' state changes as it was delivered. */
+    private record Queued(RawDelivery delivery, long stateChanges) {}
+
+    /**
+     * For a test whose producers' states do not change: each alive counts in the enable epoch its producer has when
+     * the actor gets it.
+     */
+    public AliveDispatcher(FeedDecoder decoder, ClockOffsets offsets, AliveFacts actor) {
+        this(decoder, offsets, actor, () -> Long.MAX_VALUE);
+    }
+
     /**
      * @param offsets where each producer's clock offset is kept, for the session dispatchers
      * @param actor the recovery actor
+     * @param stateChanges the producers' {@link com.oddin.oddsfeedsdk.internal.producer.Producers#stateChanges},
+     *     read as each alive is delivered: one delivered while the client had its producer disabled counts in the
+     *     enable epoch it was delivered in, however long it waits here
      */
-    public AliveDispatcher(FeedDecoder decoder, ClockOffsets offsets, AliveFacts actor) {
+    public AliveDispatcher(FeedDecoder decoder, ClockOffsets offsets, AliveFacts actor, LongSupplier stateChanges) {
         this.decoder = decoder;
         this.offsets = offsets;
         this.actor = actor;
+        this.stateChanges = stateChanges;
         this.thread = Thread.ofPlatform().daemon().name("oddsfeed-alives").unstarted(this::run);
     }
 
@@ -99,6 +116,8 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
         if (closed) {
             return;
         }
+        // as it is delivered: the producer's enable epoch it counts in is the one it has now
+        var entry = new Queued(alive, stateChanges.getAsLong());
         long length = length(alive);
         int queued = size.incrementAndGet();
         long held = bytes.addAndGet(length);
@@ -112,8 +131,8 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
             return;
         }
         beforeQueued.run();
-        alives.add(alive);
-        if (closed && alives.remove(alive)) {
+        alives.add(entry);
+        if (closed && alives.remove(entry)) {
             // the close came between the look and the add, and its drain may be over
             release(length);
             return;
@@ -174,17 +193,17 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
 
     private void run() {
         while (!closed) {
-            RawDelivery alive = alives.poll();
+            Queued alive = alives.poll();
             if (alive == null) {
                 LockSupport.parkNanos(this, IDLE_NANOS);
                 continue;
             }
-            release(length(alive));
+            release(length(alive.delivery()));
             try {
-                handle(alive);
+                handle(alive.delivery(), alive.stateChanges());
             } catch (RuntimeException | Error e) {
                 // one bad alive must not end the liveness of every producer
-                unreadable(alive, e);
+                unreadable(alive.delivery(), e);
             }
             handled.incrementAndGet();
         }
@@ -192,9 +211,9 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
 
     /** Drops the alives still queued, and gives back their room, so the queue reads empty once closed. */
     private void dropQueued() {
-        RawDelivery alive = alives.poll();
+        Queued alive = alives.poll();
         while (alive != null) {
-            release(length(alive));
+            release(length(alive.delivery()));
             alive = alives.poll();
         }
     }
@@ -210,7 +229,7 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
         return body == null ? 0 : body.length;
     }
 
-    private void handle(RawDelivery delivery) {
+    private void handle(RawDelivery delivery, long changes) {
         byte[] body = delivery.body();
         if (body == null) {
             unreadable(
@@ -253,7 +272,7 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
         // before the offset it shows is kept: an alive does not vouch for its own stamp
         long mark = offsets.markAlive(alive.getProduct(), alive.getTimestamp(), received);
         offsets.alive(alive.getProduct(), alive.getTimestamp(), received);
-        actor.alive(alive.getProduct(), alive.getTimestamp(), mark, received, alive.getSubscribed() == 1);
+        actor.alive(alive.getProduct(), alive.getTimestamp(), mark, received, alive.getSubscribed() == 1, changes);
     }
 
     private void unreadable(RawDelivery delivery, Throwable why) {

@@ -192,7 +192,9 @@ public final class OpenFeed {
                         recoveryEvents,
                         core.fetches(),
                         clock);
-        var alives = actor == null ? null : new AliveDispatcher(decoder, core.offsets(), actor);
+        var alives = actor == null
+                ? null
+                : new AliveDispatcher(decoder, core.offsets(), actor, core.producers()::stateChanges);
         // the actor first, so a producer's state follows the connection before the client hears of it;
         // the client hears of the connection before the health tells of it
         var connection = new ConnectionTee(

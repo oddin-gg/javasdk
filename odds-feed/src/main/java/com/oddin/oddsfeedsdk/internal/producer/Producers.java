@@ -46,6 +46,8 @@ public final class Producers implements ProducerManager {
     private final Map<Long, AtomicReference<ProducerState>> producers;
     /** Raised each time a producer is enabled or disabled; the producers are fixed, so the map is. */
     private final Map<Long, AtomicLong> enableEpochs;
+    /** Raised each time any producer is enabled or disabled: the enable epochs are drawn from it. */
+    private final AtomicLong stateChanges = new AtomicLong();
 
     private final InstantSource clock;
     /** Held by a recovery start's check and write, and by {@link #opened}, so none lands after it. */
@@ -192,18 +194,37 @@ public final class Producers implements ProducerManager {
         if (state != null
                 && epoch != null
                 && state.getAndUpdate(current -> current.withEnabled(enabled)).enabled() != enabled) {
-            epoch.incrementAndGet();
+            epoch.accumulateAndGet(stateChanges.incrementAndGet(), Math::max);
         }
     }
 
     /**
-     * How many times the producer has been enabled or disabled, 0 before the first and for a producer the list does
-     * not have. It is raised after the state changes, so a reader that takes it before the state sees an epoch that
-     * is no newer than the state it then reads.
+     * The producer's enable epoch: raised each time the producer is enabled or disabled, to the number of times any
+     * producer has been so far ({@link #stateChanges}); 0 before the first and for a producer the list does not
+     * have. It is raised after the state changes, so a reader that takes it before the state sees an epoch that is
+     * no newer than the state it then reads.
      */
     public long enableEpoch(long id) {
         AtomicLong epoch = enableEpochs.get(id);
         return epoch == null ? 0 : epoch.get();
+    }
+
+    /**
+     * How many times any producer has been enabled or disabled: read as something arrives, it tells later which
+     * enable epoch of its producer it arrived in ({@link #enableEpochAt}).
+     */
+    public long stateChanges() {
+        return stateChanges.get();
+    }
+
+    /**
+     * The producer's enable epoch as of an earlier reading of {@link #stateChanges}: the epoch it has now when it
+     * has not been enabled or disabled since, else {@code stateChanges} itself, lower than the epoch it has now and
+     * than any it gets later, so what arrived then counts in none of them. A change under way at the reading counts
+     * as after it when its epoch is not raised yet: the earlier epoch is the cautious one.
+     */
+    public long enableEpochAt(long id, long stateChanges) {
+        return Math.min(enableEpoch(id), stateChanges);
     }
 
     /**

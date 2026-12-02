@@ -27,6 +27,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -117,6 +118,27 @@ class ProducersTest {
         assertThat(producers.enableEpoch(2L)).as("another producer's").isZero();
         producers.setProducerState(99L, false);
         assertThat(producers.enableEpoch(99L)).isZero();
+    }
+
+    @Test
+    @Timeout(60)
+    void aProducersEnableEpochAsOfAnEarlierReadingIsTheOneItHadThen() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        producers.setProducerState(1L, false);
+        long read = producers.stateChanges();
+        assertThat(producers.enableEpochAt(1L, read)).as("unchanged since").isEqualTo(producers.enableEpoch(1L));
+
+        producers.setProducerState(2L, false);
+        assertThat(producers.enableEpochAt(1L, read))
+                .as("another producer changed since")
+                .isEqualTo(producers.enableEpoch(1L));
+        assertThat(producers.enableEpochAt(2L, read))
+                .as("changed since: none it has now or later")
+                .isLessThan(producers.enableEpoch(2L));
+        long before = producers.enableEpochAt(2L, read);
+        producers.setProducerState(2L, true);
+        assertThat(producers.enableEpoch(2L)).isGreaterThan(before);
     }
 
     @ParameterizedTest
