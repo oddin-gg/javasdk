@@ -136,7 +136,9 @@ class RecoveryMachineTest {
         feed.clock.advance(Duration.ofHours(1));
         feed.alive(PRE);
         assertThat(feed.lastSnapshot(PRE).after())
-                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofDays(3).toMillis()));
+                .as("the window's start, and the edge's margin")
+                .isEqualTo(Instant.ofEpochMilli(
+                        feed.now() - Duration.ofDays(3).toMillis() + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis()));
     }
 
     @Test
@@ -157,7 +159,7 @@ class RecoveryMachineTest {
                             + " of producer 1: the gap began at "
                             + Instant.ofEpochMilli(from) + ", before the producer's stateful recovery window of 4320"
                             + " minutes; asking from " + asked
-                            + ", so PT59M of what the producer sent cannot be recovered");
+                            + ", so PT1H of what the producer sent cannot be recovered");
         }
     }
 
@@ -445,15 +447,17 @@ class RecoveryMachineTest {
             feed.machine.alive(PRE, ahead, ahead, feed.feedClock.stamp(), true);
             assertThat(feed.snapshots(PRE)).as("a recovery after the loss").hasSize(before + 1);
             var recovery = feed.lastSnapshot(PRE);
-            var windowStart = Instant.ofEpochMilli(
-                    feed.now() + lead - Duration.ofMinutes(60).toMillis());
+            var windowStart = Instant.ofEpochMilli(feed.now()
+                    + lead
+                    - Duration.ofMinutes(60).toMillis()
+                    + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis());
             assertThat(recovery.after()).as("the recovery's start").isEqualTo(windowStart);
             assertThat(log.lines())
                     .contains("WARN Recovery " + recovery.requestId() + " of producer 1: the gap began at "
                             + Instant.ofEpochMilli(checkpoint)
                             + ", before the producer's stateful recovery window of 60"
                             + " minutes; asking from " + windowStart
-                            + ", so PT30M of what the producer sent cannot be recovered");
+                            + ", so PT31M of what the producer sent cannot be recovered");
         }
         feed.complete(feed.lastSnapshot(PRE), 1);
         assertThat(feed.machine.checkpoint(1, PRE))
@@ -617,8 +621,10 @@ class RecoveryMachineTest {
             feed.machine.alive(PRE, feed.now() - offset, Stamp.of(feed.now()), true);
             assertThat(feed.lastSnapshot(PRE).after())
                     .as("with an offset of " + offset + " ms")
-                    .isEqualTo(Instant.ofEpochMilli(
-                            feed.now() - offset - Duration.ofDays(3).toMillis()));
+                    .isEqualTo(Instant.ofEpochMilli(feed.now()
+                            - offset
+                            - Duration.ofDays(3).toMillis()
+                            + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis()));
         }
     }
 
@@ -1654,7 +1660,8 @@ class RecoveryMachineTest {
         feed.alive(PRE);
         assertThat(feed.lastSnapshot(PRE).after())
                 .as("the request is clamped")
-                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofDays(3).toMillis()));
+                .isEqualTo(Instant.ofEpochMilli(
+                        feed.now() - Duration.ofDays(3).toMillis() + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis()));
         assertThat(feed.timestampForRecovery(PRE)).as("the resume point is not").isEqualTo(Instant.ofEpochMilli(from));
         assertThatThrownBy(() -> feed.producers.setProducerRecoveryFromTimestamp(PRE, from))
                 .as("passed back, it is refused, as in 0.0.x")
