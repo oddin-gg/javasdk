@@ -161,6 +161,14 @@ final class Harness {
         };
         this.machine = new RecoveryMachine(
                 producers, settings, outbox, recorded, feedClock, counters, recoveryStatuses, new Random(42));
+        // as the actor hands the changes over, but at once: the client's call is the fact
+        producers.listen((id, enabled) -> {
+            if (enabled) {
+                machine.producerEnabled(id);
+            } else {
+                machine.producerDisabled(id);
+            }
+        });
     }
 
     /** The design's numbers, with 0.0.x's defaults for what the configuration sets. */

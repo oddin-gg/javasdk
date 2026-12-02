@@ -33,7 +33,9 @@ public enum StatusCause {
     /** Recovery failed as many times in a row as the cap allows; it is tried again after the cool-down. */
     RECOVERY_FAILED(true, ProducerStatusReason.OTHER, "recovery failed too often in a row"),
     /** A session discarded a recovery's messages while the client had the producer disabled, so it misses what they sent. */
-    RECOVERY_DISCARDED(true, ProducerStatusReason.OTHER, "a recovery was dropped while the producer was disabled");
+    RECOVERY_DISCARDED(true, ProducerStatusReason.OTHER, "a recovery was dropped while the producer was disabled"),
+    /** The client disabled the producer and enabled it again: what it sent meanwhile was dropped, and is recovered. */
+    ENABLED_AGAIN(true, ProducerStatusReason.OTHER, "the producer was disabled and enabled again");
 
     private final boolean down;
     private final ProducerStatusReason reason;
@@ -76,6 +78,7 @@ public enum StatusCause {
             case SAFETY_NET_RESET -> ProducerStatusCause.SAFETY_NET_RESET;
             case RECOVERY_FAILED -> ProducerStatusCause.RECOVERY_FAILED;
             case RECOVERY_DISCARDED -> ProducerStatusCause.RECOVERY_DISCARDED;
+            case ENABLED_AGAIN -> ProducerStatusCause.ENABLED_AGAIN;
         };
     }
 }

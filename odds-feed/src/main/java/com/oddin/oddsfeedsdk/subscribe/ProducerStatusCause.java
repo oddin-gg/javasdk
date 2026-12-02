@@ -50,5 +50,12 @@ public enum ProducerStatusCause {
      * Down: a session discarded a recovery's messages while the client had the producer disabled, so
      * it still misses what they sent; the recovery is asked for again. Reason {@code OTHER}.
      */
-    RECOVERY_DISCARDED
+    RECOVERY_DISCARDED,
+    /**
+     * Down: the client disabled the producer with {@code setProducerState} and enabled it again. The
+     * sessions dropped the producer's messages meanwhile, so each misses what came after where it had
+     * got to at the disable, however short the disabled period was; a recovery from there is asked for,
+     * and the producer is up when it completes. Reason {@code OTHER}.
+     */
+    ENABLED_AGAIN
 }
