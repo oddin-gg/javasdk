@@ -446,7 +446,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 }
                 return;
             }
-            var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed);
+            // taken at its arrival, before the machine reads the producer's state: an alive that came while the client
+            // had the producer disabled does not count as one read since it was enabled again
+            long epoch = producers.enableEpoch(producerId);
+            var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
             var fresh = new boolean[1];
             alives.compute(producerId, (id, slot) -> {
                 AliveSlot joined = slot;
@@ -854,7 +857,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                                     alive.generatedAt(),
                                     alive.markAt(),
                                     alive.received(),
-                                    alive.subscribed());
+                                    alive.subscribed(),
+                                    alive.epoch());
                         }
                     }
                 }
@@ -1122,7 +1126,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * shows the producer's clock earliest at its own receipt. Guarded by its map's compute.
      */
     private static final class AliveSlot {
-        record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed) {
+        record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
             /** The producer's clock as this alive shows it at its receipt, as the machine places a point. */
             long point() {
                 return Math.min(markAt, received.wall());
