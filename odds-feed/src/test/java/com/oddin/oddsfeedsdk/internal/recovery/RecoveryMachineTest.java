@@ -3813,6 +3813,61 @@ class RecoveryMachineTest {
                 .isEqualTo(recovery.after());
     }
 
+    /**
+     * The live producer's clock is the SDK's; its alives reach the alive channel 15 seconds late. The last
+     * one before a recovery completes at T is stamped T-24 s and received at T-9 s, so it puts the producer's
+     * clock at T-15 s at the completion and more by the delivery's delay. Session 1 then takes a live message,
+     * or an alive copy, stamped T-23 s that waited in its queue until T-1 s: stamped higher, it shows less of
+     * the producer's clock. Low priority session 2 takes a message sent before the completion, stamped T-0.5 s:
+     * the hold stands, as the mark keeps the best showing of the producer's clock, not the highest stamp.
+     */
+    @Test
+    void aBackloggedSampleStampedHigherDoesNotShortenTheHold() {
+        long delay = Duration.ofSeconds(15).toMillis();
+        for (boolean asAlive : new boolean[] {false, true}) {
+            String which = asAlive ? "an alive copy" : "a live message";
+            var split = new Harness();
+            split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+            split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+            split.start();
+            split.alive(PRE);
+            delayedAlive(split, delay, true);
+            split.complete(split.lastSnapshot(PRE), 1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+            for (int second = 1; second <= 60; second++) {
+                split.clock.advance(Duration.ofSeconds(1));
+                if (second % 10 == 0) {
+                    split.alive(PRE);
+                    delayedAlive(split, delay, true);
+                    split.machine.sessionAlive(2, LIVE, split.now() - delay, split.feedClock.stamp(), true);
+                }
+            }
+            // T - 9 s: the alive stamped T - 24 s, unsubscribed, which asks for the recovery
+            split.clock.advance(Duration.ofSeconds(1));
+            long completion = split.now() + 9_000;
+            delayedAlive(split, delay, false);
+            Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+            // T - 1 s: session 1 takes what was stamped T - 23 s
+            split.clock.advance(Duration.ofSeconds(8));
+            long backlogged = completion - 23_000;
+            if (asAlive) {
+                split.machine.sessionAlive(1, LIVE, backlogged, split.feedClock.stamp(), true);
+            } else {
+                split.machine.processed(1, LIVE, backlogged, split.feedClock.stamp(), 0);
+            }
+            split.clock.advance(Duration.ofSeconds(1));
+            assertThat(split.now()).isEqualTo(completion);
+            split.complete(recovery, 1);
+
+            split.machine.processed(2, LIVE, completion - 500, split.feedClock.stamp(), 0);
+            split.machine.channelLost(2);
+            split.machine.channelReopened(2);
+            assertThat(split.lastSnapshot(LIVE).after())
+                    .as("the recovery after session 2's loss, session 1 having taken " + which)
+                    .isEqualTo(recovery.after());
+        }
+    }
+
     /** An alive of the live producer, on the SDK's clock, received {@code delay} after it was stamped. */
     private static void delayedAlive(Harness feed, long delay, boolean subscribed) {
         feed.machine.alive(LIVE, feed.now() - delay, feed.feedClock.stamp(), subscribed);

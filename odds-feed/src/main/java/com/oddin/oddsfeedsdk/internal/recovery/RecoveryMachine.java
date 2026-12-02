@@ -156,11 +156,14 @@ final class RecoveryMachine {
     private static final long NO_POINT = -1;
 
     /**
-     * How far past the SDK's clock a stamp may lie and still count for a producer's highest stamp: a day.
-     * Beyond, it is a bad value, not a clock, and the highest stamp it set would lengthen every hold while it
-     * stood.
+     * How far past the SDK's clock a stamp may lie and still count as a sample of the producer's clock, or pass the
+     * mark of a completed recovery: a day. Beyond, it is a bad value, not a clock: as a sample it would lengthen
+     * every hold from then on, and passing marks it would release every hold.
      */
     private static final long FAR_AHEAD = Duration.ofDays(1).toMillis();
+
+    /** No sample of the producer's clock yet: see {@link Track#projection}. */
+    private static final long NO_PROJECTION = Long.MIN_VALUE;
 
     /**
      * How many of a producer's recoveries, and as many of its event recoveries, that ended without
@@ -655,28 +658,31 @@ final class RecoveryMachine {
 
     /**
      * The mark past which a lane that took something the producer sent has taken all a completed recovery sent: the
-     * highest stamp the producer has given, as it wrote it, plus the time that has passed since the SDK received
-     * it, plus the maximum inactivity, and for a recovery no snapshot complete says is published in full, the
-     * snapshot complete timeout too. The lane passes it with the stamp, as written, of a live message or a
-     * subscribed alive it takes (see {@link Lane#owed}), never with a point: no offset and no cap the SDK applies
-     * enters either side. The sum saturates rather than overflow.
+     * producer's clock now as the best of its samples shows it ({@link Track#projection}), plus the maximum
+     * inactivity, and for a recovery no snapshot complete says is published in full, the snapshot complete timeout
+     * too. The lane passes it with the stamp, as written, of a live message or a subscribed alive it takes (see
+     * {@link Lane#owed}), never with a point: no offset and no cap the SDK applies enters either side. The sums
+     * saturate rather than overflow.
      *
      * <p>Why that is sound: whatever the producer sent before the recovery completed carries a stamp no later than
-     * the producer's clock then. That clock has moved on from the highest stamp by the time since the producer
-     * gave it: the time since the SDK received it, measured here, and the delivery's delay before, which the
-     * margin, the maximum inactivity (20 s by default), covers. A clock that jumped forward is seen with the first
-     * stamp that shows it; one that stepped back only lowers what it stamps since, while the highest stamp keeps
-     * what it stamped before the step, and counts on from when it came. After a step back the session is held
-     * until the producer's clock has passed where it was and the margin: a longer hold, so an earlier resume point
-     * and a larger recovery after a loss meanwhile, never a gap. What is not covered is the delay of the delivery
-     * that brought the highest stamp beyond the margin: a steady delay of the alive channel reads as a clock offset,
-     * and nothing measures it. A stamp more than a day past the SDK's clock does not count: see {@link #highest}.
+     * the producer's clock then. Each sample - a stamp, as written, and when the SDK received it, on the monotonic
+     * clock - shows that clock at the completion as the stamp plus the time since the sample came, less nothing
+     * but the delay before the SDK had it; the best sample shows the most of it, and the margin, the maximum
+     * inactivity (20 s by default), covers the delay of the best. A later sample can only raise what the best
+     * shows: one that waited in a session's queue, stamped higher but taken late, shows less and changes nothing.
+     * What is not covered is a delay of the best sample beyond the margin: a steady delay of the alive channel
+     * reads as a clock offset, and nothing measures it. A producer clock that steps back or jumps forward is not
+     * handled, as everywhere in the recovery. A stamp more than a day past the SDK's clock is no sample: see {@link
+     * #sampled}.
      */
     private long owedUntil(Track track, boolean marked) {
         long allowance = settings.maxInactivity().toMillis()
                 + (marked ? 0 : settings.snapshotCompleteTimeout().toMillis());
-        long since = track.highestStamp > 0 ? Math.max(0, mono() - track.highestAt) : 0;
-        return saturated(track.highestStamp, since + allowance);
+        if (track.projection == NO_PROJECTION) {
+            // nothing of the producer received yet: nothing it sent can be queued
+            return allowance;
+        }
+        return saturated(saturated(track.projection, mono()), allowance);
     }
 
     /** {@code a + b}, or {@link Long#MAX_VALUE} where the sum would overflow. */
@@ -686,16 +692,16 @@ final class RecoveryMachine {
     }
 
     /**
-     * The producer gave {@code generatedAt}, received at {@code at}: the producer's highest stamp, and when it
-     * came, if it is higher - never lowered, by a step back of the producer's clock either. A stamp more than a
-     * day past the SDK's clock is a bad value, not a clock: counted, it would lengthen every hold for as long as it
-     * stood, so it does not count. The time it came is when a session took it, for a session's message or alive,
-     * which is later than its arrival, and the alive channel's alives, which no queue holds, bound it.
+     * The producer gave {@code generatedAt}, and the SDK had it at {@code at}: a sample of the producer's clock,
+     * which raises {@link Track#projection} if it shows more of that clock than every sample before, and never
+     * lowers it. For an alive of the alive channel {@code at} is when it was received; for a session's message or
+     * alive it is when the session took it, later than its arrival, so the sample shows less than it could, never
+     * more. A stamp more than a day past the SDK's clock is a bad value, not a clock: counted, it would lengthen
+     * every hold from then on, so it is no sample.
      */
-    private static void highest(Track track, long generatedAt, Stamp at) {
-        if (generatedAt > track.highestStamp && generatedAt - at.wall() <= FAR_AHEAD) {
-            track.highestStamp = generatedAt;
-            track.highestAt = at.mono();
+    private static void sampled(Track track, long generatedAt, Stamp at) {
+        if (generatedAt - at.wall() <= FAR_AHEAD) {
+            track.projection = Math.max(track.projection, generatedAt - at.mono());
         }
     }
 
@@ -784,7 +790,7 @@ final class RecoveryMachine {
             // the alive dispatcher refuses and logs it before it gets here
             return;
         }
-        highest(track, generatedAt, received);
+        sampled(track, generatedAt, received);
         long mono = mono();
         // the alive after the one that gave a recovery up: it may be asked for again
         track.awaitsAlive = false;
@@ -864,7 +870,7 @@ final class RecoveryMachine {
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, taken.wall()));
         lane.lastAt = taken.mono();
-        highest(track, generatedAt, taken);
+        sampled(track, generatedAt, taken);
         if (requestId != 0) {
             stillArriving(track, id, requestId);
         }
@@ -909,7 +915,7 @@ final class RecoveryMachine {
         }
         producers.setLastProcessedMessageGenTimestamp(producerId, generatedAt);
         lane.lastAt = taken.mono();
-        highest(track, generatedAt, taken);
+        sampled(track, generatedAt, taken);
         heard(track, id, generatedAt, 0);
         if (subscribed) {
             took(lane, generatedAt, markAt, taken);
@@ -923,13 +929,13 @@ final class RecoveryMachine {
      * dispatcher gives the mark no later than the SDK's clock when the delivery arrived already, which is earlier,
      * so a delivery that arrived before the producer's clock stepped back and was taken after does not move the
      * checkpoint past the step. The stamp, as written, is what passes the mark of a completed recovery: see {@link
-     * #owedUntil}; one more than a day past the SDK's clock does not, as it does not count for the producer's highest
-     * stamp either.
+     * #owedUntil}; one more than a day past the SDK's clock does not, as it is no sample of the producer's clock
+     * either.
      */
     private static void took(Lane lane, long generatedAt, long markAt, Stamp taken) {
         lane.checkpoint = Math.max(lane.checkpoint, Math.min(markAt, taken.wall()));
         if (generatedAt - taken.wall() <= FAR_AHEAD) {
-            // a bad value, not a clock: it would pass every later mark, as it does not count for the highest stamp
+            // a bad value, not a clock: it would pass every later mark, as it is no sample of the clock either
             lane.stamped = Math.max(lane.stamped, generatedAt);
         }
     }
@@ -3107,14 +3113,14 @@ final class RecoveryMachine {
          */
         long safePoint;
         /**
-         * The highest stamp the producer gave, as it wrote it, of everything the SDK has handled of it: its alives,
-         * the sessions' messages and alives. Never lowered, a step back of the producer's clock included: what the
-         * mark of a completed recovery counts from ({@link #owedUntil}). A stamp more than a day past the SDK's
-         * clock does not count.
+         * The best showing of the producer's clock: the largest of a stamp, as written, less the monotonic reading of
+         * when the SDK had it, over everything the SDK has handled of the producer - its alives, the sessions'
+         * messages and alives - so that it plus the monotonic clock now is the producer's clock now, less the
+         * delay of the best sample. Never lowered. What the mark of a completed recovery counts from ({@link
+         * #owedUntil}). {@link #NO_PROJECTION} before the first sample; a stamp more than a day past the SDK's clock
+         * is none.
          */
-        long highestStamp;
-        /** When the SDK received {@link #highestStamp}, on the monotonic clock. */
-        long highestAt;
+        long projection = NO_PROJECTION;
         /** The SDK's wall clock minus the producer's, measured on the last alive's stamp: what ages are read by. */
         long offset;
         /**
