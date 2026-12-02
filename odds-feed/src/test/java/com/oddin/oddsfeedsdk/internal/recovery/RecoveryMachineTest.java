@@ -393,6 +393,26 @@ class RecoveryMachineTest {
     }
 
     /**
+     * The actor tells the machine the earliest alive of every slot, not only of the first: once an alive of the
+     * producer was handled, what one more shows of the producer's clock lowers no checkpoint.
+     */
+    @Test
+    void anEarlierAliveOfASlotToldAfterTheFirstAliveLowersNoCheckpoint() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.live(1, PRE, Duration.ZERO);
+        long taken = feed.now();
+        assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
+
+        long earlier = taken - Duration.ofSeconds(10).toMillis();
+        feed.machine.clockSeen(PRE, earlier, earlier, feed.feedClock.stamp());
+
+        assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
+    }
+
+    /**
      * A producer's clock steadily ahead of the SDK's by more than its stateful window, 90 minutes
      * against 60: the session takes live messages after the first recovery, then loses its queue.
      * The recovery after the loss asks from the window's start, all there is to ask for, with the
@@ -3964,6 +3984,36 @@ class RecoveryMachineTest {
                 .as("stamped past the margin, " + (split.now() - completedAt)
                         + " ms after the completion by the SDK's clock")
                 .isEqualTo(Instant.ofEpochMilli(split.now()));
+    }
+
+    /**
+     * The alive channel brings live's alive ten seconds late, and session 1 takes a live message, or an alive of its
+     * own queue, on time: that shows more of the producer's clock than the alive, and the mark of the recovery that
+     * completes on session 1's marker counts from it. Low priority session 2 then takes a message sent fifteen
+     * seconds after the completion, inside the margin from the session's sample, past it from the alive's.
+     */
+    @Test
+    void aSessionsOwnMessageOrAliveIsASampleOfTheProducersClockThatTheMarkCountsFrom() {
+        for (boolean alive : new boolean[] {false, true}) {
+            var split = splitFeed();
+            split.machine.alive(LIVE, split.now() - Duration.ofSeconds(10).toMillis(), split.feedClock.stamp(), true);
+            Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+            if (alive) {
+                split.sessionAlive(1, LIVE);
+            } else {
+                split.live(1, LIVE, Duration.ZERO);
+            }
+            split.complete(first, 1);
+            split.clock.advance(Duration.ofSeconds(16));
+            split.machine.processed(2, LIVE, split.now() - 1_000, split.feedClock.stamp(), 0);
+
+            split.machine.channelLost(2);
+            split.machine.channelReopened(2);
+
+            assertThat(split.lastSnapshot(LIVE).after())
+                    .as("session 1's " + (alive ? "alive" : "message") + " as the sample")
+                    .isEqualTo(first.after());
+        }
     }
 
     /**
