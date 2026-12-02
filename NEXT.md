@@ -1068,7 +1068,7 @@ and REST workers post facts to it; it decides and posts work out.
   state wrong for good - sessions opening and closing, the connection going and coming,
   the alives from the SDK's alive channel (an unsubscribed one is the only word of a
   gap), `snapshot_complete`s, lost and reopened channels, the API's answers, finished
-  resets - are never dropped and keep their order. The alives are kept per producer of
+  resets, the client's enabling and disabling of a producer - are never dropped and keep their order. The alives are kept per producer of
   the list: the latest, and of the first unsubscribed one and the last subscribed one
   before it, so a flood of them costs one slot and one queued fact per producer, and an
   alive of a producer the list does not have is dropped and counted. Of the rest of
@@ -1089,7 +1089,7 @@ and REST workers post facts to it; it decides and posts work out.
   others.
 - Producer status keeps 0.0.x's public reasons. Each change also names its cause:
   unsubscribed, no alive, processed late, connection lost, channel lost, session
-  opened, safety-net reset, recovery failed, and the recoveries and the catching up that
+  opened, safety-net reset, recovery failed, a recovery discarded, enabled again, and the recoveries and the catching up that
   bring it back. The 0.0.x status callback fires when the down flag or the public reason
   changes, as in 0.0.x, so an alive saying a producer still down is unsubscribed raises
   none (KD-2); every change of the cause, those included, is reported apart, to
@@ -1108,6 +1108,33 @@ and REST workers post facts to it; it decides and posts work out.
   its first recovery, a follow-up one, a session closing, the session catching up - the
   reason is `FIRST_RECOVERY_COMPLETED`, so the client hears it once per producer, as in
   0.0.x.
+- A producer the client disables with `setProducerState` and enables again misses what it sent
+  meanwhile: the sessions' dispatchers drop its messages, a live one without a word to the recovery.
+  At the disable each session that receives the producer remembers where it had got to, its
+  disabled start: its checkpoint, or where a loss of its queue would start now if that is earlier
+  (a completed recovery it may still hold, one in flight it does not wait for), or the start of
+  its open gap if that is earlier still - the earliest start wins, as everywhere in the machine.
+  The disabled start holds the resume point back, so a feed closed while the producer is disabled
+  publishes a point no later than it, and a restart from that point recovers the disabled time. At
+  the enable each of those sessions has a gap from its disabled start, joined with the one it has;
+  the producer is down with the cause `ENABLED_AGAIN` (reason `OTHER`), and a recovery from the
+  earliest start is asked for through the usual path, so the limits, the backoff, the deadlines
+  and the clamp to the stateful recovery window apply: a producer disabled for longer than its
+  window is asked from the window's start, as any gap that old. It is up once a recovery that
+  covers those gaps completes. This holds for a disable of any length, one with no message and no
+  tick between the disable and the enable included, since the SDK cannot know that nothing was
+  dropped. A recovery in flight at the enable was asked for before the disable and covers none
+  of the gaps, so one more follows it; one whose messages a session dropped meanwhile left that
+  session a gap of its own already (section 4, Recovery and producers), which the new gap joins.
+  The inactivity counts from the enable: the alives the recovery ignored while the producer was
+  disabled do not make it silent, and its request waits for an alive, as every request does. A
+  second disable before an enable keeps the first start and a second enable does nothing more; a
+  producer disabled before `open()` has no disabled start, as the gap every session starts with
+  covers it; each enable asks for one recovery at most, under the usual limits, and no rate limit
+  of its own. The producer manager hands every change of a producer's state to the recovery actor
+  as an essential fact, in the order the changes were made, under a lock of its own. 0.0.x
+  recovered nothing after a short disable and, after one longer than the maximum inactivity, took
+  the producer down with `ALIVE_INTERVAL_VIOLATION` and recovered from its last alive (KD-46).
 - The safety net. Message rates depend on what a client has booked, and the SDK does
   not promise to keep up with every queue. Backpressure protects the JVM and the
   broker connection. The safety net bounds how far behind a client can fall: past a
@@ -1210,8 +1237,10 @@ and REST workers post facts to it; it decides and posts work out.
     also one that was down for the processing delay when it was disabled, which a session taking
     messages on time again does not bring up. It is applied where every request of the producer
     passes, so an alive that comes before the tick does not send the recovery while the producer
-    reports up, and at the tick for one whose request is still held back; a producer disabled for
-    any other gap is not put down for it, as before. A producer that is down and enabled, whatever the
+    reports up, and at the tick for one whose request is still held back. The enable itself puts the producer
+    down first, with `ENABLED_AGAIN`, and joins the gaps of the disabled starts to the reset's (section 4,
+    the bullet on disabled producers), so this rule keeps the cause only of a producer that is up then, or
+    down for the processing delay. A producer that is down and enabled, whatever the
     cause, comes up at the tick once nothing is missing, that is with no gap and no recovery in flight,
     connected and its first recovery done: a recovery that completed in the actor after the client
     disabled it - every session had taken its `snapshot_complete` while it was enabled - raised no change
@@ -1228,9 +1257,9 @@ and REST workers post facts to it; it decides and posts work out.
     said it unsubscribed, and a producer told up on nothing known would be put down by its next alive. The
     producer manager counts each time a producer is enabled or disabled, an epoch, and the machine keeps the
     epoch of the last alive it read, so this holds whatever the machine saw meanwhile, a tick or none. If that
-    alive says unsubscribed the producer stays down, and the usual path, a gap and a request, follows. The cost:
-    a healthy producer is up at the tick after its first alive since the enabling, at most about one alive
-    interval plus one tick; a producer never disabled is not affected. A recovery that completes brings
+    alive says unsubscribed the producer stays down, and the usual path, a gap and a request, follows. A producer
+    never disabled is not affected. Since the enable leaves every session of the producer a gap from its disabled
+    start, a producer enabled again comes up through the recovery of that gap, not at the tick. A recovery that completes brings
     the producer up as before, also when the alive that asked for it said unsubscribed: the recovery
     restores the subscription. A recovery's messages that a session's dispatcher discards because the client has
     the producer disabled are not delivered: a message that carries a request id (of an odds change,
@@ -1243,8 +1272,8 @@ and REST workers post facts to it; it decides and posts work out.
     lane has a gap of its own that asks for the recovery again - from where the recovery began, or the
     producer's gap it covered, or the lane's gap, whichever is earliest - and that no recovery in flight
     covers, so it stays open when the recovery ends. The producer is down for that gap with the cause
-    `RECOVERY_DISCARDED`; a producer that is disabled at that moment is put down at the first tick
-    after it is enabled. When the session
+    `RECOVERY_DISCARDED`; a producer that is disabled at that moment is down once it is enabled, with
+    the enable's cause, `ENABLED_AGAIN`, as after any enable. When the session
     was the last one awaited the recovery ends as it does when the last one closes, counted as
     abandoned and not as failed, and the producer has not recovered: with nothing missing it comes
     up only as after a closed session, so not before its first recovery that reached a session;

@@ -899,3 +899,27 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
 - **Pinned by:** none in the system tests; the unit tests pin it (`OddsFeedConfigurationBuilderTest`'s
   `aTokenThatIsNotVisibleAsciiIsRefusedWithoutBeingQuoted` and `AccessTokenLeakTest`).
 - **Found:** by starting a feed with a token that ends in a newline and reading the exception and the log.
+
+## KD-46 What a producer sent while the client had it disabled is not recovered
+
+- **0.0.x:** `setProducerState(id, false)` makes the feed drop the producer's messages, and the recovery
+  ignores its alives and its timer checks (`RecoveryManager.onAliveReceived`, `timerTick`). Enabled again
+  after less than the maximum inactivity, the producer stays up and nothing is asked for, so what it sent
+  meanwhile is lost. After a longer disable the next timer check takes it down with
+  `ALIVE_INTERVAL_VIOLATION`, and the next alive asks for a recovery from the last alive the recovery read,
+  from before the disable, not from what the client had processed.
+- **1.0:** At the disable each session remembers where it had got to, and the resume point does not pass
+  it. At the enable each session has a gap from there, the producer is down with the new cause
+  `ENABLED_AGAIN` (reason `OTHER`), and a recovery from the earliest start is asked for through the usual
+  path; the producer is up once it completes. This holds for a disable of any length, one with nothing in
+  between included; a disable longer than the stateful recovery window is asked from the window's start, as
+  any gap that old. The inactivity counts from the enable, so a long disable is not `ALIVE_INTERVAL_VIOLATION`
+  (NEXT.md section 4, Recovery and producers).
+- **Why:** A client that disables a producer for a while, during a deployment of its own say, and enables it
+  again misses on 0.0.x what came meanwhile, odds changes and settlements included, with nothing to tell it
+  so. On 1.0 it hears a down and an up at every enable, and one recovery each.
+- **Pinned by:** none in the system tests, which do not disable producers; the unit tests pin it
+  (`DisabledPeriodTest`, and `RecoveryActorTest`'s
+  `aDisableAndAnEnableReachTheMachineThroughTheActorAndAskForTheDisabledPeriod`).
+- **Found:** by reading the source of both lines (`RecoveryManager.onAliveReceived` and `timerTick` of 0.0.61,
+  `RecoveryMachine.tick` of 1.0).
