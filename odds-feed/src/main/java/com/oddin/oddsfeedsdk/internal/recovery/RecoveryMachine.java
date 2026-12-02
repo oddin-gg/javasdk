@@ -653,7 +653,13 @@ final class RecoveryMachine {
      */
     private static long heldFrom(Lane lane) {
         Owed owed = lane.owed;
-        return owed != null && lane.stamped < owed.until() ? Math.min(lane.checkpoint, owed.from()) : lane.checkpoint;
+        return owed != null && owes(lane) ? Math.min(lane.checkpoint, owed.from()) : lane.checkpoint;
+    }
+
+    /** Whether the lane may still hold what a completed recovery sent: see {@link Lane#owed}. */
+    private static boolean owes(Lane lane) {
+        Owed owed = lane.owed;
+        return owed != null && lane.stamped < owed.until();
     }
 
     /**
@@ -1154,8 +1160,10 @@ final class RecoveryMachine {
      * another session already: its payload may reach it after that; once per request, so a discard told again, as
      * a dispatcher does once it has forgotten the request, does not move the gap past the retry that covers it. A
      * session that has supplied its marker has what the request sent, and a duplicate dropped later says nothing
-     * against it. A request that ended without completing is asked for again anyway, as is a request that is
-     * neither. A session that is being reset is told the same: the gap its reset leaves starts at its checkpoint,
+     * against it. A request that ended without completing is asked for again anyway. One the machine no longer
+     * remembers - a completed recovery that left the last eight among them - gets the gap from where the lane may
+     * still hold what the completed recoveries sent: see {@link #forgottenDiscarded}. A session that is being reset
+     * is told the same: the gap its reset leaves starts at its checkpoint,
      * which may be past where the discarded recovery began, and the recoveries the reset gives up are only those
      * still in flight. Once the feed is closing, see {@link #discardedAtClose}.
      */
@@ -1199,8 +1207,11 @@ final class RecoveryMachine {
             }
             return;
         }
+        if (session.info.takesSnapshotComplete()) {
+            return;
+        }
         Finished finished = finished(track, requestId);
-        if (finished != null && !session.info.takesSnapshotComplete()) {
+        if (finished != null) {
             if (finished.discarded().add(id)) {
                 retryWhatWasDropped(track, session, finished.from());
                 downWhileDropped(track);
@@ -1209,7 +1220,37 @@ final class RecoveryMachine {
                 droppedAgain(track, session, finished.from());
                 downWhileDropped(track);
             }
+        } else if (track.ended.stream().noneMatch(one -> one.requestId() == requestId)
+                && track.endedEvents.stream().noneMatch(one -> one.requestId() == requestId)) {
+            forgottenDiscarded(track, session, requestId);
         }
+    }
+
+    /**
+     * A session that takes no snapshot completes discarded a message of a request the actor asked for and the
+     * machine no longer remembers: a completed recovery that left the last eight, or a request that ended without
+     * completing or an event recovery, which the machine cannot tell from it once it has forgotten them. While the
+     * lane may still hold what a completed recovery sent ({@link Lane#owed}), the request may be one of those, and
+     * the lane gets the gap from where its queue may hold them from ({@link #heldFrom}), as for a completed recovery
+     * the machine remembers; the cost when it was none of them is one recovery more. Once per request among the
+     * lane's last eight such, so one told again asks for nothing the gap does not ask for. A lane that has passed
+     * what every completed recovery sent holds none of their messages any more: the request was none of them.
+     */
+    private void forgottenDiscarded(Track track, SessionState session, long requestId) {
+        Lane lane = requireNonNull(session.lanes.get(track.id));
+        if (!owes(lane)) {
+            return;
+        }
+        long from = heldFrom(lane);
+        if (lane.forgottenDiscards.contains(requestId)) {
+            droppedAgain(track, session, from);
+            downWhileDropped(track);
+            return;
+        }
+        remember(lane.forgottenDiscards, requestId);
+        retryWhatWasDropped(track, session, from);
+        downWhileDropped(track);
+        maybeRequest(track, mono());
     }
 
     /**
@@ -1254,7 +1295,10 @@ final class RecoveryMachine {
      * point a client persists at shutdown never passes what a session did not get. Which session it was, and
      * whether it had the marker already, are not looked at: the point only goes back, and the cost is at most a
      * larger recovery at the next start. A request neither in flight nor among the producer's last completed ones
-     * needs nothing: the gaps of one that ended without completing are still open.
+     * needs nothing here: the gaps of one that ended without completing are still open, and a completed one the
+     * machine no longer remembers began no earlier than where a lane may still hold what it sent ({@link
+     * #heldFrom}), which the published point has not passed; a session still open gets its gap from there in
+     * {@link #recoveryDiscarded}.
      */
     void discardedAtClose(long producerId, long requestId) {
         Track track = tracks.get(producerId);
@@ -3342,6 +3386,12 @@ final class RecoveryMachine {
          * none. It took all that recovery and every one asked for before it sent: none of them is owed again.
          */
         long markedSeq;
+        /**
+         * The request ids of the last discards the machine no longer remembered the request of and acted on, newest
+         * first, at most {@code ENDED_REMEMBERED}: one told again asks for nothing more. See {@link
+         * #forgottenDiscarded}.
+         */
+        final ArrayDeque<Long> forgottenDiscards = new ArrayDeque<>();
         /** The last sample's age, or {@link #UNKNOWN_AGE}. */
         long age = UNKNOWN_AGE;
         /** When the session last took a message or an alive of the producer, monotonic; 0 before the first. */
