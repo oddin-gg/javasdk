@@ -664,4 +664,49 @@ class DisabledPeriodTest {
         assertThat(feed.snapshots(LIVE)).hasSize(before + 1);
         assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
     }
+
+    /**
+     * The client's start lies ahead of the producer's clock, and the producer is disabled before its first alive:
+     * the sessions' starts are capped at the producer's clock only at that alive, which comes after the enable. The
+     * disable is placed on the producer's clock then, so the recovery still asks for what was dropped meanwhile.
+     */
+    @Test
+    @Timeout(60)
+    void aStartAheadOfTheProducersClockSkipsNothingDroppedWhileItWasDisabledBeforeItsFirstAlive() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(30));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+
+        feed.alive(LIVE);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from no later than the disable")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /** The same with the producer disabled before the feed starts: what it sent from the start is not skipped. */
+    @Test
+    @Timeout(60)
+    void aStartAheadOfTheProducersClockSkipsNothingDroppedWhileItWasDisabledFromBeforeTheFeedStarted() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.producers.setProducerState(LIVE, false);
+        feed.open(1, MessageInterest.ALL);
+        long startedAt = feed.now();
+        feed.start();
+        feed.advance(Duration.ofSeconds(30));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+
+        feed.alive(LIVE);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from no later than the start")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(startedAt));
+    }
 }
