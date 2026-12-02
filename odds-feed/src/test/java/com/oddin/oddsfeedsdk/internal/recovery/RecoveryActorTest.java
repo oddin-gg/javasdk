@@ -53,6 +53,9 @@ import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The actor around the state machine, on its own thread with real workers: facts posted from other
@@ -234,6 +237,67 @@ class RecoveryActorTest {
         assertThat(requireNonNull(producers.getProducer(PRE)).getLastMessageTimestamp())
                 .as("the posted stamp's wall reading, not the clock's now")
                 .isEqualTo(2_000_000);
+    }
+
+    /**
+     * A client's start 59 s ahead, and the first alive of a producer half a minute behind the SDK's
+     * clock: the first recovery starts at the producer's clock as that alive shows it at its receipt.
+     * Handled alone at once; joined in one slot with the second, ten seconds later, while the actor
+     * was busy with the slot's fact; or handled alone ten seconds after its receipt.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"alone", "joined", "late"})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theFirstRecoveryStartsAtTheProducersClockAsTheFirstAliveShowsItAtItsReceipt(String how)
+            throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var clock = FeedClock.following(wall);
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() + Duration.ofSeconds(59).toMillis());
+        var actor = actor(clock);
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var holds = new AtomicBoolean(!how.equals("alone"));
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        actor.up();
+        long behind = Duration.ofSeconds(30).toMillis();
+        Stamp first = clock.stamp();
+        @Nullable Request request = null;
+        try {
+            actor.alive(PRE, first.wall() - behind, first, true);
+            if (how.equals("alone")) {
+                request = api.next();
+            } else {
+                // the actor has taken the slot's fact and holds it, the slot still open to join
+                assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                        .as("the slot's fact taken")
+                        .isTrue();
+            }
+            wall.advance(Duration.ofSeconds(10));
+            if (!how.equals("late")) {
+                Stamp second = clock.stamp();
+                actor.alive(PRE, second.wall() - behind, second, true);
+            }
+        } finally {
+            release.countDown();
+        }
+        if (request == null) {
+            request = api.next();
+        }
+        assertThat(request.after())
+                .as("the first recovery's start, the first alive " + how)
+                .isEqualTo(Instant.ofEpochMilli(first.wall() - behind));
     }
 
     /** Until the wall clock is past {@code epochMillis}. */

@@ -371,6 +371,28 @@ class RecoveryMachineTest {
     }
 
     /**
+     * The client's start is 59 s ahead, and the producer's first alive, half a minute behind the SDK's
+     * clock, is handled ten seconds after it was received: the start is capped at the producer's clock
+     * as the alive shows it at its receipt, not at the producer's now when it is handled, by when the
+     * queue may have taken what the producer sent since.
+     */
+    @Test
+    void theFirstAliveHandledLateCapsTheStartAtTheProducersClockAtItsReceipt() {
+        long behind = Duration.ofSeconds(30).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                PRE, feed.now() + Duration.ofSeconds(59).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        Stamp received = feed.feedClock.stamp();
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.machine.alive(PRE, received.wall() - behind, received, true);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the first recovery's start")
+                .isEqualTo(Instant.ofEpochMilli(received.wall() - behind));
+        assertThat(feed.machine.checkpoint(1, PRE)).as("the session's start").isEqualTo(received.wall() - behind);
+    }
+
+    /**
      * A producer's clock steadily ahead of the SDK's by more than its stateful window, 90 minutes
      * against 60: the session takes live messages after the first recovery, then loses its queue.
      * The recovery after the loss asks from the window's start, all there is to ask for, with the
