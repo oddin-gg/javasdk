@@ -1283,6 +1283,45 @@ class SessionDispatcherTest {
     }
 
     @Test
+    void aDiscardOfADisabledProducersRecoveryWhoseFactIsPostedAsTheCloseBeginsIsAcknowledgedWithIt() {
+        world.producers.setProducerState(2, false);
+        for (var message : List.of(Fixtures.read(ODDS_CHANGE), FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST))) {
+            var dispatcher = dispatcher(MessageInterest.ALL);
+            // the close begins after the check before the discard's fact, and before the delivery's end
+            facts.beforePost = dispatcher::stop;
+            handle(dispatcher, message);
+            assertThat(facts.facts).as("facts posted").first().isEqualTo("recoveryDiscarded 2 " + ODDS_CHANGE_REQUEST);
+            assertThat(transport.acked).as("acknowledged").hasSize(1);
+            assertThat(dispatcher.handled()).isEqualTo(1);
+            facts.facts.clear();
+            transport.acked.clear();
+        }
+    }
+
+    @Test
+    void aDiscardedRecoveryIsToldAgainOnlyOnceEightOthersWereToldAfterIt() {
+        world.producers.setProducerState(2, false);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        for (int request = 1; request <= 8; request++) {
+            handle(dispatcher, snapshotMessageOf(request));
+        }
+        handle(dispatcher, snapshotMessageOf(1));
+        assertThat(facts.facts).as("the first is among the last eight told").hasSize(8);
+
+        handle(dispatcher, snapshotMessageOf(9));
+        handle(dispatcher, snapshotMessageOf(1));
+        assertThat(facts.facts)
+                .as("the ninth pushed the first out")
+                .hasSize(10)
+                .endsWith("recoveryDiscarded 2 9", "recoveryDiscarded 2 1");
+    }
+
+    /** A message of the snapshot of the recovery {@code requestId}. */
+    private static String snapshotMessageOf(long requestId) {
+        return Fixtures.read(ODDS_CHANGE).replace(String.valueOf(ODDS_CHANGE_REQUEST), String.valueOf(requestId));
+    }
+
+    @Test
     void anInterruptedCloseStillWaitsForTheCallbackAndKeepsTheInterrupt() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         var entered = new CountDownLatch(1);
