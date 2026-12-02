@@ -49,10 +49,16 @@ public final class Producers implements ProducerManager {
      * from it.
      */
     private final AtomicLong stateChanges = new AtomicLong();
-    /** Held by an enabling or a disabling, so the epochs are drawn in the order the changes are written. */
-    private final ReentrantLock stateChange = new ReentrantLock();
+    /**
+     * Held by {@link #setProducerState} from its change until the listener has heard of it, so the epochs are drawn
+     * in the order the changes are written and the listener hears the changes of a producer in the order they were
+     * made.
+     */
+    private final ReentrantLock stateChangeLock = new ReentrantLock();
     /** A test's hook, run once a change of a producer's state is written, before {@link #stateChanges} is raised. */
     volatile Runnable afterStateWritten = () -> {};
+    /** Who hears of each change of a producer's enabled state: the recovery, once it runs. */
+    private volatile StateListener stateListener = (id, enabled) -> {};
 
     private final InstantSource clock;
     /** Held by a recovery start's check and write, and by {@link #opened}, so none lands after it. */
@@ -191,7 +197,11 @@ public final class Producers implements ProducerManager {
     }
 
     /**
-     * The producer's state and its new enable epoch are one write: a reader never sees the producer enabled in the
+     * Enables or disables the producer. A change is told to the {@link #listen listener} once it is
+     * made, in the order the changes were made, also when two threads change one producer at once; a
+     * call that changes nothing tells nothing.
+     *
+     * <p>The producer's state and its new enable epoch are one write: a reader never sees the producer enabled in the
      * epoch of its disabling, nor the other way round. The count of changes is raised after that write, so a reading
      * of it taken before the write, or during it, is lower than the new epoch: what arrived then counts in none of the
      * epochs the change makes ({@link #enableEpochAt}).
@@ -202,18 +212,28 @@ public final class Producers implements ProducerManager {
         if (state == null) {
             return;
         }
-        stateChange.lock();
+        stateChangeLock.lock();
         try {
-            if (state.get().enabled() == enabled) {
-                return;
+            // only this changes the enabled state, under the lock, so the state read here is the one changed
+            if (state.get().enabled() != enabled) {
+                long epoch = stateChanges.get() + 1;
+                state.updateAndGet(current -> current.withEnabled(enabled, epoch));
+                afterStateWritten.run();
+                stateChanges.set(epoch);
+                stateListener.changed(id, enabled);
             }
-            long epoch = stateChanges.get() + 1;
-            state.updateAndGet(current -> current.withEnabled(enabled, epoch));
-            afterStateWritten.run();
-            stateChanges.set(epoch);
         } finally {
-            stateChange.unlock();
+            stateChangeLock.unlock();
         }
+    }
+
+    /**
+     * Who hears of each change of a producer's enabled state from now on, in place of whoever did: the
+     * recovery actor, which only queues it. It is called on the client's thread that made the change,
+     * under a lock that orders the changes, so it must neither block nor call back into this.
+     */
+    public void listen(StateListener listener) {
+        stateListener = listener;
     }
 
     /**
@@ -381,6 +401,13 @@ public final class Producers implements ProducerManager {
         if (state != null) {
             state.updateAndGet(change);
         }
+    }
+
+    /** Hears of a change of a producer's enabled state: see {@link #listen}. */
+    @FunctionalInterface
+    public interface StateListener {
+        /** The producer was enabled, or disabled, just now. */
+        void changed(long producerId, boolean enabled);
     }
 
     private record Told(boolean down, boolean delayed, ProducerStatusReason reason, long at) {}
