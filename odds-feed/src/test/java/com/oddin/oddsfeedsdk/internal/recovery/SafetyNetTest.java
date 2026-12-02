@@ -1530,6 +1530,42 @@ class SafetyNetTest {
                 .isEqualTo(61);
     }
 
+    /**
+     * A low priority session, which no recovery waits for, lags, and loses its channel while the net's reset waits
+     * for its recoveries: the reset is not made, and what the net's recoveries sent into the queue that went is
+     * asked for again from where they began, once the high priority marker completed them.
+     */
+    @Test
+    void aLowPrioritySessionThatLosesItsChannelWhileItsResetWaitsAsksAgainFromWhereTheNetsRecoveriesBegan() {
+        Harness split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        // session 2 takes alives sent after the first recoveries completed: it holds nothing of them
+        split.runWithAlives(Duration.ofSeconds(40));
+        int before = split.calls.size();
+        stale(split, 2, OLD, Duration.ofMinutes(5), () -> split.calls.size() > before);
+        Outbox.Call.Snapshot pre = split.lastSnapshot(PRE);
+        Outbox.Call.Snapshot live = split.lastSnapshot(LIVE);
+        split.accept(pre);
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        split.accept(live);
+        assertThat(split.resets).as("the loss cancelled the reset").isEmpty();
+        assertThat(split.machine.inFlightRecovery(PRE))
+                .as("no recovery waits for session 2")
+                .isEqualTo(pre.requestId());
+
+        split.machine.snapshotComplete(1, PRE, pre.requestId());
+        split.machine.snapshotComplete(1, LIVE, live.requestId());
+        assertThat(split.lastSnapshot(PRE).requestId()).isNotEqualTo(pre.requestId());
+        assertThat(split.lastSnapshot(PRE).after()).isEqualTo(pre.after());
+        assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(live.after());
+        assertThat(split.resets).isEmpty();
+    }
+
     @Test
     void everyProducerIsMarkedDownBeforeTheOutboxIsToldToResetTheChannel() {
         Harness feed = Harness.upWith(MessageInterest.ALL);

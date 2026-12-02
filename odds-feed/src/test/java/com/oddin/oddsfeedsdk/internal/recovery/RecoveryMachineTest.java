@@ -3846,7 +3846,7 @@ class RecoveryMachineTest {
     }
 
     @Test
-    void aMergedRecordHoldsUntilTheMarkOfTheLatestCompletion() {
+    void aMergedRecordHoldsUntilTheLaterMark() {
         Harness split = splitFeedRecoveringLivesOwnGap();
         Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
         split.machine.snapshotComplete(1, LIVE, first.requestId());
@@ -3864,6 +3864,57 @@ class RecoveryMachineTest {
         split.machine.channelReopened(2);
 
         assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+    }
+
+    /**
+     * A completion no snapshot complete marked holds for the snapshot complete timeout as well, so a recovery that
+     * completes after it on a marker can have the earlier mark: the merged record holds until the later of the two,
+     * not until the mark of the latest completion.
+     */
+    @Test
+    void aMergedRecordHoldsUntilTheLaterMarkWhenTheLatestCompletionHasTheEarlierOne() {
+        var split = splitFeed();
+        split.alive(LIVE);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.accept(first);
+        // session 1 discards it with the producer disabled: it completes with no snapshot complete seen
+        split.producers.setProducerState(LIVE, false);
+        split.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        assertThat(split.machine.inFlightRecovery(LIVE)).isZero();
+        split.producers.setProducerState(LIVE, true);
+        split.alive(LIVE);
+        Outbox.Call.Snapshot second = split.lastSnapshot(LIVE);
+        assertThat(second.requestId()).isNotEqualTo(first.requestId());
+        // a minute later, on session 1's marker: the margin from then, before the first's mark
+        split.runWithAlives(Duration.ofMinutes(1));
+        split.complete(second, 1);
+        // session 2 takes alives past the second's mark, not past the first's
+        split.runWithAlives(Duration.ofSeconds(30));
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+    }
+
+    @Test
+    void aLowPrioritySessionThatLosesItsQueueTwiceBeforeTheHighPriorityMarkerAsksOnceFromTheRecoverysStart() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        int asked = split.snapshots(LIVE).size();
+        for (int loss = 0; loss < 2; loss++) {
+            split.machine.channelLost(2);
+            split.machine.channelReopened(2);
+        }
+        assertThat(split.machine.inFlightRecovery(LIVE)).isEqualTo(recovery.requestId());
+
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        assertThat(split.snapshots(LIVE)).hasSize(asked + 1);
+        assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(recovery.after());
+        split.complete(split.lastSnapshot(LIVE), 1);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(split.snapshots(LIVE)).as("one repeat for both losses").hasSize(asked + 1);
     }
 
     /**
