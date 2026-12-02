@@ -239,6 +239,30 @@ class FailureTest {
                 .isSameAs(own);
     }
 
+    /**
+     * A token short enough to be a piece of the SDK's own words - a letter, a word of the exception's class name, of
+     * the broker's reply or of what the token is redacted to - is not in the text around the redacted reason either.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"c", "o", "-", "java", "IOException", "403", "access", "<access token>"})
+    void aShortTokenIsNotInTheTextAroundTheRedactedReason(String token) {
+        for (Throwable failure : List.of(
+                new IOException("refused for user " + token),
+                closed(AMQP.ACCESS_REFUSED, "ACCESS_REFUSED - refused for user '" + token + "'"))) {
+            String described = Failure.describe(failure, token);
+            String message = String.valueOf(Failure.redacted(failure, token).getMessage());
+            for (String text : List.of(described, message)) {
+                assertThat(text).as("told of " + failure).isNotEmpty();
+                assertThat(TokenForms.in(text, token)).as(text).isEmpty();
+            }
+        }
+        assertThat(Failure.clean("the broker refused the login: x", "o", "the broker refused the login"))
+                .as("every text offered holds it: the neutral one")
+                .isEqualTo("-");
+        assertThat(Failure.clean("a-b", "-", "c-d")).isEqualTo("?");
+        assertThat(Failure.clean("refused: 403", "secret", "refused")).isEqualTo("refused: 403");
+    }
+
     private static ShutdownSignalException closed(int code, String text) {
         var close = new AMQP.Connection.Close.Builder()
                 .replyCode(code)

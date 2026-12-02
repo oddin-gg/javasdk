@@ -283,14 +283,19 @@ public final class AmqpTransport implements AutoCloseable {
         var closedMeanwhile = closed;
         closed = true;
         closeEverything();
+        String token = settings.accessToken();
         if (closedMeanwhile) {
             return new InitException(
-                    "Failed to open the feed: the feed was closed as it opened",
-                    Failure.redacted(e, settings.accessToken()));
+                    Failure.clean("Failed to open the feed: the feed was closed as it opened", token),
+                    Failure.redacted(e, token));
         }
         return new InitException(
-                "Failed to open the feed: the broker " + settings.host() + ":" + settings.port() + " " + reason(e),
-                Failure.redacted(e, settings.accessToken()));
+                Failure.clean(
+                        "Failed to open the feed: the broker " + settings.host() + ":" + settings.port() + " "
+                                + reason(e),
+                        token,
+                        "Failed to open the feed: " + Failure.describe(e, token)),
+                Failure.redacted(e, token));
     }
 
     /**
@@ -562,10 +567,14 @@ public final class AmqpTransport implements AutoCloseable {
                 String observed = refusalsSoFar();
                 tellUnlessClosed(() -> {
                     failed = true;
+                    String token = settings.accessToken();
                     events.fatal(
-                            "the broker refused the login " + observed + ": "
-                                    + Failure.describe(refused, settings.accessToken()),
-                            Failure.redacted(refused, settings.accessToken()));
+                            Failure.clean(
+                                    "the broker refused the login " + observed + ": "
+                                            + Failure.describe(refused, token),
+                                    token,
+                                    "the broker refused the login " + observed),
+                            Failure.redacted(refused, token));
                 });
                 return;
             }

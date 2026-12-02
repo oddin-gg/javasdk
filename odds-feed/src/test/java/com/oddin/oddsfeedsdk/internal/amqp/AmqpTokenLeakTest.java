@@ -167,6 +167,66 @@ class AmqpTokenLeakTest {
         seen.assertNothingTellsTheToken();
     }
 
+    /**
+     * A token short enough to be a piece of the SDK's own words: what the transport throws at a refused open, tells
+     * its listener of refusals while reconnecting and reports of a refused channel holds it nowhere, in the fixed
+     * text around the redacted reason either. Messages only: a class name or a stack frame is no text of the SDK's,
+     * and the client library's log is not the SDK's to word.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"o", "c"})
+    @Timeout(value = 120, threadMode = SEPARATE_THREAD)
+    void aShortTokenIsNotInWhatTheTransportSaysOfARefusal(String token) throws Exception {
+        var seen = new Seen(token);
+        var texts = new ArrayList<String>();
+        feed.refuseVirtualHost();
+        try (var refused = seen.transport(new Recorded())) {
+            var thrown = assertThatThrownBy(refused::open)
+                    .isInstanceOf(InitException.class)
+                    .actual();
+            TokenForms.reachable(thrown).forEach(failure -> texts.add(String.valueOf(failure.getMessage())));
+        }
+        feed.allowLogins();
+
+        var events = new Recorded();
+        var transport = seen.transport(events);
+        try {
+            transport.open();
+            feed.refuseVirtualHost();
+            feed.closeConnections();
+            events.await(event -> event.startsWith("fatal"), WAIT);
+            texts.addAll(events.told);
+            var fatal = events.fatalCause;
+            if (fatal != null) {
+                TokenForms.reachable(fatal).forEach(failure -> texts.add(String.valueOf(failure.getMessage())));
+            }
+        } finally {
+            transport.close();
+        }
+        feed.allowLogins();
+
+        events = new Recorded();
+        transport = seen.transport(events);
+        try {
+            transport.open();
+            feed.refuseResources();
+            feed.deleteClientQueues();
+            var open = transport;
+            await(() -> !open.channelRefusals().streaks().isEmpty());
+            transport.channelRefusals().streaks().forEach(streak -> texts.add(streak.failure()));
+        } finally {
+            feed.allowResources();
+            transport.close();
+        }
+
+        var soft = new SoftAssertions();
+        for (String text : texts) {
+            soft.assertThat(text).as("a text told").isNotEmpty().doesNotContain(token);
+        }
+        soft.assertThat(texts).as("something was told").hasSizeGreaterThan(3);
+        soft.assertAll();
+    }
+
     /** The forms differ for the token that has a user, a path and a query of its own, so the test tells them apart. */
     @Test
     void theFormsOfATokenWithReservedCharactersAreSeveral() {
