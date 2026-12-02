@@ -246,7 +246,8 @@ final class Harness {
                 settings.tick());
     }
 
-    private static RAProducers list(int statefulWindowMinutes) {
+    /** Producer 1, prematch, and producer 2, live, each with this stateful recovery window, in minutes. */
+    static RAProducers list(int statefulWindowMinutes) {
         var list = new RAProducers();
         list.getProducer().add(producer(PRE, "pre", "prematch", statefulWindowMinutes));
         list.getProducer().add(producer(LIVE, "live", "live", statefulWindowMinutes));

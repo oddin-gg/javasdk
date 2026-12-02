@@ -155,8 +155,11 @@ final class RecoveryMachine {
      */
     private static final long OFFSET_MINUTE = Duration.ofMinutes(1).toMillis();
 
-    /** The most offsets a producer keeps for the window's start, as the alive dispatcher keeps at most. */
-    private static final int OFFSETS_KEPT = 64;
+    /**
+     * The most offsets a producer keeps for the window's start, as the alive dispatcher keeps at most; the actor
+     * tells no more of one slot's alives.
+     */
+    static final int OFFSETS_KEPT = 64;
 
     /** A sample's age when the producer's clock offset is not known. */
     private static final long UNKNOWN_AGE = Long.MIN_VALUE;
@@ -796,6 +799,9 @@ final class RecoveryMachine {
      * @param epoch the producer's enable epoch when the actor received the alive, {@link
      *     Producers#enableEpoch}: an alive that came while the client had the producer disabled, and is
      *     handled once it is enabled again, is no alive read since the enabling
+     *
+     * <p>Its offset for the stateful recovery window's start is told with {@link #offsetSeen} before, with those of
+     * the alives the actor joined with it.
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
         Track track = known(producerId);
@@ -831,7 +837,6 @@ final class RecoveryMachine {
         track.offset = received.wall() - generatedAt;
         track.markOffset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
-        keepOffset(track, ClockOffset.measured(generatedAt, received), received.mono());
         Stamp firstClock = track.firstClock;
         if (firstClock == null) {
             firstClock = received;
@@ -877,9 +882,28 @@ final class RecoveryMachine {
         maybeRequest(track, mono);
     }
 
-    /** An alive received now: its epoch is the producer's now, taken before its state is read. */
+    /**
+     * An alive received now and handed over alone: its offset is kept, and its epoch is the producer's now, taken
+     * before its state is read.
+     */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+        offsetSeen(producerId, generatedAt, received);
         alive(producerId, generatedAt, markAt, received, subscribed, producers.enableEpoch(producerId));
+    }
+
+    /**
+     * The offset an alive shows, kept among those of the last minute that the stateful recovery window's start is
+     * read by ({@link #windowNow}). The actor tells it of every alive of a slot before it hands any of them to
+     * {@link #alive}, which gets only the few it needs: one on time joined with a later one stamped ahead holds the
+     * window's start at the producer's clock before a recovery can be asked for, as it would have alone. One that
+     * {@link #alive} would ignore is ignored here too; one of a producer the list does not have is counted there.
+     */
+    void offsetSeen(long producerId, long generatedAt, Stamp received) {
+        Track track = tracks.get(producerId);
+        if (track == null || !enabled(track) || generatedAt <= 0) {
+            return;
+        }
+        keepOffset(track, ClockOffset.measured(generatedAt, received), received.mono());
     }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
