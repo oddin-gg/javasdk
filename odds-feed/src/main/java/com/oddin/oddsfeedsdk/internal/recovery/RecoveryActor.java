@@ -432,6 +432,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      */
     @Override
     public void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+        alive(producerId, generatedAt, markAt, received, subscribed, producers.stateChanges());
+    }
+
+    /** As above, for an alive delivered when the producers' state changes were {@code stateChanges}. */
+    @Override
+    public void alive(
+            long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long stateChanges) {
         // one essential post, counted from its look at the close until its slot and fact are in:
         // the closing actor waits for it, or takes the points back without it
         posting.incrementAndGet();
@@ -450,9 +457,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 }
                 return;
             }
-            // taken at its arrival, before the machine reads the producer's state: an alive that came while the client
-            // had the producer disabled does not count as one read since it was enabled again
-            long epoch = producers.enableEpoch(producerId);
+            // as it was delivered, before the machine reads the producer's state: an alive that came while the client
+            // had the producer disabled does not count as one read since it was enabled again, however long it waited
+            // in the alive dispatcher or here
+            long epoch = producers.enableEpochAt(producerId, stateChanges);
             var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
             var fresh = new boolean[1];
             alives.compute(producerId, (id, slot) -> {
