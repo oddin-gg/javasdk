@@ -64,23 +64,25 @@ class ConnectionTeeTest {
     @Test
     void aSessionsChannelEventsTellNothingUntilBoundThenWhatTheyAreBoundTo() {
         var late = new LateChannelEvents();
-        late.lost();
-        late.reopened();
+        late.lost(1);
+        late.reopened(2);
         assertThat(told).isEmpty();
 
         late.bind(new SessionFacts() {
             @Override
-            public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
+            public void processed(
+                    long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
                 told.add("processed");
             }
 
             @Override
-            public void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
+            public void alive(
+                    long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
                 told.add("alive");
             }
 
             @Override
-            public void snapshotComplete(long producerId, long requestId) {
+            public void snapshotComplete(long producerId, long requestId, long epoch) {
                 told.add("snapshotComplete");
             }
 
@@ -90,13 +92,13 @@ class ConnectionTeeTest {
             }
 
             @Override
-            public void channelLost() {
-                told.add("lost");
+            public void channelLost(long epoch) {
+                told.add("lost in " + epoch);
             }
 
             @Override
-            public void channelReopened() {
-                told.add("reopened");
+            public void channelReopened(long epoch) {
+                told.add("reopened in " + epoch);
             }
 
             @Override
@@ -104,10 +106,10 @@ class ConnectionTeeTest {
                 told.add("closed");
             }
         });
-        late.lost();
-        late.reopened();
+        late.lost(3);
+        late.reopened(4);
 
-        assertThat(told).containsExactly("lost", "reopened");
+        assertThat(told).containsExactly("lost in 3", "reopened in 4");
     }
 
     @Test

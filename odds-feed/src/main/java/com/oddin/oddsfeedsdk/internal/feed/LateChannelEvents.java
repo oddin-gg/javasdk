@@ -20,18 +20,18 @@ final class LateChannelEvents implements ChannelEvents {
     }
 
     @Override
-    public void lost() {
+    public void lost(long epoch) {
         SessionFacts facts = bound;
         if (facts != null) {
-            facts.channelLost();
+            facts.channelLost(epoch);
         }
     }
 
     @Override
-    public void reopened() {
+    public void reopened(long epoch) {
         SessionFacts facts = bound;
         if (facts != null) {
-            facts.channelReopened();
+            facts.channelReopened(epoch);
         }
     }
 }

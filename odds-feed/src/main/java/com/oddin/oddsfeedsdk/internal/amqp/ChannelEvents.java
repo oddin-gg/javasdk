@@ -17,13 +17,20 @@ public interface ChannelEvents {
      * and what the feed sends until a new queue is bound is lost. Told once per channel, before the
      * transport opens a new one, so before any delivery of the new channel; not told once the
      * channel is closed.
+     *
+     * @param epoch the lost channel's epoch, which its deliveries carry
      */
-    default void lost() {}
+    default void lost(long epoch) {}
 
     /**
-     * A new channel replaced the one told lost, opened by the transport's reopen, a reconnect or a
-     * reset: its queue is bound and consumed, so what the feed sends from now on reaches the
-     * session. Told once per loss told.
+     * A channel's queue is bound and consumed, so what the feed sends from now on reaches the
+     * session: told for each channel a connect opens, the first and each reconnect's, whether a loss
+     * was told or not, and for one that replaced a channel told lost, opened by the transport's
+     * reopen or a reset. Once per loss told: a reconnect that replaces a lost channel tells it once.
+     * A reset that replaced a channel no loss was told of tells nothing here: its caller learns the
+     * epoch from the transport.
+     *
+     * @param epoch the new channel's epoch, which its deliveries carry
      */
-    default void reopened() {}
+    default void reopened(long epoch) {}
 }
