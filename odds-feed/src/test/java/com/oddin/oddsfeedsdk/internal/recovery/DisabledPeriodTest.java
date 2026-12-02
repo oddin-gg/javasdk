@@ -66,6 +66,23 @@ class DisabledPeriodTest {
     }
 
     @Test
+    void theResumePointMovesPastTheDisabledStartOnceTheDisabledTimeIsRecovered() {
+        long atDisable = upWithACheckpoint();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(3));
+        feed.producers.setProducerState(LIVE, true);
+        assertThat(feed.timestampForRecovery(LIVE))
+                .as("held at the disabled start until it is recovered")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(atDisable));
+
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        feed.runWithAlives(Duration.ofMinutes(1));
+        assertThat(feed.timestampForRecovery(LIVE))
+                .as("past the disabled start once the disabled time is recovered")
+                .isAfter(Instant.ofEpochMilli(atDisable));
+    }
+
+    @Test
     void aDisableLongerThanTheInactivityLimitIsRecoveredFromTheCheckpointAtTheDisableNotFromTheLastAlive() {
         long atDisable = upWithACheckpoint();
         long lastAlive = Harness.START.toEpochMilli();
