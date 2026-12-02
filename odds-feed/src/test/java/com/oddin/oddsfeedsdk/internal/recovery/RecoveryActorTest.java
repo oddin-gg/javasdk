@@ -252,6 +252,45 @@ class RecoveryActorTest {
         assertThat(api.requests).as("no other recovery").isEmpty();
     }
 
+    /**
+     * The client disables and enables the producer, then sets a later recovery start, while the first recovery is
+     * in flight and before the actor has handled the enable. The start is read as the feed opens and ignored from
+     * then on, and no fact moves a session's gap or checkpoint to it, so the recovery that follows the first asks
+     * from no later than what the producer sent while disabled: from the start the session had at the disable.
+     */
+    @Test
+    void aStartTheClientSetsAfterADisableAndAnEnableMovesNoGapPastTheDisabledTime() throws InterruptedException {
+        long seed = System.currentTimeMillis() - Duration.ofSeconds(30).toMillis();
+        producers.setProducerRecoveryFromTimestamp(PRE, seed);
+        // as the feed does as it opens, before it builds the actor
+        producers.opened();
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        assertThat(first.after()).isEqualTo(Instant.ofEpochMilli(seed));
+
+        producers.setProducerState(PRE, false);
+        // what the producer sends now the session's dispatcher drops, with no word to the actor
+        long dropped = System.currentTimeMillis();
+        producers.setProducerState(PRE, true);
+        producers.setProducerRecoveryFromTimestamp(PRE, System.currentTimeMillis());
+        session.snapshotComplete(PRE, first.requestId());
+
+        Request second = api.next();
+        assertThat(second.after())
+                .as("from no later than what was dropped while disabled")
+                .isNotNull()
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(dropped));
+        assertThat(second.after())
+                .as("from the start the session had, not the later one")
+                .isEqualTo(Instant.ofEpochMilli(seed));
+        assertThat(producers.recoveryFrom(PRE)).as("the later start ignored").isEqualTo(seed);
+    }
+
     @Test
     void aWallClockSetBackStopsNeitherTheTicksNorTheTurns() throws InterruptedException {
         var clock = new MovableClock(Instant.now());
