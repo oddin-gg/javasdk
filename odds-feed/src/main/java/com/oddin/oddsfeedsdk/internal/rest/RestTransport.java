@@ -448,14 +448,15 @@ public final class RestTransport implements AutoCloseable {
      * one, can hold it. It is no {@link ApiException}: no answer would be different the next time,
      * so the start must not keep trying until its timeout.
      *
-     * <p>What else the client refuses is about the request: a host it cannot use, or a method it
-     * does not know. That failure keeps the client's exception as its cause, which is safe: the
-     * token is a valid header value by then, and the client quotes only a value it refuses.
+     * <p>What else the client refuses is about the request: today a host it cannot use, as the method
+     * and the header names are the SDK's own. That failure names the request and keeps the client's
+     * exception as its cause, which is safe: the token is a valid header value by then, and the client
+     * quotes only a value it refuses.
      */
     private HttpRequest request(String method, URI uri, Deadline deadline) {
         if (!AccessTokens.isVisibleAscii(accessToken)) {
             throw new IllegalArgumentException("the request could not be built, a header value is not valid: "
-                    + "the access token must be visible ASCII characters only");
+                    + "the access token must be one or more visible ASCII characters");
         }
         try {
             return HttpRequest.newBuilder(uri)
@@ -466,8 +467,8 @@ public final class RestTransport implements AutoCloseable {
                     .header("X-Oddin-SDK-Version", SdkVersion.version())
                     .method(method, HttpRequest.BodyPublishers.noBody())
                     .build();
-        } catch (RuntimeException e) {
-            throw new IllegalArgumentException("the request to the API could not be built, check the API host", e);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("the request " + method + " " + uri + " could not be built", e);
         }
     }
 

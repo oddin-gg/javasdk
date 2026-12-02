@@ -37,9 +37,7 @@ class AccessTokenLeakTest {
     private static final String SECRET = "dummy-secret-7Qx9";
 
     private static final String TOKEN_REFUSED = "the request could not be built, a header value is not valid: "
-            + "the access token must be visible ASCII characters only";
-
-    private static final String HOST_REFUSED = "the request to the API could not be built, check the API host";
+            + "the access token must be one or more visible ASCII characters";
 
     private static final GlobalEventsListener NO_EVENTS = new GlobalEventsListener() {
         @Override
@@ -110,6 +108,20 @@ class AccessTokenLeakTest {
         soft.assertAll();
     }
 
+    /** An empty token from the public constructor is refused by the transport too, in words that say so. */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anEmptyTokenThatGetsPastTheBuilderIsRefusedByTheTransportAsOne() {
+        try (var api = FakeRestServer.start()) {
+            var failure = failedStart("", api.apiHost());
+            assertThat(failure).isInstanceOf(InitException.class);
+            assertThat(failure.getCause())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(TOKEN_REFUSED)
+                    .hasNoCause();
+        }
+    }
+
     /**
      * The HTTP client's exception for a header value it refuses quotes the value, and a profiler can
      * record an exception when it is created, before anyone catches it. So the token is checked
@@ -145,8 +157,8 @@ class AccessTokenLeakTest {
 
     /**
      * An API host the HTTP client cannot use is no fault of the token, and the message does not
-     * blame it. The client's exception is the cause then: it is about the host, and the token is a
-     * valid value, which the client does not quote.
+     * blame it: it names the request that could not be built. The client's exception is the cause
+     * then: it is about the host, and the token is a valid value, which the client does not quote.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -159,7 +171,8 @@ class AccessTokenLeakTest {
         soft.assertThat(failure).isInstanceOf(InitException.class);
         soft.assertThat(failure.getCause())
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage(HOST_REFUSED)
+                .hasMessageStartingWith("the request GET https://api_test.example/")
+                .hasMessageEndingWith(" could not be built")
                 .hasCauseInstanceOf(IllegalArgumentException.class);
         soft.assertThat(chain(failure))
                 .as("the exception chain")
