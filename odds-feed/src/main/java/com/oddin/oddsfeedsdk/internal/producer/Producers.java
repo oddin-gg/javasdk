@@ -230,10 +230,17 @@ public final class Producers implements ProducerManager {
     /**
      * Who hears of each change of a producer's enabled state from now on, in place of whoever did: the
      * recovery actor, which only queues it. It is called on the client's thread that made the change,
-     * under a lock that orders the changes, so it must neither block nor call back into this.
+     * under a lock that orders the changes, so it must neither block nor call back into this; the
+     * {@link #enableEpoch} it reads there is the change's. A change is heard by the listener before or after
+     * this, never by both nor by neither.
      */
     public void listen(StateListener listener) {
-        stateListener = listener;
+        stateChangeLock.lock();
+        try {
+            stateListener = listener;
+        } finally {
+            stateChangeLock.unlock();
+        }
     }
 
     /**

@@ -10,6 +10,7 @@ import com.oddin.oddsfeedsdk.mq.entities.ProducerStatusReason;
 import java.time.Duration;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * What a producer missed while the client had it disabled: at the disable each session remembers where it had got
@@ -435,6 +436,131 @@ class DisabledPeriodTest {
 
         feed.producers.setProducerState(LIVE, true);
         assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+    }
+
+    @Test
+    @Timeout(60)
+    void aProducerDisabledBeforeTheFeedStartsIsNotSilentForTheTimeItWasDisabledOnceEnabled() {
+        feed.producers.setProducerState(LIVE, false);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        for (int second = 1; second <= 60; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+            }
+            feed.machine.tick();
+        }
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .as("its alives were dropped while it was disabled: its silence counts from the enable")
+                .doesNotContain(StatusCause.ALIVE_INTERVAL_VIOLATION);
+        feed.alive(LIVE);
+        assertThat(feed.snapshots(LIVE)).as("asked for at its first alive").hasSize(1);
+    }
+
+    /**
+     * The session's snapshot complete was queued before the client disabled the producer, dropped a message and
+     * enabled it again; the actor handles it before the facts of both changes. The producer must not be told up
+     * then: what was dropped is missing, and the changes' facts would take it down again.
+     */
+    @Test
+    @Timeout(60)
+    void aCompletionHandledAfterADisableAndAnEnableButBeforeTheirFactsBringsNothingUp() {
+        long atDisable = upWithACheckpoint();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        feed.accept(inFlight);
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        int told = feed.statuses(LIVE).size();
+
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, false);
+        feed.producers.setProducerState(LIVE, true);
+        feed.machine.snapshotComplete(1, LIVE, inFlight.requestId());
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("not up before the changes are handled")
+                .isTrue();
+        assertThat(feed.statuses(LIVE)).as("nothing told").hasSize(told);
+
+        feed.handOverChanges();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        Outbox.Call.Snapshot after = feed.lastSnapshot(LIVE);
+        assertThat(after.requestId()).isNotEqualTo(inFlight.requestId());
+        assertThat(after.after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+        feed.complete(after, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(feed.statuses(LIVE).subList(told, feed.statuses(LIVE).size()))
+                .extracting(ProducerStatusChange::down)
+                .as("down for the enable, then up once its recovery completed")
+                .containsExactly(true, false);
+    }
+
+    /**
+     * The session's channel goes and comes back after the client disabled and enabled the producer, before the actor
+     * has handled the facts of both changes. No recovery goes out then: it would cover none of the disabled time, and
+     * one more would follow it. The one asked once the changes are handled covers both gaps.
+     */
+    @Test
+    @Timeout(60)
+    void aRecoveryIsNotAskedForAfterADisableAndAnEnableBeforeTheirFacts() {
+        long atDisable = upWithACheckpoint();
+        int before = feed.snapshots(LIVE).size();
+
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, false);
+        feed.producers.setProducerState(LIVE, true);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.snapshots(LIVE))
+                .as("nothing asked before the changes are handled")
+                .hasSize(before);
+
+        feed.handOverChanges();
+        assertThat(feed.snapshots(LIVE)).as("one recovery").hasSize(before + 1);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
+        assertThat(recovery.after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+        feed.complete(recovery, 1);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("up: it covered the disabled time")
+                .isFalse();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.snapshots(LIVE)).as("and no other").hasSize(before + 1);
+    }
+
+    /**
+     * The client disabled the producer for longer than the inactivity limit and enabled it again, and the actor has
+     * handled neither fact: a tick then does not take the producer for silent on the alives from before the disable.
+     */
+    @Test
+    @Timeout(60)
+    void aTickAfterADisableAndAnEnableBeforeTheirFactsDoesNotTakeTheProducerForSilent() {
+        long atDisable = upWithACheckpoint();
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, false);
+        for (int second = 1; second <= 60; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+            }
+            feed.machine.tick();
+        }
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.ALIVE_INTERVAL_VIOLATION);
+
+        feed.handOverChanges();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        feed.alive(LIVE);
         assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
     }
 }
