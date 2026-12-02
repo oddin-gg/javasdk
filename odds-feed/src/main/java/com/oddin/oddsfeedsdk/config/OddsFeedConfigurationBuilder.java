@@ -212,8 +212,10 @@ public final class OddsFeedConfigurationBuilder {
      * holds up to twice the maximum message size more for the moment it takes: the buffer it grows
      * and the copy it is trimmed to.
      *
-     * <p>A queue length limit the broker's operator sets must be above this
-     * prefetch: the broker otherwise drops the oldest ready messages, which nothing in the SDK sees.
+     * <p>A queue length limit the broker's operator sets counts only ready messages, not the
+     * unacknowledged ones held under this prefetch. It decides how much backlog a session that falls
+     * behind can build before the broker drops its oldest messages, whatever the prefetch is. The SDK
+     * does not see those messages unless the session falls behind enough to be reported as delayed.
      *
      * @throws IllegalArgumentException unless it is 1 to 10 000; the broker reads 0 as unlimited
      */
