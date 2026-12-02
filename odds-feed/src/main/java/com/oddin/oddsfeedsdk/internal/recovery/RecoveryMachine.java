@@ -1740,7 +1740,7 @@ final class RecoveryMachine {
         }
         for (Track track : tracks.values()) {
             // disabled, or enabled with the machine not told so yet, which it is next
-            if (!enabled(track) || track.disabled) {
+            if (!enabledAsHeard(track)) {
                 forgetStaleWindows(track);
                 continue;
             }
@@ -1905,9 +1905,10 @@ final class RecoveryMachine {
     }
 
     /**
-     * Whether a recovery may go out now: none in flight, a session to receive it, the connection up,
-     * every channel that receives it bound, an alive that says the producer is there - after the one
-     * that gave the last recovery up - and its backoff and its cap's cool-down over.
+     * Whether a recovery may go out now: none in flight, the producer {@link #enabledAsHeard enabled as heard}, a
+     * session to receive it, the connection up, every channel that receives it bound, an alive that says the
+     * producer is there - after the one that gave the last recovery up - and its backoff and its cap's cool-down
+     * over.
      */
     private boolean canRequest(Track track, long mono) {
         return track.active == null && askable(track, mono);
@@ -1920,7 +1921,7 @@ final class RecoveryMachine {
     private boolean askable(Track track, long mono) {
         return started
                 && connected
-                && enabled(track)
+                && enabledAsHeard(track)
                 && receivers(track) > 0
                 && aliveRecent(track, mono)
                 && !track.awaitsAlive
@@ -3366,7 +3367,7 @@ final class RecoveryMachine {
      * another cause, and to 0.0.x's callback only when it was up or down for another public reason.
      */
     private void markDown(Track track, StatusCause cause) {
-        if (!enabled(track) || (track.down && track.cause == cause)) {
+        if (!enabledAsHeard(track) || (track.down && track.cause == cause)) {
             return;
         }
         Active active = track.active;
@@ -3387,7 +3388,7 @@ final class RecoveryMachine {
      * for its first recovery, which the client hears of once per producer, as in 0.0.x.
      */
     private void markUp(Track track, StatusCause given) {
-        if (!enabled(track) || !track.down) {
+        if (!enabledAsHeard(track) || !track.down) {
             return;
         }
         StatusCause cause = track.reportedUp ? given : StatusCause.FIRST_RECOVERY_COMPLETED;
@@ -3471,6 +3472,16 @@ final class RecoveryMachine {
 
     private boolean enabled(Track track) {
         return enabledView.test(track.id);
+    }
+
+    /**
+     * Whether the producer is enabled and the machine has handled its enable: from the client's enable until the
+     * machine has handled that fact, which comes next, the producer still counts as disabled, so no recovery goes
+     * out and no status is told before the enable has opened the gaps of the disabled time. A recovery asked
+     * meanwhile would cover none of them, and one more would follow it.
+     */
+    private boolean enabledAsHeard(Track track) {
+        return enabled(track) && !track.disabled;
     }
 
     private int receivers(Track track) {
