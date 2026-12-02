@@ -888,7 +888,13 @@ and REST workers post facts to it; it decides and posts work out.
   before the window, or in its first minute; a gap inside the window otherwise is asked for
   whole. Only the request carries the margin: the machine counts a recovery's messages - a
   lane's gap, what its queue may still hold, the resume point and the safety net's check of
-  the window - from the start without it, as strictly as before - and a cold
+  the window - from the start without it. The safety net's check of whether the recovery
+  after a reset still repeats what the reset drops (at the trigger and at the acceptance)
+  counts the edge's minute on top of its own margin, since that recovery asks from the padded
+  edge: a backlog that begins between the window's start and the edge would be dropped by the
+  reset and skipped by the recovery. That makes the net more cautious, never less; for a
+  window of a minute or two it leaves no checkpoint inside, and the net resets no session of
+  such a producer, which lags instead - and a cold
   start with no seed requests a full snapshot, or the configured initial snapshot
   interval, counted back from when the gap opened, so asking again does not move it.
   That start is also the session's checkpoint until it processes something, so a later
