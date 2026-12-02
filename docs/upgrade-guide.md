@@ -156,7 +156,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 | 30 | An event recovery asked for before `open()` returns null; after `open()` it is refused while the connection is down or with 128 in flight. | Handle null. |
 | 31 | Raw API data reaches the extended listener before `open()` too, on the events thread, and can be dropped past 1 000 entries or 32 MiB. | Read it on the events thread. |
 | 32 | A recovery-from timestamp set before `open()` is kept; one set after is ignored with a warning. | Set it before `open()`. |
-| 33 | A recovery after a producer gap starts from the newest subscribed alive, capped at the producer's now. | Nothing. |
+| 33 | A recovery after a producer gap starts from the newest subscribed alive, capped at the producer's now and the SDK's clock. | Nothing. |
 | 34 | `open()` is one-shot. | `close()` and build a new `OddsFeed`. |
 | 35 | Global callbacks run in order on one thread; a queued status gives way to the newest. | Do not count every step. |
 | 36 | A start needs the API and waits up to 90 s (`setStartupTimeout`). | Set a shorter timeout if you want a quick failure. |

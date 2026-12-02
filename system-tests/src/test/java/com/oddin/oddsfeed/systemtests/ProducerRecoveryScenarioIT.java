@@ -57,7 +57,9 @@ class ProducerRecoveryScenarioIT {
     /**
      * After a down, the SDK asks for a recovery from where it left off, not for everything: from
      * the last alive it saw while the producer was up, which says everything before it has been
-     * sent. The snapshot complete of that recovery brings the producer back.
+     * sent. 1.0 starts it no later than the producer's clock as the earliest alive of the last
+     * minute shows it, here the first, as the alives are stamped a second apart but sent in a
+     * moment (KD-33). The snapshot complete of that recovery brings the producer back.
      */
     @Test
     void aProducerThatWentDownRecoversFromTheLastAliveItSawWhileUp() throws InterruptedException {
@@ -67,7 +69,8 @@ class ProducerRecoveryScenarioIT {
             sdk.open(MessageInterest.ALL);
             // every alive stamped in the order a producer sends them, the first before the others
             long lastAliveWhileUp = System.currentTimeMillis() - 2_000;
-            feed.publishAsIs(stampedAt(alive(1, true), lastAliveWhileUp - 1_000));
+            long firstAlive = lastAliveWhileUp - 1_000;
+            feed.publishAsIs(stampedAt(alive(1, true), firstAlive));
             feed.publish(snapshotComplete(
                     1,
                     requestId(rest.awaitRequests("POST", PREMATCH_RECOVERY, 1).getFirst())));
@@ -88,9 +91,17 @@ class ProducerRecoveryScenarioIT {
             assertThat(recovery.parameter("after"))
                     .as("where the recovery after the down starts; none would mean a full snapshot")
                     .isNotNull();
-            assertThat(Long.parseLong(recovery.parameter("after")))
-                    .as("where the recovery after the down starts: no earlier than the last alive while up")
-                    .isBetween(lastAliveWhileUp, unsubscribedAt);
+            long after = Long.parseLong(recovery.parameter("after"));
+            KnownDifference.RECOVERY_FROM_THE_LAST_ALIVE_RECEIVED.expect(
+                    () -> assertThat(after)
+                            .as("where the recovery after the down starts: no earlier than the last alive while up")
+                            .isBetween(lastAliveWhileUp, unsubscribedAt),
+                    // the alives were sent in a moment, so the later ones are stamped ahead of the
+                    // producer's clock as the first shows it, which 1.0 caps the start at
+                    () -> assertThat(after)
+                            .as("where the recovery after the down starts: no later than the last alive while up,"
+                                    + " nor than the producer's clock as its earliest alive shows it")
+                            .isBetween(firstAlive, lastAliveWhileUp));
 
             feed.publish(snapshotComplete(1, requestId(recovery)));
             var back = sdk.events().nextProducerStatus(1);

@@ -587,17 +587,27 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   for a producer down for another reason, being processed late say, that is the last alive from
   before it went down.
 - **1.0:** It starts from the newest subscribed alive by its timestamp, the running maximum, which
-  says everything sent before it has been sent, but no later than the producer's now: the SDK's
-  clock corrected by the offset measured on the producer's last alive (NEXT.md section 4,
-  Recovery and producers). With the producer up, the two differ only when its clock goes back
-  between alives. Then 1.0 starts later than 0.0.x, from the producer's now as it asks, but no
-  later than what the producer stamped before the step back, and misses what the producer
-  stamped between its last subscribed alive and that now: about one alive interval, never more
-  than the step back. For a producer that was down, 1.0 starts from a newer alive than 0.0.x.
+  says everything sent before it has been sent, but no later than the producer's now as far as
+  the SDK has evidence for it: the earliest of the producer's clock as the alives of the last
+  minute show it, and no later than the SDK's own clock (NEXT.md section 4, Recovery and
+  producers). With the producer up, the two differ in three cases. When its clock goes back
+  between alives, 1.0 starts later than 0.0.x, from the producer's now as it asks, but no later
+  than what the producer stamped before the step back, and misses what the producer stamped
+  between its last subscribed alive and that now: about one alive interval, never more than the
+  step back. When an alive is stamped ahead of the producer's clock as an earlier alive of the
+  minute shows it, 1.0 starts earlier, at that clock. When the producer's clock runs ahead of
+  the SDK's, 1.0 starts at the SDK's clock, so it asks again for up to that lead. For a producer
+  that was down, 1.0 starts from a newer alive than 0.0.x.
 - **Why:** A producer's alives arrive in the order it sent them, so with a clock that only moves
   forward the last received is the newest. A clock that steps back is the one case they part
-  while the producer is up; 1.0 then misses a short stretch where 0.0.x asks for it again.
-- **Pinned by:** `ProducerRecoveryScenarioIT.aProducerWhoseClockWentBackRecoversFromTheNewestAliveCappedAtItsNowOn10`
+  while the producer is up; 1.0 then misses a short stretch where 0.0.x asks for it again. One
+  alive stamped ahead, or a clock ahead that later steps back, would otherwise put the start
+  after what the producer sends next; asking for more costs duplicates, not a gap.
+- **Pinned by:** `ProducerRecoveryScenarioIT.aProducerWhoseClockWentBackRecoversFromTheNewestAliveCappedAtItsNowOn10`,
+  `ProducerRecoveryScenarioIT.aProducerThatWentDownRecoversFromTheLastAliveItSawWhileUp`, with alives
+  stamped a second apart and sent in a moment, and
+  `ClockSkewScenarioIT.aProducerWhoseClockIsOffComesUpStaysUpAndRecoversFromItsOwnTime`, with a
+  producer 30 seconds ahead
 - **Found:** by test against 1.0, a scenario that stamped its first alive later than the ones after
   it; the 0.0.x side read in the source (`RecoveryManager.systemSessionAliveReceived`).
 

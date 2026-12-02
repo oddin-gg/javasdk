@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
 
 /**
  * KNOWN-DIFFERENCES.md and {@link KnownDifference} say the same thing: every constant has its
@@ -77,8 +78,9 @@ class KnownDifferenceListTest {
     private static boolean testMethod(String className, String method) {
         try {
             return Arrays.stream(Class.forName(SCENARIOS + className).getDeclaredMethods())
-                    .anyMatch(
-                            declared -> declared.getName().equals(method) && declared.isAnnotationPresent(Test.class));
+                    .anyMatch(declared -> declared.getName().equals(method)
+                            && (declared.isAnnotationPresent(Test.class)
+                                    || declared.isAnnotationPresent(ParameterizedTest.class)));
         } catch (ClassNotFoundException e) {
             return false;
         }

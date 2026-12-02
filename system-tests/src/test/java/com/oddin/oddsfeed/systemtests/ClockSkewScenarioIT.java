@@ -10,6 +10,7 @@ import com.oddin.oddsfeed.fakes.FakeRestServer;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeed.fakes.RecordedRequest;
+import com.oddin.oddsfeed.systemtests.support.KnownDifference;
 import com.oddin.oddsfeed.systemtests.support.Received;
 import com.oddin.oddsfeed.systemtests.support.Sdk;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.Match;
@@ -26,8 +27,9 @@ import org.junit.jupiter.params.provider.ValueSource;
  *
  * <p>Both lines share what a client sees: the producer comes up and stays up, its messages are
  * delivered with the stamp the producer gave them, and a recovery after a gap starts from the
- * producer's time, not the SDK's. What 1.0 does with the offset beyond that - the safety net
- * reads ages by it - is in {@code ClockSkewSafetyNetScenarioIT}.
+ * producer's time, not the SDK's. 1.0 starts it no later than the SDK's time either, so for a
+ * producer ahead it starts at the SDK's (KD-33). What 1.0 does with the offset beyond that - the
+ * safety net reads ages by it - is in {@code ClockSkewSafetyNetScenarioIT}.
  */
 class ClockSkewScenarioIT {
 
@@ -48,7 +50,7 @@ class ClockSkewScenarioIT {
      * Producer 1 sends an alive and its recovery completes: it comes up and no status change
      * follows while it sends more alives and a live message. Then it says it is no longer
      * subscribed: it goes down, and the recovery that follows starts from the producer's time, not
-     * the SDK's, and brings it up again.
+     * the SDK's, on 1.0 no later than the SDK's, and brings it up again.
      */
     @ParameterizedTest(name = "a producer {0} s from the SDK's clock")
     @ValueSource(longs = {-30, 30})
@@ -92,9 +94,17 @@ class ClockSkewScenarioIT {
             assertThat(recovery.parameter("after"))
                     .as("where the recovery after the down starts; none would mean a full snapshot")
                     .isNotNull();
-            assertThat(Long.parseLong(recovery.parameter("after")))
-                    .as("where the recovery after the down starts: at the producer's time, not the SDK's")
-                    .isCloseTo(System.currentTimeMillis() + skew.toMillis(), within(CLOSE));
+            long after = Long.parseLong(recovery.parameter("after"));
+            long now = System.currentTimeMillis();
+            KnownDifference.RECOVERY_FROM_THE_LAST_ALIVE_RECEIVED.expect(
+                    () -> assertThat(after)
+                            .as("where the recovery after the down starts: at the producer's time, not the SDK's")
+                            .isCloseTo(now + skew.toMillis(), within(CLOSE)),
+                    // the producer's clock, as its alives show it, and never later than the SDK's
+                    () -> assertThat(after)
+                            .as("where the recovery after the down starts: at the producer's time, but no later"
+                                    + " than the SDK's")
+                            .isCloseTo(now + Math.min(skew.toMillis(), 0), within(CLOSE)));
 
             feed.publish(snapshotComplete(1, requestId(recovery)));
             assertThat(sdk.events().nextProducerStatus(1).isDown())
