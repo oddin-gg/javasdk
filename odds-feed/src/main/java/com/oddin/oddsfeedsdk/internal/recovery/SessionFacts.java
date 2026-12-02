@@ -21,8 +21,16 @@ public interface SessionFacts {
      *     replaced since still moves the checkpoint, but says nothing of how late the session is now
      * @param requestId the request id it carries, which makes it a recovery's snapshot message; 0
      *     for a live message, which carries none
+     * @param done when its handling ended, the client's callback with it, on the monotonic clock of
+     *     {@code taken}: the time the session spent on a replayed message is what excuses the wait of what
+     *     queued behind it
      */
-    void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId);
+    void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId, long done);
+
+    /** With no end of its handling known: it counts as handled at its take, so it took the session no time. */
+    default void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
+        processed(producerId, generatedAt, markAt, taken, epoch, requestId, taken.mono());
+    }
 
     /**
      * Of no queue the dispatcher names, as the facts were before they carried their queue's epoch:

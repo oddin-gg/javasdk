@@ -271,6 +271,23 @@ class SessionDispatcherTest {
         assertThat(facts.taken).containsExactly(new Stamp(5_000, 2_001), new Stamp(9_000, 13_001));
     }
 
+    /** The time a session spends on a replayed message excuses what queued behind it: the end is the callback's. */
+    @Test
+    void aMessageSaysWhenItsHandlingEndedTheClientsCallbackIncluded() {
+        var nanos = new AtomicLong(1_000_000_000L);
+        clock = FeedClock.of(() -> Instant.ofEpochMilli(5_000), nanos::get);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        // the client spends 700 ms in its callback
+        listener.onOdds = message -> nanos.addAndGet(700_000_000L);
+
+        handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+
+        assertThat(facts.done).hasSize(1);
+        assertThat(facts.done.getFirst() - facts.taken.getFirst().mono())
+                .as("from the take to the end of the callback")
+                .isEqualTo(700);
+    }
+
     /** The marks are the SDK's: the client's message keeps the stamp the producer gave it. */
     @Test
     void theRecoveryActorTakesAMessageStampedAheadOfItsProducerAtTheProducersNowAtReceipt() {
@@ -1606,14 +1623,18 @@ class SessionDispatcherTest {
         final List<Long> marks = new CopyOnWriteArrayList<>();
         /** The queue epoch each message, alive and snapshot complete came with, in the order of the facts. */
         final List<Long> epochs = new CopyOnWriteArrayList<>();
+        /** When each message's handling ended, on the monotonic clock, in the order of the messages. */
+        final List<Long> done = new CopyOnWriteArrayList<>();
         /** Runs as a fact is posted, before it is recorded. */
         volatile Runnable beforePost = () -> {};
 
         @Override
-        public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
+        public void processed(
+                long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId, long done) {
             beforePost.run();
             marks.add(markAt);
             epochs.add(epoch);
+            this.done.add(done);
             facts.add("processed " + producerId + " " + generatedAt + " request=" + requestId);
             this.taken.add(taken);
         }

@@ -1125,10 +1125,25 @@ final class RecoveryMachine {
      * @param epoch the epoch of the queue it came from: one of a queue lost or replaced is handled the same, but is
      *     no evidence of how late the session is now (see {@link #current})
      * @param requestId the recovery's request id a snapshot message carries, 0 for a live one
+     * @param done when its handling ended, the client's callback included, on the monotonic clock: a snapshot
+     *     message counts that long as the session's replay time, whatever its producer and its queue (see {@link
+     *     ReplayTime})
      */
-    void processed(int id, long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
-        Track track = known(producerId);
+    void processed(
+            int id,
+            long producerId,
+            long generatedAt,
+            long markAt,
+            Stamp taken,
+            long epoch,
+            long requestId,
+            long done) {
         SessionState session = sessions.get(id);
+        if (session != null) {
+            // whatever its producer and its queue: the session spent the time on it
+            session.replayed.message(taken.mono(), requestId != 0, done);
+        }
+        Track track = known(producerId);
         Lane lane = session == null || track == null ? null : session.lanes.get(producerId);
         if (session == null || track == null || lane == null) {
             return;
@@ -1159,6 +1174,11 @@ final class RecoveryMachine {
                 sample(session, lane, track, generatedAt, taken);
             }
         }
+    }
+
+    /** With no end of its handling known: it took the session no time. */
+    void processed(int id, long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
+        processed(id, producerId, generatedAt, markAt, taken, epoch, requestId, taken.mono());
     }
 
     /** Of no queue the dispatcher names: taken for the session's current queue (see {@link #NEWEST_QUEUE}). */
@@ -4075,6 +4095,8 @@ final class RecoveryMachine {
         long underwaySeq;
         /** The gaps the reset underway marked as its own, which a reset not made unmarks again. */
         final List<Gap> resetMarked = new ArrayList<>();
+        /** The time it spent on replayed messages: what excuses a late delivery for the part of its wait it explains. */
+        final ReplayTime replayed = new ReplayTime();
 
         SessionState(SessionInfo info) {
             this.info = info;
