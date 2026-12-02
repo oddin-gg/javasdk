@@ -1133,18 +1133,32 @@ and REST workers post facts to it; it decides and posts work out.
   dropped. A recovery in flight at the enable was asked for before the disable and covers none
   of the gaps, so one more follows it; one whose messages a session dropped meanwhile left that
   session a gap of its own already (section 4, Recovery and producers), which the new gap joins.
-  The inactivity counts from the enable: the alives the recovery ignored while the producer was
-  disabled do not make it silent, and its request waits for an alive, as every request does. A
+  The inactivity counts from the enable, also for a producer disabled before `open()`: the alives
+  the recovery ignored while the producer was disabled do not make it silent, and its request waits
+  for an alive, as every request does. An alive that comes while the client has the producer
+  disabled is dropped as it comes, as its messages are, also when the actor would handle it only
+  after the enable: it neither gives up a recovery nor counts as the alive a request waits for, and
+  it takes no place among the alives of the producer the actor has not taken yet. A
   second disable before an enable keeps the first start and a second enable does nothing more; a
   producer disabled before `open()` has no disabled start, as the gap every session starts with
   covers it; each enable asks for one recovery at most, under the usual limits, and no rate limit
   of its own. The producer manager hands every change of a producer's state to the recovery actor
   as an essential fact, in the order the changes were made, under a lock of its own, so a disable
   and an enable between two ticks are both seen; the actor handles the disable before any message
-  or alive a session takes after the enable, and until it has handled the enable the producer
-  counts as disabled: the tick skips it, no recovery of it is asked for and no status of it told, and
-  its disabled starts keep it down at a completion. A change cannot be lost while the feed runs: the
-  essential queue has no bound, and only a closed actor refuses one. A session that had taken nothing
+  or alive a session takes after the enable. Each fact carries the producer's enable epoch the
+  change raised, and until the actor has handled every change the client made the producer counts
+  as disabled: the producer's epoch is ahead of the last one handled, also when a disable and an
+  enable are both still queued and the producer reads enabled. The tick skips it then, no recovery
+  of it is asked for and no status of it told, so a completion handled in that moment brings nothing
+  up and no recovery goes out that covers none of the disabled time, and the safety net's last
+  acceptance makes no reset then, since the enable opens a gap the net's recovery does not cover;
+  its disabled starts keep it down at a completion. A session's silence, which takes the producer
+  down for a processing delay, counts from the enable as well: it dropped the producer's messages
+  while disabled. A change cannot be lost while the feed runs: the actor listens before its
+  machine reads the epochs it starts from, the essential queue has no bound, and only a closed actor
+  refuses one. A producer disabled before its first alive has no known clock, and a client's start
+  ahead of that clock, which the first alive caps, would cap only to that alive: the first alive
+  caps the sessions' starts at the disable as well, so nothing dropped is skipped. A session that had taken nothing
   of the producer when it was disabled is recovered from the start it began with (the client's start,
   the initial snapshot interval's, or a full snapshot); a start the client sets after `open()` is
   ignored, so it moves nothing: more is repeated than needed, nothing is lost. 0.0.x
