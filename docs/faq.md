@@ -142,7 +142,10 @@ change. When you enable it again it is down with `ENABLED_AGAIN` (or `SAFETY_NET
 got to when you disabled it is asked for, however short the disabled time was; it is up once that recovery
 completes. A producer disabled for longer than its stateful recovery window is recovered from the window's
 start. `getTimestampForRecovery()` does not move past where the sessions had got to while the producer is
-disabled, so a restart from it recovers the disabled time too.
+disabled, so a restart from it recovers the disabled time too. A session that had taken nothing of the producer
+when you disabled it is recovered from the start it began with (yours, the initial snapshot interval's, or a full
+snapshot); a later `setProducerRecoveryFromTimestamp` is ignored after `open()`, so more is repeated than needed,
+and nothing is lost.
 
 ### How long does a recovery take, and what if it fails?
 
