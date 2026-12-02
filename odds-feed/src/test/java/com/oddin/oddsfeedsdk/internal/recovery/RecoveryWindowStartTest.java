@@ -627,6 +627,9 @@ class RecoveryWindowStartTest {
             split.alive(LIVE);
         }
         split.live(2, PRE, Duration.ZERO);
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        split.machine.sessionAlive(1, PRE, split.now(), Stamp.of(split.now()), false);
 
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
@@ -1024,6 +1027,9 @@ class RecoveryWindowStartTest {
         }
 
         int before = feed.snapshots(PRE).size();
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        feed.machine.sessionAlive(1, PRE, feed.now() + ahead, Stamp.of(feed.now()), false);
         feed.machine.channelLost(1);
         feed.machine.channelReopened(1);
 
@@ -1053,6 +1059,9 @@ class RecoveryWindowStartTest {
             channel.alive(i == 20 ? feed.now() : feed.now() + ahead);
         }
         assertThat(feed.machine.offsetsKept(PRE)).as("the offsets kept").isEqualTo(64);
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        feed.machine.sessionAlive(1, PRE, feed.now() + ahead, Stamp.of(feed.now()), false);
 
         feed.machine.channelLost(1);
         feed.machine.channelReopened(1);
