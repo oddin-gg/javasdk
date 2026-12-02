@@ -12,6 +12,7 @@ import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.recovery.AliveFacts;
 import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -176,6 +177,32 @@ class AliveDispatcherTest {
         assertThat(offsets.age(2, 20_000, new Stamp(22_500, 22_500 + MONO_SHIFT)))
                 .as("the offset of the alive with a time, 2.5 s")
                 .isZero();
+    }
+
+    /**
+     * An alive stamped a millisecond after the epoch would be the most cautious offset of the minute: every mark
+     * taken in that minute would lie near the epoch, and with them the resume point. Stamped more than a day behind
+     * the SDK's clock, it is no time, as one stamped at the epoch is not.
+     */
+    @Test
+    void anAliveStampedMoreThanADayBehindTheSdksClockIsCountedAndReachesNeitherTheOffsetsNorTheActor()
+            throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 3 * day), 3 * day + 2_500));
+        assertThat(next()).startsWith("2 " + 3 * day);
+
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), 3 * day + 5_000));
+        // a day behind at most is a time, if a late one
+        long late = 2 * day + 10_000;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), late), 3 * day + 7_500));
+        assertThat(next()).startsWith("2 " + late);
+        assertThat(dispatcher.unreadable()).isEqualTo(1);
+        assertThat(posted).as("posted to the actor").isEmpty();
+        long now = 3 * day + 10_000;
+        assertThat(offsets.mark(2, now - 2_500, new Stamp(now, now + MONO_SHIFT)))
+                .as("a message on time, by the offsets of the alives with a time")
+                .isGreaterThan(2 * day);
     }
 
     @Test
