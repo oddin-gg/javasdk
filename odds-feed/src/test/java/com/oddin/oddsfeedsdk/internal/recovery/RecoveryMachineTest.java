@@ -3347,6 +3347,62 @@ class RecoveryMachineTest {
         assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(early.after());
     }
 
+    /**
+     * Live's first recovery completed on the high priority marker, and eight more after it, while the low priority
+     * session is still behind the first one's payload: the machine remembers the last eight only.
+     */
+    private Outbox.Call.Snapshot liveRecoveredNineTimesWhileTheLowPrioritySessionIsBehindTheFirst(Harness split) {
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        for (int more = 0; more < 8; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        assertThat(split.snapshots(LIVE)).hasSize(9);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        return first;
+    }
+
+    @Test
+    void aLowPrioritySessionsDiscardOfACompletedRecoveryTheMachineNoLongerRemembersStillAsksForIt() {
+        var split = splitFeed();
+        Outbox.Call.Snapshot first = liveRecoveredNineTimesWhileTheLowPrioritySessionIsBehindTheFirst(split);
+
+        // the producer is disabled as session 2's dispatcher reaches the first one's payload
+        split.producers.setProducerState(LIVE, false);
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        split.producers.setProducerState(LIVE, true);
+        split.alive(LIVE);
+
+        assertThat(split.snapshots(LIVE)).as("it is asked for again").hasSize(10);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("from where the first began")
+                .isEqualTo(first.after());
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+
+        // told again while the retry is in flight, and once it completed
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        split.complete(again, 1);
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        assertThat(split.snapshots(LIVE)).as("the retry covers it").hasSize(10);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aDiscardOfARequestTheMachineNoLongerRemembersAsksForNothingOnceTheLaneHasPassedWhatTheRecoveriesSent() {
+        var split = splitFeed();
+        Outbox.Call.Snapshot first = liveRecoveredNineTimesWhileTheLowPrioritySessionIsBehindTheFirst(split);
+        // session 2 takes alives sent after the last recovery completed: its queue holds none of them
+        split.runWithAlives(Duration.ofSeconds(30));
+
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+
+        assertThat(split.snapshots(LIVE)).hasSize(9);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
     @Test
     void aHighPrioritySessionsDiscardTakesItOutAndTheLowPriorityLaneClosesItsGapAsUsual() {
         var split = splitFeed();
