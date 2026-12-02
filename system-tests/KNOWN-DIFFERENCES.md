@@ -134,8 +134,8 @@ with a `KnownDifference`.
   unless the builder's `setMaxInactivitySeconds`, new in 1.0, sets it, is reported down with
   `ALIVE_INTERVAL_VIOLATION` just past it, one never up included. There is no minute of grace for the processing delay either: a producer processed late
   during its first recovery stays down, now with `PROCESSING_QUEUE_DELAY_VIOLATION`, and comes up
-  with `FIRST_RECOVERY_COMPLETED` once its messages are on time (NEXT.md section 4, Recovery and
-  producers).
+  with `FIRST_RECOVERY_COMPLETED` once its messages are on time and the recovery of what the delay may
+  have dropped, if one is due, has completed (KD-47; NEXT.md section 4, Recovery and producers).
 - **Why:** Any scenario longer than a minute sees these status changes on top of what it drives;
   `ReconnectScenarioIT` stays under the minute because of it. A client hears of a silent producer
   20 s after `open()` rather than 60 s.
@@ -288,7 +288,7 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   at three resets per session per ten-minute cool-down, then the session is marked lagging. A reset
   tells the producer down with `PROCESSING_QUEUE_DELAY_VIOLATION`, its cause `SAFETY_NET_RESET`.
   The builder's `setStaleMessageLimit` and `setStaleMessageWindow`, new in 1.0, set the limit and
-  the window.
+  the window. A session late by less than that is recovered too, once it is on time again (KD-47).
 - **Why:** Past a point one snapshot is cheaper than working through the backlog.
 - **Pinned by:** `StaleFeedScenarioIT.aSessionFarBehindHasItsChannelReplaced`: producer 1's live
   messages a minute behind for three seconds. On 1.0 the scenario sets the limit to 30 seconds and
@@ -492,8 +492,8 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   recovery has covered yet, or the oldest point up to which a session has processed the
   producer's messages. It is not clamped to the stateful recovery window, so after a long
   downtime `setProducerRecoveryFromTimestamp` refuses it, as 0.0.x refuses any timestamp that
-  old; the getter's documentation says to pass 0 then (NEXT.md section 4, Recovery and
-  producers).
+  old; the getter's documentation says to pass 0 then. While a session is late the point goes
+  back to where its lane was late from (KD-47) (NEXT.md section 4, Recovery and producers).
 - **Why:** Resuming from 0.0.x's value can miss messages without a word; resuming from 1.0's can
   repeat some, and misses none while the producer's clock only moves forward. After the
   producer's clock steps back the point stays at the newest stamp before the step, capped at the
@@ -924,3 +924,33 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   `aDisableAndAnEnableReachTheMachineThroughTheActorAndAskForTheDisabledPeriod`).
 - **Found:** by reading the source of both lines (`RecoveryManager.onAliveReceived` and `timerTick` of 0.0.61,
   `RecoveryMachine.tick` of 1.0).
+
+## KD-47 A processing delay is followed by a recovery of what the broker dropped
+
+- **0.0.x:** A session that processes a producer's messages later than the maximum inactivity takes
+  the producer down with `PROCESSING_QUEUE_DELAY_VIOLATION`, and it comes back with
+  `RETURNED_FROM_INACTIVITY` once the messages are on time again; nothing is asked for (KD-17). A
+  queue length limit on the broker drops the oldest ready messages of a session that falls behind,
+  and what it dropped is never recovered.
+- **1.0:** A session is late on a producer when a live message or an alive it takes is older than the
+  maximum inactivity, or when it takes nothing for that long while the producer's alives say it sends. The
+  producer is down for the processing delay while it is, as in 0.0.x, and nothing is asked
+  meanwhile; the session keeps where it was late from. Once it is on time again, a recovery from there is
+  asked for, and the producer stays down until it completes: it is then up with `RETURNED_FROM_INACTIVITY`,
+  with the cause `RECOVERY_COMPLETED`. The time a session spent on the messages of a recovery's replay
+  excuses a delay it explains, at most a second for each replayed message; a delay that was only replay asks
+  nothing. One such recovery goes out per producer per three maximum inactivities. While a session is late
+  `getTimestampForRecovery()` goes back to where it was late from, as does the point a close keeps. A session
+  steadily behind by less than the maximum inactivity is not late, and a replay larger than the queue's
+  length limit and the prefetch is cut by the broker: neither is recovered (NEXT.md section 4, Recovery
+  and producers).
+- **Why:** A client with a slow listener and a queue length limit on the broker lost the dropped messages
+  without a word on 0.0.x. On 1.0 the producer's status stays down for the recovery after the delay, so a
+  listener that handles `onProducerStatusChange` sees an up only when what may have been dropped has been
+  recovered, later than 0.0.x says it; a client that keeps its listeners fast sees no difference.
+- **Pinned by:** none in the system tests, which cannot make a broker drop a queue's head; the unit tests
+  pin it (`DelayGapTest`, its acceptance test
+  `aLaneLateLongerThanTheLimitAndOnTimeAgainIsRecoveredFromItsLateStart`, and the randomized
+  `DelayGapInvariantTest`).
+- **Found:** by reading the source of 1.0 (`RecoveryMachine`), against what KD-17 says of 0.0.x, and by
+  randomized runs of the 1.0 machine against a model of the queues.
