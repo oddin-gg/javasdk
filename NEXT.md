@@ -1101,8 +1101,10 @@ and REST workers post facts to it; it decides and posts work out.
   reported down with `ALIVE_INTERVAL_VIOLATION`, one never up included, without 0.0.x's
   minute of grace (KD-7). A
   session that processes a producer later than the maximum inactivity takes the
-  producer down with `PROCESSING_QUEUE_DELAY_VIOLATION`, without a recovery, and on
-  time again brings it back with `RETURNED_FROM_INACTIVITY`, as in 0.0.x. A recovery
+  producer down with `PROCESSING_QUEUE_DELAY_VIOLATION`, and on time again brings it
+  back with `RETURNED_FROM_INACTIVITY`, as in 0.0.x, but only after a recovery of what
+  its queue may have dropped meanwhile has completed, which 0.0.x does not ask for (the
+  delay gap, the next bullet, KD-47). A recovery
   that completes while a session processes its producer late leaves the producer down
   for that, rather than up for the moment until the next look at the delay. A
   producer that comes back with nothing missing, as when the session whose gap held it
@@ -1111,6 +1113,79 @@ and REST workers post facts to it; it decides and posts work out.
   its first recovery, a follow-up one, a session closing, the session catching up - the
   reason is `FIRST_RECOVERY_COMPLETED`, so the client hears it once per producer, as in
   0.0.x.
+- The delay gap. A queue's length limit, which the operator sets and the SDK does not see, makes the
+  broker drop the oldest ready messages of a session that falls behind. Nothing tells the session, and
+  the safety net measures the age of messages, not loss, so a session that was late and caught up again
+  used to have its producer come back up with the dropped messages missing. The machine now asks for
+  them once the session is on time again.
+  - A session is late on a producer, per lane, when a live message or an alive it takes is older than
+    the maximum inactivity by the producer's clock, or when it takes nothing for longer than that while
+    the producer's alives say it sends (a quiet lane). The producer is down for
+    `PROCESSING_QUEUE_DELAY_VIOLATION` while any session is late, as in 0.0.x, and `isDelayed()` reads
+    true then; it reads false once every session is on time, though the producer stays down for the
+    recovery below. The flag changes at the cause level only, so the 0.0.x status callback is told what
+    it was.
+  - The replay excuse. The messages of a recovery's replay queue ahead of what the session takes next,
+    so a live message that waited behind a long replay is late for the replay alone. A late delivery is
+    excused for the time its session spent on replayed messages inside its wait, and only for that.
+    A replayed message is one that carries a request id, of any producer, any recovery and any
+    client's, since the one queue serves them all. Its time is measured from its take to the end of the
+    client's callback, which the dispatcher reports with the message (it hands the client one message at
+    a time), and counts at most one second. Spans less than a second apart are one episode, and a
+    session keeps eight. A request, its answer, its `snapshot_complete` and its end count nothing. A
+    lateness that is only replay is forgotten once the session is on time, with no recovery, and the
+    producer comes up as before.
+  - While a session is late nothing is asked on its account and no gap is held open: a recovery would
+    land behind the backlog and could be dropped with it. The lane keeps its **late start**, the
+    earliest: where its queue held from before the first late delivery, the checkpoint at that take,
+    with the completions handled since undone (up to eight completions' checkpoints are kept while the
+    session settles nothing). A session that takes no `snapshot_complete` starts as far back as a
+    completed recovery's replay it may still hold, as its lost-queue start already does.
+  - When a sample shows the lane on time again, a gap from the late start is opened and recovered
+    like any other, and the producer stays down, with the cause it had, until that recovery completes;
+    it is then up with `RETURNED_FROM_INACTIVITY`, cause `RECOVERY_COMPLETED`. A lane that is late
+    again before a recovery covers the gap takes the gap back into its late start, since a request
+    would go into the new backlog.
+  - One such recovery goes out per producer per three maximum inactivities, from when the last went
+    out, whatever became of it, so a refused one waits for the interval, and a consumer that keeps
+    flapping costs one recovery in that time, not one for each spell. No failure is counted for it.
+    A gap of any other cause, the producer's own included, is asked for as soon as the ordinary rules
+    allow and takes the delay gap with it.
+  - The late start lowers the producer's resume point, so a restart from `getTimestampForRecovery()`
+    recovers what the limit may have dropped. A lost queue, a lost connection and the safety net's
+    reset start their gaps from it, and forget the lane's lateness with the queue. The net's window
+    check reads where the reset's own drop starts, not the late start. A genuine late start the net's
+    gap took is given back if the reset is not made.
+  - The close keeps the late start. As the feed begins to close, a lane that is quiet keeps where it
+    was late from, and the same look at quiet lanes follows each essential fact the actor handles from
+    then on, published before the next one can close the session. The samples the actor still holds
+    are read, not handled: a late live message or alive of the session's current queue keeps the start
+    of its lane, and nothing moves a point forward. Facts left at the deadline take the point back as
+    far as handling them would have.
+  - Every session fact carries the epoch of the queue it came from, and the machine knows the newest
+    queue each session was told bound and the newest told gone. A message or alive of a queue that is
+    gone still moves the checkpoint, since the client did process it, and is still heard by the recovery
+    in flight, but it is no evidence: it takes no producer down for a delay and starts no window of the
+    net for the queue that replaced it.
+  - A lane whose clock offset has lapsed is not on time again and asks nothing, since its ages cannot
+    be judged; a feed that is closing opens no gap. A late start before the producer's stateful
+    recovery window is clamped to it when asked for, as any gap.
+  - Known limits. (1) A session steadily behind by less than the maximum inactivity is not late, so
+    what the broker drops from it (about 12 s behind at 200 messages a second in and 150 out under
+    `drop-head`) is not detected; the delay gap covers spells over the limit. (2) A replay larger
+    than the queue's length limit plus the prefetch is itself cut at the head, and no recovery
+    refills that. (3) A recovery asked right after a completion, or a loss handled then, goes from
+    before that completion when the session still held samples taken before it, so it is larger
+    than needed and repeats messages, and misses none. (4) A client slower than a second on each
+    replayed message has the rest counted as its queue's own, one recovery an interval while it is
+    that slow; the same for more than eight separate replays within one wait, or a replayed
+    message's fact dropped from the full sample queue. (5) A message stamped long before it is
+    published looks late: one recovery when next on time, at most one an interval. (6) A late sample
+    handled only after an on-time recovery went out, behind more than a thousand samples in a turn or
+    behind an essential fact, makes one recovery into a backlog, at most one an interval. (7) A
+    session that keeps a late start and gives no sample since, stalled or its offset lapsed, keeps the
+    producer down until it does. The interval of three, the eight episodes and the second's bounds
+    are chosen values, not measured ones; nothing has run against a real broker's queue limit.
 - A producer the client disables with `setProducerState` and enables again misses what it sent
   meanwhile: the sessions' dispatchers drop its messages, a live one without a word to the recovery.
   At the disable each session that receives the producer remembers where it had got to, its
@@ -1293,7 +1368,8 @@ and REST workers post facts to it; it decides and posts work out.
     disabled it - every session had taken its `snapshot_complete` while it was enabled - raised no change
     to bring it up. It comes up with the cause `RECOVERY_COMPLETED` (`FIRST_RECOVERY_COMPLETED` when the
     client was not told it up yet), once; the feed's closing, a gap or a recovery in flight keep it down.
-    A processing delay is the exception, which lifts when the sessions are on time again, and three causes
+    A processing delay is the exception, which lifts when the sessions are on time again and the recovery
+    of the delay gap, if one is due, has completed, and three causes
     come up only once the condition that put the producer down has ended too: an unsubscribed producer
     that is not waiting for an alive after it lost the request (`UNSUBSCRIBED`), a silent one that has sent
     an alive since (`ALIVE_INTERVAL_VIOLATION`), and a failed one whose streak of failures has ended, with
@@ -1409,7 +1485,8 @@ and REST workers post facts to it; it decides and posts work out.
     The processing delay above still applies: while the lagging session processes a
     producer later than the maximum inactivity, that producer stays down with
     `PROCESSING_QUEUE_DELAY_VIOLATION`, as in 0.0.x, and comes back once the session is
-    on time again. Backpressure wins in the end; the net gets three tries to shortcut it.
+    on time again and the delay gap's recovery of what its queue may have dropped has
+    completed. Backpressure wins in the end; the net gets three tries to shortcut it.
   - Recovery messages reach every session of the producer, not only the one that
     reset. Healthy sessions process them as ordinary messages, as today with any
     recovery.
@@ -1834,7 +1911,7 @@ a replaced channel or queue held has to be covered by a recovery.
 | Broker restart | Reset every connection through the proxy, or restart the broker node. Four runs: back within seconds; held down for two minutes; the login refused for 30 s and then accepted; the login refused for three minutes. A refusal is the broker's own answer, so the last two need the environment's operators to change the credential or the virtual host's permissions on the broker side; a proxy cannot make one | the connection part; `onConnectionDown`; reconnects; per producer the cause (connection lost, channel lost) and the recovery after it; any request sent while the connection is down | the connection is `DEGRADED` only after 60 s down (`setConnectionDownLimit`) and `HEALTHY` as soon as it is up; no recovery request while it is down or before the transport's first up; each producer is up again once its recovery completes, and the recovery is asked for after the connection is back and not before; it waits five minutes at most for its `snapshot_complete`, counted from the request and again from each message of its snapshot (section 4, recovery); refusals that go on for 30 s are ridden out, with no fatal error; refusals that go on past a minute end the reconnecting with a fatal error that carries the broker's reason, how many refusals and over how long (section 4, connection: three at least, going on for a whole minute with no connection between; the backoff is 1 s doubling to 30 s, with jitter, so the first refusal past the minute comes within two minutes, which is why that run lasts three, and a refusal of about a minute proves nothing) | a producer down with no recovery asked for, or with a snapshot that has not moved for five minutes and is not given up; a request sent while down; a fatal error after a restart the broker came back from, or after refusals that went on for 30 s; no fatal error after three minutes of refusals; a "down" on a normal `close()`. Against the fakes: `ReconnectScenarioIT`; the refusal rule in unit tests only (`RefusalsTest`, `AmqpRefusalTest`) |
 | API outage | Stall or refuse the REST host with the feed running: ten minutes, then 70 minutes. In the short one, cut a broker connection once | catalog state and how long it was stale; getter latency in callbacks; recovery requests, re-issues and failures; the API's answers | messages keep arriving and are delivered; a getter returns or fails within `2 × (timeout + 1 s) + 1 s`, so a slow API is no stall (limit 65 s by default); a refused recovery is re-issued from 5 s, doubling, three times in a row, then the producer stays down with the reason, and is asked for again after ten minutes or at the first alive after a gap; a catalog is `DEGRADED` after an hour stale (the 70-minute run) and `HEALTHY` once the API is back; every producer is up within the cool-down after it | `STALLED` for a slow API; a producer down with no attempt pending; a log line per failed call; the preload or the recoveries flooding the API as it returns. Against the fakes: `RestOutageScenarioIT`, `RecoveryRefusalScenarioIT` |
 | Producer restart during a recovery | Right after a reconnect, while a recovery is in flight, stop the producer's alives for 30 s to two minutes - at the source, by the environment's operators, or by a filter that reads AMQP and drops by routing key in front of the broker, which has to be built: a TCP proxy sees one connection for every producer's messages and cannot drop one's; once with the alives returning unsubscribed | the producer's cause (no alive, unsubscribed); recoveries issued, given up, re-issued; the cap | the producer is down after 20 s without an alive (`setMaxInactivitySeconds`); the recovery in flight is given up uncounted and the next alive asks for one again (KD-26), or joins it when it comes before the API's answer; the producer is up when its `snapshot_complete` arrives; the cap is not spent by it | two recoveries in flight for one producer; a producer down while its alives flow; another instance's request id taken as its own. Against the fakes: `ProducerRecoveryScenarioIT`, `ProducerStatusScenarioIT` |
-| Slow client | One session's callback sleeps 5 s per message; then one callback of 90 s; then the client is cured | that session's queue depth and lag; `onSafetyNetEvent`; resets; `onSessionLagChange`; the other sessions | at 20 s behind, the producer is down without a recovery and comes back (`RETURNED_FROM_INACTIVITY`) when on time; two minutes stale for a minute (`setStaleMessageLimit`, `setStaleMessageWindow`) make the net ask for recoveries, then replace the channel, a minute apart at least, three resets in ten minutes at most; then the session is lagging, and the producer stays down for the processing delay until the session is on time again, not for the net; the 90 s callback is `STALLED` after 65 s and healthy when it returns; other sessions are untouched; all of it clears after the cure | a reset before its recoveries were accepted; a fourth reset in ten minutes; a producer up while a session processes it later than the maximum inactivity, or still down once every session is on time; another session delayed; the lag not cleared once caught up. Against the fakes: no system test sleeps in a callback. The net: `SafetyNetTest`, and `StaleFeedScenarioIT` for a session far behind (messages stamped late, not a slow callback); the stall: `WatchdogTest` and `OddsFeedWatchdogTest` (a callback that does not return, with short limits; the default of 65 s is pinned in `theWatchdogsLimitsAndTheHealthsAreTheConfigurations`) |
+| Slow client | One session's callback sleeps 5 s per message; then one callback of 90 s; then the client is cured | that session's queue depth and lag; `onSafetyNetEvent`; resets; `onSessionLagChange`; the other sessions | at 20 s behind, the producer is down and, once on time, asks one recovery from where the session was late from, and comes back (`RETURNED_FROM_INACTIVITY`) when it completes; two minutes stale for a minute (`setStaleMessageLimit`, `setStaleMessageWindow`) make the net ask for recoveries, then replace the channel, a minute apart at least, three resets in ten minutes at most; then the session is lagging, and the producer stays down for the processing delay until the session is on time again, not for the net; the 90 s callback is `STALLED` after 65 s and healthy when it returns; other sessions are untouched; all of it clears after the cure | a reset before its recoveries were accepted; a fourth reset in ten minutes; a producer up while a session processes it later than the maximum inactivity, or still down once every session is on time and its delay recovery has completed; a late session on time again with no recovery asked (`DelayGapTest`, `DelayGapInvariantTest`); another session delayed; the lag not cleared once caught up. Against the fakes: no system test sleeps in a callback. The net: `SafetyNetTest`, and `StaleFeedScenarioIT` for a session far behind (messages stamped late, not a slow callback); the stall: `WatchdogTest` and `OddsFeedWatchdogTest` (a callback that does not return, with short limits; the default of 65 s is pinned in `theWatchdogsLimitsAndTheHealthsAreTheConfigurations`) |
 | Close during a recovery | `close()` while a recovery is in flight, at random points, 50 times, a new feed each time; once from a callback | how long `close()` takes; the resume point read after it, twice; callbacks and events after it; threads left; event recovery statuses | `close()` returns within the shutdown timeout (5 s by default); no callback starts after it begins; no producer-up or recovery completion comes from the close; the resume point is the same on both reads and not ahead of what was processed; a feed opened with it recovers from there; every `oddsfeed-*` thread, the keep-alive included, is gone | a hang; a thread left; an event after `close()`; a point that differs between two reads; a recovery cut short reported completed. Against the fakes: no system test closes during a recovery; `ReconnectScenarioIT` shows only that a close is not reported as the connection down. The close's own rules are unit tests (`RecoveryActorTest`, `RecoveryMachineTest`, `SessionDispatcherTest`) |
 | Restart with many live matches | Restart the client with `setEagerEntityPreload(true)` and the default REST limit while as many matches as the environment has are live | the API's concurrent requests against the limit; the side-load workers (half the limit, eight by default); dropped and failed side-loads; time until the sessions are caught up; getter latency in callbacks; the safety net | the preload takes no more than half the data permits, so callbacks' own reads stay inside their deadline; the API sees no more concurrent requests than the limit; dropped side-loads are 0, or the burst the queue of 1 000 could not hold, counted and logged; the sessions are caught up within the cold benchmark's budget (section 8, scaled to the environment's size); no safety-net reset comes from the restart | 429s; a session reset by the cold start; a read past its deadline; a failed preload neither logged nor counted. Against the fakes: the cold benchmark (section 8), no system test |
 | Long run | Normal traffic for the length below, the scenarios above repeated in it | the whole list above, as trends over days | no trend in heap, threads, descriptors or queue depth; the counters of a failure or a degradation (dropped, failed, timed out, abandoned, refused, unparsable, oversized, overflows, epoch discards, callback failures) stay flat outside a fault, and in one only those it names move, while the counters of traffic (`alives.handled`, `session.N.handled`, `recovery.completed`) climb with it; every fault healed on its own | a leak; a failure counter climbing with no fault made; a producer never up; a part still `DEGRADED` after its cause ended |
@@ -2782,3 +2859,16 @@ clients have pinned a version, and only to a final release that is on Maven Cent
   time minus now, none when it is not ahead), a smaller one is seconds as before, and an HTTP date
   as before. The rest of the rule is unchanged: the wait counts when longer than the backoff, never
   when longer than the time left, at most three attempts. No public API changes.
+- 2026-12-02, the delay gap. A session that fell behind and caught up again had its producer come back
+  up with whatever the broker's queue length limit dropped meanwhile missing, since the safety net reads
+  the age of messages, not loss. A lane is now late when a message or alive it takes is older than the
+  maximum inactivity or it is quiet while the producer sends, and it keeps where it was late from; once
+  on time again a gap from there is recovered, and the producer is down until it completes. Decided: the
+  time a session spends on replayed messages excuses a late delivery, measured exactly from the take to
+  the end of the client's callback and at most one second a message; facts of an older queue epoch move the
+  checkpoint but are no evidence; the delayed flag changes at the cause level only, so the 0.0.x status
+  callback hears what it did; one delay recovery per producer per three maximum inactivities, with no
+  failure counted; the bound of a second stays until the slow-consumer soak measures it; a session
+  steadily behind by less than the maximum inactivity is not detected, which a separate ticket covers.
+  The randomized test of the invariants runs 16 seeds in four variants in the build and 2000 seeds in the
+  stress job; a finding becomes a named test. KD-47 lists how 0.0.x differs. No public API changes.
