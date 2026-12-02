@@ -241,7 +241,7 @@ class DispatchOverABrokerTest {
     private final class Facts implements SessionFacts {
         @Override
         public void processed(
-                long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {}
+                long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId, long done) {}
 
         @Override
         public void alive(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
