@@ -172,6 +172,8 @@ class RecoveryActorTest {
         session.recoveryDiscarded(PRE, first.requestId());
         session.recoveryDiscarded(PRE, first.requestId());
         session.snapshotComplete(PRE, first.requestId());
+        // handled while the producer is disabled; the next test has them handled after the client's enable
+        awaitIdle(actor);
         producers.setProducerState(PRE, true);
 
         Request second = api.next();
@@ -189,6 +191,65 @@ class RecoveryActorTest {
         ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
         assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
         assertThat(producers.isProducerDown(PRE)).isFalse();
+    }
+
+    /**
+     * The discard and the completion of a recovery the producer was disabled through, which the actor handles after
+     * the client has enabled the producer again but before the enable's fact: the producer still counts as disabled
+     * then, so nothing is asked for and nothing told before the enable. The enable's recovery is the one asked, and
+     * its completion brings the producer up; a recovery asked before the enable's gaps were open would have covered
+     * none of them, and the producer would have stayed down after it.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aDiscardHandledAfterTheClientsEnableButBeforeItsFactAsksForNothingBeforeTheEnable()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.RecoveryDiscarded && taken.getCount() > 0) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+
+        producers.setProducerState(PRE, false);
+        try {
+            session.recoveryDiscarded(PRE, first.requestId());
+            session.snapshotComplete(PRE, first.requestId());
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the discard's fact taken")
+                    .isTrue();
+            // the producer reads enabled now; the enable's fact is queued behind the discard and the completion
+            producers.setProducerState(PRE, true);
+        } finally {
+            release.countDown();
+        }
+
+        Request second = api.next();
+        assertThat(second.requestId()).isNotEqualTo(first.requestId());
+        assertThat(second.after()).as("from where the first began").isNull();
+        assertThat(statuses)
+                .as("told once the enable is handled, with its cause")
+                .extracting(ProducerStatusChange::cause)
+                .containsExactly(StatusCause.ENABLED_AGAIN);
+        statuses.clear();
+        session.snapshotComplete(PRE, second.requestId());
+        ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+        assertThat(producers.isProducerDown(PRE)).isFalse();
+        assertThat(api.requests).as("no other recovery").isEmpty();
     }
 
     @Test
