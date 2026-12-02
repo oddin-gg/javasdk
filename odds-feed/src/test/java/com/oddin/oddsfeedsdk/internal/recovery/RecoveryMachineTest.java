@@ -410,7 +410,7 @@ class RecoveryMachineTest {
         assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
 
         long earlier = taken - Duration.ofSeconds(10).toMillis();
-        feed.machine.clockSeen(PRE, earlier, earlier, feed.feedClock.stamp());
+        feed.machine.clockSeen(PRE, earlier, earlier, feed.feedClock.stamp(), feed.producers.enableEpoch(PRE));
 
         assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
     }
