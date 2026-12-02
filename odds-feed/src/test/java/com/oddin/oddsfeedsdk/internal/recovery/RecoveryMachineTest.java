@@ -3453,6 +3453,50 @@ class RecoveryMachineTest {
         assertThat(causeAtRequest).containsExactly(StatusCause.RECOVERY_DISCARDED);
     }
 
+    @Test
+    void aProducerEnabledAfterALowPrioritySessionDiscardedItsRecoveryIsDownForItAtTheTickWhileItsRequestIsHeldBack() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        split.producers.setProducerState(LIVE, false);
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        // session 1's channel goes: no recovery of live can go out until it is back
+        split.machine.channelLost(1);
+        split.producers.setProducerState(LIVE, true);
+
+        split.machine.tick();
+
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        assertThat(split.snapshots(LIVE)).as("held back").hasSize(1);
+    }
+
+    @Test
+    void aProducerDownForAProcessingDelayIsDownForARecoveryALowPrioritySessionDiscardedUntilItsRetryCompletes() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        // session 1 takes live's messages a minute late: down for the delay
+        for (int second = 1; second <= 5; second++) {
+            split.clock.advance(Duration.ofSeconds(1));
+            split.live(1, LIVE, Duration.ofMinutes(1));
+            split.machine.tick();
+        }
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+        assertThat(again.requestId()).isNotEqualTo(recovered.requestId());
+
+        // on time again: the delay is over, the discarded recovery is not
+        split.live(1, LIVE, Duration.ZERO);
+        split.advance(Duration.ofSeconds(1));
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        split.complete(again, 1);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
     // ---- a lost queue of a session that takes no snapshot completes goes back to where a recovery began
 
     /**
