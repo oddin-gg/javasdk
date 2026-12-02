@@ -253,6 +253,66 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * The producer's clock goes two hours ahead of the SDK's and stays there, its alives every ten seconds: once the
+     * alives on time are more than a minute old, the window counts back from the new clock alone, and the recovery
+     * after a lost queue asks from the window's start and its edge's minute, an hour less that minute past the SDK's
+     * clock, as for any gap older than the window.
+     */
+    @Test
+    @Timeout(60)
+    void anOffsetOlderThanTheMinuteNoLongerHoldsTheWindowsStart() {
+        long ahead = Duration.ofHours(2).toMillis();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        channel.alive(feed.now());
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.advance(Duration.ofSeconds(10));
+        channel.alive(feed.now());
+        for (int i = 0; i < 9; i++) {
+            feed.advance(Duration.ofSeconds(10));
+            channel.alive(feed.now() + ahead);
+        }
+
+        int before = feed.snapshots(PRE).size();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+
+        assertThat(feed.snapshots(PRE)).as("a recovery after the loss").hasSize(before + 1);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the window's start by the producer's clock now, and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(
+                        feed.now() + ahead - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+    }
+
+    /**
+     * Seventy alives within the minute, two hours ahead but for one on time among the last sixty-four: the producer
+     * keeps sixty-four offsets, and the window counts back from the one on time, so the recovery after a lost queue
+     * asks from where the session's gap began, not from an hour past the SDK's clock.
+     */
+    @Test
+    @Timeout(60)
+    void theOffsetsOfTheMinuteAreSixtyFourAtMostAndTheEarliestClockAmongThemHoldsTheWindowsStart() {
+        long ahead = Duration.ofHours(2).toMillis();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        channel.alive(feed.now());
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        long checkpoint = feed.machine.checkpoint(1, PRE);
+        for (int i = 1; i <= 70; i++) {
+            feed.advance(Duration.ofMillis(500));
+            channel.alive(i == 20 ? feed.now() : feed.now() + ahead);
+        }
+        assertThat(feed.machine.offsetsKept(PRE)).as("the offsets kept").isEqualTo(64);
+
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the recovery's start, where the gap began")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    /**
      * The client's start half an hour back, and the producer's first two alives joined in one slot while the actor
      * is busy with the slot's fact: the first on time, the second stamped two hours ahead. The actor hands the
      * machine the latest only, but the machine counts the window back from the first's clock as well: the first

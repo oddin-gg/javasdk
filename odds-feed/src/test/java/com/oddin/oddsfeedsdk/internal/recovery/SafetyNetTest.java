@@ -1562,6 +1562,7 @@ class SafetyNetTest {
         split.machine.snapshotComplete(1, LIVE, live.requestId());
         assertThat(split.lastSnapshot(PRE).requestId()).isNotEqualTo(pre.requestId());
         assertThat(split.lastSnapshot(PRE).after()).isEqualTo(pre.after());
+        assertThat(split.lastSnapshot(LIVE).requestId()).isNotEqualTo(live.requestId());
         assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(live.after());
         assertThat(split.resets).isEmpty();
     }

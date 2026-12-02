@@ -21,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * The recovery state machine, rule by rule, on a clock the test moves: when a recovery is asked
@@ -3428,6 +3429,61 @@ class RecoveryMachineTest {
 
         assertThat(split.snapshots(LIVE)).hasSize(9);
         assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    /**
+     * The low priority session is still behind the payload of live's first recovery, which completed on the high
+     * priority marker, and discards that of a later recovery that the API refused, which the machine still
+     * remembers: its gaps are still open, so the discard asks for nothing of its own. The retry after the backoff
+     * asks from where the refused one began, not from where the first began.
+     */
+    @Test
+    @Timeout(60)
+    void aLowPrioritySessionsDiscardOfARememberedRecoveryThatEndedWithoutCompletingAsksForNothingMore() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        Outbox.Call.Snapshot refused = split.lastSnapshot(LIVE);
+        assertThat(refused.after()).as("the refused one asks from later").isAfter(requireNonNull(first.after()));
+        split.refuse(refused);
+        int changes = split.statuses(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, refused.requestId());
+        assertThat(split.snapshots(LIVE)).as("nothing asked for").hasSize(2);
+        assertThat(split.statuses(LIVE)).as("no status change").hasSize(changes);
+
+        split.advance(Duration.ofSeconds(6));
+        assertThat(split.snapshots(LIVE)).as("the retry after the backoff").hasSize(3);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("from where the refused one began")
+                .isEqualTo(refused.after());
+    }
+
+    /**
+     * The low priority session is still behind the payload of live's first recovery, which completed on the high
+     * priority marker, and discards that of an event recovery the API refused, which the machine still remembers:
+     * nothing is asked for, no gap opens and the producer stays up.
+     */
+    @Test
+    @Timeout(60)
+    void aLowPrioritySessionsDiscardOfARememberedEventRecoveryAsksForNothing() {
+        var split = splitFeed();
+        split.bothUp(1);
+        CompletableFuture<@Nullable Long> reply = split.recoverEvent(LIVE);
+        Outbox.Call event = split.calls.getLast();
+        split.refuse(event);
+        assertThat(reply).as("the caller hears the refusal").isCompletedWithValue(null);
+        int changes = split.statuses(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, event.requestId());
+
+        assertThat(split.snapshots(LIVE)).as("nothing asked for").hasSize(1);
+        assertThat(split.statuses(LIVE)).as("no status change").hasSize(changes);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        split.advance(Duration.ofSeconds(6));
+        assertThat(split.snapshots(LIVE)).as("nor later").hasSize(1);
     }
 
     @Test
