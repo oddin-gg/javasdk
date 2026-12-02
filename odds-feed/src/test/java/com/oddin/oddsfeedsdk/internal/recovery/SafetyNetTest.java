@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
@@ -604,6 +605,29 @@ class SafetyNetTest {
         feed.accept(feed.lastSnapshot(LIVE));
         assertThat(feed.resets).containsExactly(1);
         return feed;
+    }
+
+    /**
+     * A reset that replaced the session's queue, left unhandled at the close, needs nothing taken back for itself:
+     * the gaps of its lanes were opened from where the loss starts as the reset was made, and a session whose reset
+     * is under way takes no completion that could move its checkpoint on meanwhile. The point is no later than
+     * handling the reset makes it.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aReplacedResetLeftUnhandledAtTheCloseLeavesThePointNoLaterThanHandlingIt() {
+        Harness handled = resetUnderWay();
+        handled.machine.closing();
+        handled.resetDone();
+        Harness left = resetUnderWay();
+        left.machine.closing();
+        left.machine.unhandledAtClose(Map.of());
+
+        for (long producer : List.of(PRE, LIVE)) {
+            assertThat(left.timestampForRecovery(producer))
+                    .as("producer " + producer)
+                    .isBeforeOrEqualTo(requireNonNull(handled.timestampForRecovery(producer)));
+        }
     }
 
     @Test
