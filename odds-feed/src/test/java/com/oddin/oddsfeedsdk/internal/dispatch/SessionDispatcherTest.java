@@ -101,6 +101,9 @@ class SessionDispatcherTest {
     private final OddsFeedSession session = new OddsFeedSession() {};
     private FeedClock clock = FeedClock.system();
     private long tag;
+    /** The epoch of the channel the next delivery comes from. */
+    private long epoch;
+
     private Instant lastReceived = Instant.EPOCH;
 
     SessionDispatcherTest() {
@@ -215,6 +218,35 @@ class SessionDispatcherTest {
                 .as("alives and snapshot completes reach no callback")
                 .hasSize(2);
         assertThat(transport.acked).hasSize(4);
+    }
+
+    @Test
+    void everyFactCarriesTheEpochOfTheQueueItsDeliveryCameFrom() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        epoch = 3;
+        handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+        handle(dispatcher, FeedMessages.alive(2, false));
+        // a delivery of the channel that replaced it, and then one the old channel had in flight
+        epoch = 4;
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        handle(dispatcher, FeedMessages.snapshotComplete(2, 712));
+        epoch = 3;
+        handle(dispatcher, FeedMessages.alive(2, true));
+        // a disabled producer's snapshot complete is still a snapshot complete of its queue
+        world.producers.setProducerState(2, false);
+        epoch = 5;
+        handle(dispatcher, FeedMessages.snapshotComplete(2, 713));
+
+        assertThat(facts.facts)
+                .containsExactly(
+                        "processed 2 1777832981632 request=2049987833",
+                        "alive 2 1777832981632 subscribed=false",
+                        "processed 2 1777832981632 request=0",
+                        "snapshotComplete 2 712",
+                        "alive 2 1777832981632 subscribed=true",
+                        "recoveryDiscarded 2 713",
+                        "snapshotComplete 2 713");
+        assertThat(facts.epochs).containsExactly(3L, 3L, 4L, 4L, 3L, 5L);
     }
 
     @Test
@@ -1436,7 +1468,7 @@ class SessionDispatcherTest {
                 body.length,
                 routingKey,
                 ++tag,
-                0,
+                epoch,
                 receivedAt,
                 receivedAt.toEpochMilli(),
                 receivedAt.minusMillis(500));
@@ -1572,28 +1604,33 @@ class SessionDispatcherTest {
         final List<Stamp> taken = new CopyOnWriteArrayList<>();
         /** The stamp each fact's checkpoint is taken from, in the order of the facts. */
         final List<Long> marks = new CopyOnWriteArrayList<>();
+        /** The queue epoch each message, alive and snapshot complete came with, in the order of the facts. */
+        final List<Long> epochs = new CopyOnWriteArrayList<>();
         /** Runs as a fact is posted, before it is recorded. */
         volatile Runnable beforePost = () -> {};
 
         @Override
-        public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
+        public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
             beforePost.run();
             marks.add(markAt);
+            epochs.add(epoch);
             facts.add("processed " + producerId + " " + generatedAt + " request=" + requestId);
             this.taken.add(taken);
         }
 
         @Override
-        public void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
+        public void alive(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
             beforePost.run();
             marks.add(markAt);
+            epochs.add(epoch);
             facts.add("alive " + producerId + " " + generatedAt + " subscribed=" + subscribed);
             this.taken.add(taken);
         }
 
         @Override
-        public void snapshotComplete(long producerId, long requestId) {
+        public void snapshotComplete(long producerId, long requestId, long epoch) {
             beforePost.run();
+            epochs.add(epoch);
             facts.add("snapshotComplete " + producerId + " " + requestId);
         }
 
@@ -1604,12 +1641,12 @@ class SessionDispatcherTest {
         }
 
         @Override
-        public void channelLost() {
+        public void channelLost(long epoch) {
             facts.add("channelLost");
         }
 
         @Override
-        public void channelReopened() {
+        public void channelReopened(long epoch) {
             facts.add("channelReopened");
         }
 

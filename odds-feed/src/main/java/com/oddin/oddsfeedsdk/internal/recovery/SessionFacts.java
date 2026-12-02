@@ -17,25 +17,49 @@ public interface SessionFacts {
      *     producer's now at receipt when the message is stamped ahead of it
      * @param taken when the dispatcher took it from the session's queue, both readings of the SDK's
      *     clock, so its age includes the broker's backlog and the session's own
+     * @param epoch the epoch of the queue it came from, its delivery's: one of a queue lost or
+     *     replaced since still moves the checkpoint, but says nothing of how late the session is now
      * @param requestId the request id it carries, which makes it a recovery's snapshot message; 0
      *     for a live message, which carries none
      */
-    void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId);
+    void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId);
+
+    /**
+     * Of no queue the dispatcher names, as the facts were before they carried their queue's epoch:
+     * taken for the session's current queue, whichever it is.
+     */
+    default void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
+        processed(producerId, generatedAt, markAt, taken, RecoveryMachine.NEWEST_QUEUE, requestId);
+    }
 
     /** A message whose stamp is not ahead of the producer's now: its own stamp is its mark. */
     default void processed(long producerId, long generatedAt, Stamp taken, long requestId) {
         processed(producerId, generatedAt, generatedAt, taken, requestId);
     }
 
-    /** The session has finished an alive from its own queue; {@code markAt} is as for {@link #processed}. */
-    void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed);
+    /**
+     * The session has finished an alive from its own queue; {@code markAt} and {@code epoch} are as
+     * for {@link #processed}.
+     */
+    void alive(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed);
+
+    /** Of no queue the dispatcher names: as for {@link #processed}. */
+    default void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
+        alive(producerId, generatedAt, markAt, taken, RecoveryMachine.NEWEST_QUEUE, subscribed);
+    }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
     default void alive(long producerId, long generatedAt, Stamp taken, boolean subscribed) {
         alive(producerId, generatedAt, generatedAt, taken, subscribed);
     }
 
-    void snapshotComplete(long producerId, long requestId);
+    /** The session has taken a snapshot complete from the queue of {@code epoch}. */
+    void snapshotComplete(long producerId, long requestId, long epoch);
+
+    /** Of no queue the dispatcher names: as for {@link #processed}. */
+    default void snapshotComplete(long producerId, long requestId) {
+        snapshotComplete(producerId, requestId, RecoveryMachine.NEWEST_QUEUE);
+    }
 
     /**
      * The session discarded a message of a recovery, or its snapshot complete, because the client has
@@ -51,16 +75,31 @@ public interface SessionFacts {
      * new channel consumes: a message of the new channel handled first would move the session's
      * checkpoint past what the old queue dropped. A reconnect is reported by the connection, and the
      * safety net's own resets need no telling.
+     *
+     * @param epoch the epoch of the queue lost: a delivery of it, or of an earlier one, handled after
+     *     this is of a queue that is gone
      */
-    void channelLost();
+    void channelLost(long epoch);
+
+    /** Of no queue the transport names: the loss changes no epoch the actor knows. */
+    default void channelLost() {
+        channelLost(0);
+    }
 
     /**
-     * A new channel replaced the one {@link #channelLost} told of, its queue bound: until this is
-     * posted nothing is asked for the session's producers, since what the feed sent would reach no
-     * queue. Post it for every loss posted, when the transport says so: {@code
-     * ChannelEvents.reopened()}.
+     * A channel's queue is bound: the session's first, a reconnect's, or one that replaced the one
+     * {@link #channelLost} told of. After a loss, nothing is asked for the session's producers until
+     * this is posted, since what the feed sent would reach no queue. Post it when the transport says
+     * so: {@code ChannelEvents.reopened(long)}.
+     *
+     * @param epoch the epoch of the queue bound: a delivery of a later one is of its replacement
      */
-    void channelReopened();
+    void channelReopened(long epoch);
+
+    /** Of no queue the transport names: the bind changes no epoch the actor knows. */
+    default void channelReopened() {
+        channelReopened(0);
+    }
 
     /** The session has closed. */
     void closed();

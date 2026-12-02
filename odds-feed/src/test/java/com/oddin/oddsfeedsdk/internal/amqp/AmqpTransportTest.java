@@ -1379,6 +1379,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
 
         // the broker cancels the consumer: its queue is gone
@@ -1411,6 +1412,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         feed().removeExchange(FakeFeed.EXCHANGE);
         try {
@@ -1437,6 +1439,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         feed().removeExchange(FakeFeed.EXCHANGE);
         try {
@@ -1465,6 +1468,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         // the claim held, so the transport's own reopen leaves the loss to the reset
         assertThat(session.startReopen()).isTrue();
@@ -1486,6 +1490,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         assertThat(session.startReopen()).isTrue();
         feed().deleteClientQueues();
@@ -1516,6 +1521,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         var reopen = new ReopenFirst(session, told);
         // the callback saw its channel taken, and a reopen runs before it tells the loss
@@ -1535,6 +1541,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         var reopen = new ReopenFirst(session, told);
         // the client has marked the channel closed, and a reopen runs before the callback even starts
@@ -1554,6 +1561,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         var once = new AtomicBoolean();
         // the callback saw its channel taken, and the caller's reset replaces it before it tells
@@ -1582,6 +1590,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         long before = session.epoch();
         // the claim held, so the channel stays as the broker leaves it
         assertThat(session.startReopen()).isTrue();
@@ -1612,6 +1621,7 @@ class AmqpTransportTest {
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
         var closedFirst = new AtomicBoolean();
         // the callback found its channel current, and the transport closes the channel before it tells
         session.beforeTellingLost = () -> {
@@ -1635,19 +1645,24 @@ class AmqpTransportTest {
     }
 
     @Test
-    void aLostConnectionAndAResetAreNotToldAsALostChannel() throws Exception {
+    void aLostConnectionAndAResetAreNotToldAsALostChannelAndTheReconnectTellsItsNewChannel() throws Exception {
         AmqpTransport transport = transport(settings(10, 1 << 20), false);
         var told = new ToldChannel();
         var session = (SessionChannel) transport.addSession(allKeys(), told);
         told.session = session;
         transport.open();
+        told.toldTheFirstChannel();
 
-        // the caller's own doing, and the connection's event
+        // the caller's own doing: the caller knows the new epoch from the transport
         session.reset();
+        assertThat(told.events).isEmpty();
+        // the connection's event: no loss told, but the session hears the new queue's epoch
+        long beforeTheReconnect = session.epoch();
         feed().closeConnections();
         events.await(e -> e.equals("up") && events.count("up") == 2, WAIT);
+        assertThat(session.epoch()).isGreaterThan(beforeTheReconnect);
         assertThat(deliveredAfterPublishing(session).epoch()).isEqualTo(session.epoch());
-        assertThat(told.events).isEmpty();
+        assertThat(told.events).containsExactly("reopened in " + session.epoch() + ", open");
     }
 
     @Test
@@ -1655,7 +1670,7 @@ class AmqpTransportTest {
         AmqpTransport transport = transport(settings(10, 1 << 20), false);
         var session = (SessionChannel) transport.addSession(allKeys(), new ChannelEvents() {
             @Override
-            public void lost() {
+            public void lost(long epoch) {
                 throw new IllegalStateException("the listener failed");
             }
         });
@@ -1731,7 +1746,7 @@ class AmqpTransportTest {
         AmqpTransport transport = transport(settings(10, 1 << 20), false);
         var session = (SessionChannel) transport.addSession(allKeys(), new ChannelEvents() {
             @Override
-            public void reopened() {
+            public void reopened(long epoch) {
                 throw new IllegalStateException("the listener failed");
             }
         });
@@ -2128,20 +2143,35 @@ class AmqpTransportTest {
         }
     }
 
-    /** What a session was told of its channel, with the epoch and state it had then. */
+    /**
+     * What a session was told of its channel: the epoch told, which a told loss checks against the epoch the
+     * channel had then, and whether the new channel was open.
+     */
     private static final class ToldChannel implements ChannelEvents {
         final List<String> events = new CopyOnWriteArrayList<>();
         volatile @Nullable SessionChannel session;
 
         @Override
-        public void lost() {
-            events.add("lost in " + requireNonNull(session).epoch());
+        public void lost(long epoch) {
+            long now = requireNonNull(session).epoch();
+            events.add("lost in " + epoch + (epoch == now ? "" : ", the channel in " + now));
         }
 
         @Override
-        public void reopened() {
+        public void reopened(long epoch) {
             SessionChannel channel = requireNonNull(session);
-            events.add("reopened in " + channel.epoch() + (channel.isOpen() ? ", open" : ", not open"));
+            events.add("reopened in "
+                    + epoch
+                    + (epoch == channel.epoch() ? "" : ", the channel in " + channel.epoch())
+                    + (channel.isOpen() ? ", open" : ", not open"));
+        }
+
+        /** The first connect's channel was told, as every connect's is; set aside, for what the test does next. */
+        void toldTheFirstChannel() {
+            assertThat(events)
+                    .as("the first connect's channel")
+                    .containsExactly("reopened in " + requireNonNull(session).epoch() + ", open");
+            events.clear();
         }
 
         /** Waits until {@code count} events were told, for up to the test's wait. */
