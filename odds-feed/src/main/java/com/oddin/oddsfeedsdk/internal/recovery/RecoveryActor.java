@@ -45,11 +45,13 @@ import org.slf4j.LoggerFactory;
  * consumer thread posts only a lost channel, without blocking; the dispatchers post the rest.
  *
  * <p>Three queues. The essential facts - sessions opening and closing, the start, the connection,
- * the alives, snapshot completes, lost and reopened channels, the API's answers and finished resets - are never
- * dropped, since losing one would leave the state wrong for good: an unsubscribed alive is the only
- * word of a gap. They keep their order. That queue has no capacity of its own: what fills it is
+ * the alives, snapshot completes, lost and reopened channels, the API's answers and finished resets, and the
+ * client's enabling and disabling of a producer - are never dropped, since losing one would leave the state wrong
+ * for good: an unsubscribed alive is the only word of a gap, and a disable the only word of what the dispatchers
+ * drop until the enable. They keep their order. That queue has no capacity of its own: what fills it is
  * bounded by what the feed does and what the producers send of their own pace, its sessions, its
- * connections, its own requests and resets, an alive per producer every few seconds. The event
+ * connections, its own requests and resets, an alive per producer every few seconds, and by the client's own
+ * calls. The event
  * recovery requests are bounded, and one with no room is dropped, counted, and answered as not
  * accepted. The samples - the messages and alives a session finished, many and each worth little -
  * are bounded the same way. The actor takes the essential facts first, then the requests, then the
@@ -342,6 +344,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         this.machine = new RecoveryMachine(
                 producers, settings, new Work(), new Guarded(events), clock, counters, statuses, random);
         this.thread = Thread.ofPlatform().daemon().name("oddsfeed-recovery").unstarted(this::run);
+        // last, once the actor is whole: the client's thread posts each change, in the order it was made
+        producers.listen((producerId, enabled) -> postEssential(new Fact.StateChanged(producerId, enabled)));
     }
 
     /**
@@ -908,6 +912,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     machine.resetDone(session, number, replaced);
                 case Fact.RecoverEvent(var producer, var event, var stateful, var reply) ->
                     machine.recoverEvent(producer, event, stateful, reply);
+                case Fact.StateChanged(var producer, var enabled) -> {
+                    if (enabled) {
+                        machine.producerEnabled(producer);
+                    } else {
+                        machine.producerDisabled(producer);
+                    }
+                }
                 case Fact.Tick() -> machine.tick();
                 case Fact.Closing() -> machine.closing();
             }
@@ -1346,6 +1357,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
         record RecoverEvent(long producerId, URN eventId, boolean stateful, CompletableFuture<@Nullable Long> reply)
                 implements Fact {}
+
+        /** The client enabled the producer, or disabled it. */
+        record StateChanged(long producerId, boolean enabled) implements Fact {}
 
         record Tick() implements Fact {}
 

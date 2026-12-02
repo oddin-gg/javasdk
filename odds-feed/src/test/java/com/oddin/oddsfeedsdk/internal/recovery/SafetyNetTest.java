@@ -894,10 +894,15 @@ class SafetyNetTest {
         feed.accept(live);
         assertThat(feed.resets).as("the late answer finds no reset to make").isEmpty();
 
-        // enabled again, the net works on the session as before
+        // enabled again, the net works on the session as before, once what live dropped while disabled is recovered
         feed.producers.setProducerState(LIVE, true);
         feed.complete(pre, 1);
         feed.complete(live, 1);
+        Outbox.Call.Snapshot disabledPeriod = feed.lastSnapshot(LIVE);
+        assertThat(disabledPeriod.requestId())
+                .as("asked for after the one in flight")
+                .isNotEqualTo(live.requestId());
+        feed.complete(disabledPeriod, 1);
         int after = feed.calls.size();
         stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > after);
         assertThat(feed.calls).as("a recovery for each producer again").hasSize(after + 2);
@@ -2367,7 +2372,7 @@ class SafetyNetTest {
     }
 
     @Test
-    void aProducerEnabledWhileASessionThatReceivesItIsBeingResetIsDownForTheReset() {
+    void aProducerEnabledWhileASessionThatReceivesItIsBeingResetIsDownUntilTheRecoveryAfterTheReset() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         // disabled just before the net acts, so no alive of it has been missed for long when it is enabled again
@@ -2385,7 +2390,7 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("enabled while the session's queue is being replaced")
                 .isTrue();
-        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SAFETY_NET_RESET);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         feed.resetDone();
         feed.alive(LIVE);
         assertThat(feed.producers.isProducerDown(LIVE))
@@ -2739,21 +2744,28 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("its recovery of the reset's gap runs, and it is not up for it")
                 .isTrue();
-        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SAFETY_NET_RESET);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
         feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
     }
 
     @Test
-    void aProducerEnabledAfterAnOrdinaryGapItWasDisabledThroughStaysUpAsBefore() {
+    void aProducerEnabledAfterAnOrdinaryGapItWasDisabledThroughIsDownForTheEnableUntilOneRecoveryCompletes() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         feed.producers.setProducerState(LIVE, false);
         // session 1's channel is lost and comes back while live is disabled: a gap that put it down for no one
         feed.machine.channelLost(1);
         feed.machine.channelReopened(1);
+        int before = feed.snapshots(LIVE).size();
         feed.producers.setProducerState(LIVE, true);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(feed.snapshots(LIVE))
+                .as("one recovery for the loss and the disabled time")
+                .hasSize(before + 1);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
     }
 
@@ -2890,7 +2902,10 @@ class SafetyNetTest {
         feed.producers.setProducerState(LIVE, true);
         feed.machine.tick();
         feed.complete(feed.lastSnapshot(PRE), 1);
-        assertThat(feed.calls).as("prematch asked for, live not").hasSize(before + 1);
+        assertThat(feed.calls)
+                .as("prematch asked for, and live for what it dropped while disabled")
+                .hasSize(before + 2);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
 
         // past the backoff and with no message of live, a stale one starts a window of its own
         int asked = feed.calls.size();
@@ -2919,7 +2934,6 @@ class SafetyNetTest {
         feed.accept(feed.lastSnapshot(PRE));
         feed.resetDone();
 
-        feed.producers.setProducerState(LIVE, true);
         var downAtRequest = new ArrayList<Boolean>();
         var causeAtRequest = new ArrayList<StatusCause>();
         feed.onRequest = call -> {
@@ -2928,10 +2942,11 @@ class SafetyNetTest {
                 causeAtRequest.add(requireNonNull(feed.lastStatus(LIVE)).cause());
             }
         };
-        // its alive comes before any tick, and the recovery of the reset's gap goes out with it
+        feed.producers.setProducerState(LIVE, true);
+        // its alive comes before any tick: the recovery of the reset's gap goes out with the enable, or with it
         feed.alive(LIVE);
         assertThat(downAtRequest).as("down when its recovery goes out").containsExactly(true);
-        assertThat(causeAtRequest).containsExactly(StatusCause.SAFETY_NET_RESET);
+        assertThat(causeAtRequest).containsExactly(StatusCause.ENABLED_AGAIN);
         feed.onRequest = call -> {};
         feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE))
@@ -2940,7 +2955,7 @@ class SafetyNetTest {
     }
 
     @Test
-    void aProducerEnabledAfterTheSessionThatWasResetHasClosedIsNotDownForAnotherSessionsOrdinaryGap() {
+    void aProducerEnabledAfterTheSessionThatWasResetHasClosedIsNotDownForTheResetForAnotherSessionsOrdinaryGap() {
         Harness feed = new Harness();
         feed.open(1, MessageInterest.ALL);
         feed.open(2, MessageInterest.LIVE_ONLY);
@@ -2959,13 +2974,17 @@ class SafetyNetTest {
 
         feed.producers.setProducerState(LIVE, true);
         feed.advance(Duration.ofSeconds(1));
-        assertThat(feed.producers.isProducerDown(LIVE))
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        feed.complete(feed.lastSnapshot(LIVE), 2);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
                 .as("the reset's gap went with its session, and this one is no gap of a reset")
-                .isFalse();
+                .doesNotContain(StatusCause.SAFETY_NET_RESET);
     }
 
     @Test
-    void aProducerEnabledAfterAResetTheTransportCouldNotTakeIsNotDownForIt() {
+    void aProducerEnabledAfterAResetTheTransportCouldNotTakeIsDownForTheEnableNotForTheReset() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         stale(feed, 1, OLD, Duration.ofSeconds(55), () -> false);
@@ -2977,13 +2996,18 @@ class SafetyNetTest {
 
         feed.producers.setProducerState(LIVE, true);
         feed.advance(Duration.ofSeconds(1));
-        assertThat(feed.producers.isProducerDown(LIVE))
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
                 .as("nothing was dropped, so the producer is not down for a reset")
-                .isFalse();
+                .doesNotContain(StatusCause.SAFETY_NET_RESET);
     }
 
     @Test
-    void aProducerEnabledAgainAfterItsRecoveryOfTheResetsGapCompletedStaysUpAndALaterOrdinaryGapIsNoResets() {
+    void
+            aProducerEnabledAgainAfterItsRecoveryOfTheResetsGapCompletedIsNotDownForTheResetAndALaterOrdinaryGapIsNoResets() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         stale(feed, 1, OLD, Duration.ofSeconds(55), () -> false);
@@ -2997,13 +3021,17 @@ class SafetyNetTest {
         feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
 
+        int told = feed.statuses(LIVE).size();
         feed.producers.setProducerState(LIVE, false);
         feed.advance(Duration.ofSeconds(1));
         feed.producers.setProducerState(LIVE, true);
         feed.advance(Duration.ofSeconds(1));
-        assertThat(feed.producers.isProducerDown(LIVE))
-                .as("no gap of a reset is open any more")
-                .isFalse();
+        assertThat(feed.statuses(LIVE).subList(told, feed.statuses(LIVE).size()))
+                .extracting(ProducerStatusChange::cause)
+                .as("no gap of a reset is open any more: down for the enable only")
+                .containsExactly(StatusCause.ENABLED_AGAIN);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
 
         feed.machine.channelLost(1);
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CHANNEL_LOST);
@@ -3523,14 +3551,18 @@ class SafetyNetTest {
                 .isTrue();
 
         feed.producers.setProducerState(LIVE, true);
-        // its first alive since it was enabled: the tick brings it up after that
         feed.alive(LIVE);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         int told = feed.statuses(LIVE).size();
         int toldPublic = feed.publicStatuses.stream()
                 .filter(change -> change.producerId() == LIVE)
                 .toList()
                 .size();
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("what it dropped while disabled is being recovered")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("nothing is missing and nothing is under way")
                 .isFalse();
@@ -3564,11 +3596,18 @@ class SafetyNetTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CHANNEL_LOST);
 
         feed.producers.setProducerState(LIVE, true);
-        // its first alive since it was enabled: the tick brings it up after that
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("until what it dropped is recovered")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+        assertThat(feed.snapshots(LIVE))
+                .as("one more, for what it dropped while disabled")
+                .hasSize(3);
     }
 
     @Test
@@ -3587,12 +3626,18 @@ class SafetyNetTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.CONNECTION_LOST);
 
         feed.producers.setProducerState(LIVE, true);
-        // its first alive since it was enabled: the tick brings it up after that
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("until what it dropped is recovered")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
-        assertThat(feed.snapshots(LIVE)).as("no recovery of its own was needed").hasSize(2);
+        assertThat(feed.snapshots(LIVE))
+                .as("one more, for what it dropped while disabled")
+                .hasSize(3);
     }
 
     @Test
@@ -3610,12 +3655,18 @@ class SafetyNetTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SESSION_OPENED);
 
         feed.producers.setProducerState(LIVE, true);
-        // its first alive since it was enabled: the tick brings it up after that
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("until what it dropped is recovered")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(LIVE), 1, 2);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
-        assertThat(feed.snapshots(LIVE)).as("no recovery of its own was needed").hasSize(2);
+        assertThat(feed.snapshots(LIVE))
+                .as("one more, for what it dropped while disabled")
+                .hasSize(3);
     }
 
     // ---- the tick brings an enabled producer up only after an alive since the client enabled it
@@ -3640,23 +3691,25 @@ class SafetyNetTest {
     }
 
     @Test
-    void aProducerEnabledAgainIsUpAtTheTickAfterItsFirstAliveSinceAndNotBefore() {
+    void aProducerEnabledAgainIsUpOnceTheRecoveryOfWhatItDroppedCompletesAndNotBefore() {
         Harness feed = liveDisabledWhileItsRecoveryOfALostChannelCompletes();
         feed.producers.setProducerState(LIVE, true);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         int told = feed.statuses(LIVE).size();
         for (int second = 0; second < 5; second++) {
             feed.advance(Duration.ofSeconds(1));
         }
         assertThat(feed.producers.isProducerDown(LIVE))
-                .as("no alive since it was enabled: nothing is known of it")
+                .as("its recovery has not completed")
                 .isTrue();
         assertThat(feed.statuses(LIVE)).hasSize(told);
 
         feed.alive(LIVE);
-        assertThat(feed.producers.isProducerDown(LIVE))
-                .as("the alive alone tells nothing: the tick does")
-                .isTrue();
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("an alive tells nothing of what was dropped")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         var up = requireNonNull(feed.lastStatus(LIVE));
         assertThat(up.cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
@@ -3679,6 +3732,10 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
         feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("down for the enable until the recovery of what it dropped completes")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
     }
 
@@ -3709,7 +3766,9 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(PRE))
                 .as("down at its next alive")
                 .isTrue();
-        assertThat(feed.statuses(PRE)).as("never told up").hasSize(told);
+        assertThat(feed.statuses(PRE).subList(told, feed.statuses(PRE).size()))
+                .as("never told up")
+                .noneMatch(change -> !change.down());
     }
 
     @Test
@@ -3735,6 +3794,8 @@ class SafetyNetTest {
         feed.alive(LIVE);
         assertThat(feed.statuses(LIVE)).as("the alive alone tells nothing").hasSize(told);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.statuses(LIVE)).as("nor the tick after it").hasSize(told);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(feed.statuses(LIVE)).hasSize(told + 1);
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
@@ -3874,6 +3935,11 @@ class SafetyNetTest {
     }
 
     private void assertLiveComesUp(Harness feed, StatusCause because) {
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        // what it dropped while disabled is asked for once an alive says it is there, and completes
+        feed.runWithAlives(Duration.ofSeconds(10));
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         feed.runWithAlives(Duration.ofMinutes(15));
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("nothing is missing and nothing keeps it down")
@@ -3911,6 +3977,10 @@ class SafetyNetTest {
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
         assertThat(feed.machine.inFlightRecovery(LIVE)).as("asked for again").isNotZero();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("the recovery asked at the enable does not cover the gap the alive opened after it")
+                .isTrue();
         feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
     }
@@ -4061,16 +4131,22 @@ class SafetyNetTest {
                 .isTrue();
 
         feed.producers.setProducerState(PRE, true);
-        // its first alive since it was enabled: the tick brings it up after that
         feed.alive(PRE);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(PRE))
+                .as("until what it dropped is recovered")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(PRE), 1);
         assertThat(feed.producers.isProducerDown(PRE)).isFalse();
         var up = requireNonNull(feed.lastStatus(PRE));
         assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
         for (int second = 0; second < 3; second++) {
             feed.advance(Duration.ofSeconds(1));
         }
-        assertThat(feed.statuses(PRE)).as("reported once").hasSize(1);
+        assertThat(feed.statuses(PRE))
+                .extracting(ProducerStatusChange::cause)
+                .as("up reported once")
+                .containsExactly(StatusCause.ENABLED_AGAIN, StatusCause.FIRST_RECOVERY_COMPLETED);
     }
 
     @Test
@@ -4086,7 +4162,7 @@ class SafetyNetTest {
         feed.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
         feed.producers.setProducerState(LIVE, true);
         feed.advance(Duration.ofSeconds(1));
-        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         Outbox.Call.Snapshot again = feed.lastSnapshot(LIVE);
         assertThat(again.requestId()).isNotEqualTo(recovered.requestId());
 
@@ -4098,12 +4174,17 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
 
         feed.producers.setProducerState(LIVE, true);
-        // its first alive since it was enabled: the tick brings it up after that
         feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("until what it dropped is recovered")
+                .isTrue();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
-        assertThat(feed.snapshots(LIVE)).as("no further recovery was needed").hasSize(2);
+        assertThat(feed.snapshots(LIVE))
+                .as("one more, for what it dropped while disabled again")
+                .hasSize(3);
     }
 
     @Test
@@ -4226,7 +4307,7 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("down for the reset's gap, which its recovery has yet to repeat")
                 .isTrue();
-        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SAFETY_NET_RESET);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
     }
 
     /** The net's resets, each one taken and finished, until session 1 lags: the seconds of each from {@code start}. */

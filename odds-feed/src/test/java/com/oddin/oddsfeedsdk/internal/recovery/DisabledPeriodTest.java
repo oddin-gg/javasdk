@@ -1,0 +1,395 @@
+package com.oddin.oddsfeedsdk.internal.recovery;
+
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.LIVE;
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.oddin.oddsfeedsdk.mq.entities.ProducerStatusReason;
+import java.time.Duration;
+import java.time.Instant;
+import org.junit.jupiter.api.Test;
+
+/**
+ * What a producer missed while the client had it disabled: at the disable each session remembers where it had got
+ * to, its disabled start, and at the enable each gets a gap from there, the producer is down for it with the cause
+ * {@link StatusCause#ENABLED_AGAIN}, and a recovery from the earliest is asked for through the usual path. The
+ * dispatchers drop the producer's messages meanwhile and tell the machine nothing of a live one, so the tests here
+ * tell it nothing either.
+ */
+class DisabledPeriodTest {
+
+    private final Harness feed = new Harness();
+
+    /** One session, both producers up, and a live message of the live producer taken two seconds later. */
+    private long upWithACheckpoint() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.clock.advance(Duration.ofSeconds(2));
+        feed.live(1, LIVE, Duration.ZERO);
+        return feed.machine.checkpoint(1, LIVE);
+    }
+
+    @Test
+    void aShortDisableIsRecoveredFromTheCheckpointAtTheDisableAndTheProducerIsDownUntilThatCompletes() {
+        long atDisable = upWithACheckpoint();
+        int before = feed.snapshots(LIVE).size();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(3));
+        assertThat(feed.snapshots(LIVE)).as("nothing asked while disabled").hasSize(before);
+
+        feed.producers.setProducerState(LIVE, true);
+        assertThat(feed.snapshots(LIVE)).as("asked for at the enable").hasSize(before + 1);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
+        assertThat(recovery.after())
+                .as("from the checkpoint at the disable")
+                .isEqualTo(Instant.ofEpochMilli(atDisable));
+        ProducerStatusChange down = requireNonNull(feed.lastStatus(LIVE));
+        assertThat(down.down()).isTrue();
+        assertThat(down.cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(down.reason()).isEqualTo(ProducerStatusReason.OTHER);
+        assertThat(down.cause().toPublic().name()).isEqualTo("ENABLED_AGAIN");
+
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("until the recovery completes")
+                .isTrue();
+        assertThat(feed.snapshots(LIVE)).as("one recovery").hasSize(before + 1);
+        feed.complete(recovery, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+        assertThat(feed.producers.isProducerDown(PRE))
+                .as("the other producer is not touched")
+                .isFalse();
+    }
+
+    @Test
+    void aDisableLongerThanTheInactivityLimitIsRecoveredFromTheCheckpointAtTheDisableNotFromTheLastAlive() {
+        long atDisable = upWithACheckpoint();
+        long lastAlive = Harness.START.toEpochMilli();
+        assertThat(atDisable).as("the checkpoint is later than the last alive").isGreaterThan(lastAlive);
+        int before = feed.snapshots(LIVE).size();
+        feed.producers.setProducerState(LIVE, false);
+        for (int second = 1; second <= 60; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+                // the alive channel still hears the producer; the machine ignores it while it is disabled
+                feed.alive(LIVE);
+            }
+            feed.machine.tick();
+        }
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .as("not down for no alive: the producer was disabled, not silent")
+                .doesNotContain(StatusCause.ALIVE_INTERVAL_VIOLATION)
+                .last()
+                .isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(feed.snapshots(LIVE))
+                .as("not before an alive says the producer is there")
+                .hasSize(before);
+
+        feed.alive(LIVE);
+        assertThat(feed.snapshots(LIVE)).hasSize(before + 1);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
+        assertThat(recovery.after())
+                .as("from the checkpoint at the disable, not from the last alive")
+                .isEqualTo(Instant.ofEpochMilli(atDisable));
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        feed.complete(recovery, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aDisableLongerThanTheStatefulRecoveryWindowIsClampedToTheWindowAsAnyGapThatOld() {
+        var hourWindow = new Harness(Harness.settings(), false, 60);
+        hourWindow.open(1, MessageInterest.ALL);
+        hourWindow.start();
+        hourWindow.bothUp(1);
+        hourWindow.clock.advance(Duration.ofSeconds(2));
+        hourWindow.live(1, LIVE, Duration.ZERO);
+        long atDisable = hourWindow.machine.checkpoint(1, LIVE);
+        hourWindow.producers.setProducerState(LIVE, false);
+        hourWindow.advance(Duration.ofHours(2));
+
+        hourWindow.producers.setProducerState(LIVE, true);
+        assertThat(hourWindow.machine.gapFrom(1, LIVE))
+                .as("the gap starts where the session had got to")
+                .isEqualTo(atDisable);
+        hourWindow.alive(LIVE);
+        assertThat(hourWindow.lastSnapshot(LIVE).after())
+                .as("from the window's start, as the clamp asks for any gap older than the window")
+                .isEqualTo(hourWindow.clock.instant().minus(Duration.ofHours(1)));
+        assertThat(requireNonNull(hourWindow.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+    }
+
+    @Test
+    void aDisableAndAnEnableWithNoTickNorMessageBetweenAskForOneRecoveryAnyway() {
+        long atDisable = upWithACheckpoint();
+        int before = feed.snapshots(LIVE).size();
+        feed.producers.setProducerState(LIVE, false);
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(feed.snapshots(LIVE)).as("one, and only one").hasSize(before + 1);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+    }
+
+    @Test
+    void anEnableWhileARecoveryWhoseMessagesWereNotDroppedIsInFlightKeepsTheProducerDownUntilOneAfterTheGapCompletes() {
+        long atDisable = upWithACheckpoint();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        feed.accept(inFlight);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("the new gap joins it")
+                .isEqualTo(inFlight.requestId());
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        // its snapshot and marker came after the enable, so the session got them
+        feed.machine.snapshotComplete(1, LIVE, inFlight.requestId());
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("asked for before the disable, it does not cover what was dropped since")
+                .isTrue();
+        Outbox.Call.Snapshot after = feed.lastSnapshot(LIVE);
+        assertThat(after.requestId()).isNotEqualTo(inFlight.requestId());
+        assertThat(after.after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+
+        feed.complete(after, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void anEnableWhileARecoveryWhoseMessagesOneSessionDroppedIsInFlightAsksOnceForBothGaps() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.clock.advance(Duration.ofSeconds(2));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.live(2, LIVE, Duration.ZERO);
+        feed.machine.connectionDown();
+        feed.machine.connectionUp();
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        feed.accept(inFlight);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, false);
+        // session 2's dispatcher dropped its messages; session 1 had taken them before the disable
+        feed.machine.recoveryDiscarded(2, LIVE, inFlight.requestId());
+        feed.producers.setProducerState(LIVE, true);
+
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("session 1 is still awaited")
+                .isEqualTo(inFlight.requestId());
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        int before = feed.snapshots(LIVE).size();
+        feed.machine.snapshotComplete(1, LIVE, inFlight.requestId());
+
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.snapshots(LIVE)).as("one more, for both gaps").hasSize(before + 1);
+        Outbox.Call.Snapshot after = feed.lastSnapshot(LIVE);
+        assertThat(after.after())
+                .as("from where the dropped recovery began, the earlier of the two")
+                .isEqualTo(inFlight.after());
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause())
+                .as("the cause stays")
+                .isEqualTo(StatusCause.ENABLED_AGAIN);
+        feed.complete(after, 1, 2);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void eachSessionGetsAGapFromItsOwnDisabledStartAndTheRecoveryAsksFromTheEarliest() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.clock.advance(Duration.ofSeconds(2));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.clock.advance(Duration.ofSeconds(3));
+        feed.live(2, LIVE, Duration.ZERO);
+        long first = feed.machine.checkpoint(1, LIVE);
+        long second = feed.machine.checkpoint(2, LIVE);
+        assertThat(second).isGreaterThan(first);
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+
+        assertThat(feed.machine.gapFrom(1, LIVE)).isEqualTo(first);
+        assertThat(feed.machine.gapFrom(2, LIVE)).isEqualTo(second);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(first));
+    }
+
+    @Test
+    void aFeedClosedWhileAProducerIsDisabledPublishesAResumePointAtOrBeforeTheDisabledStartAndARestartRecoversFromIt() {
+        long atDisable = upWithACheckpoint();
+        // the actor publishes the points after every fact
+        feed.timestampForRecovery(LIVE);
+        feed.producers.setProducerState(LIVE, false);
+        feed.timestampForRecovery(LIVE);
+        // a message the dispatcher took before the disable, told after it: it moves the checkpoint, not the point
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, LIVE, Duration.ZERO);
+        assertThat(feed.machine.checkpoint(1, LIVE)).isGreaterThan(atDisable);
+        assertThat(feed.timestampForRecovery(LIVE)).isEqualTo(Instant.ofEpochMilli(atDisable));
+        feed.advance(Duration.ofSeconds(5));
+        feed.timestampForRecovery(LIVE);
+        feed.machine.closing();
+        feed.close(1);
+        Instant point = requireNonNull(feed.timestampForRecovery(LIVE));
+        assertThat(point).isBeforeOrEqualTo(Instant.ofEpochMilli(atDisable));
+
+        var restart = new Harness();
+        restart.clock.advance(Duration.ofSeconds(30));
+        restart.producers.setProducerRecoveryFromTimestamp(LIVE, point.toEpochMilli());
+        restart.open(1, MessageInterest.ALL);
+        restart.start();
+        restart.alive(LIVE);
+        assertThat(restart.lastSnapshot(LIVE).after())
+                .as("the disabled period is asked for")
+                .isEqualTo(point);
+    }
+
+    @Test
+    void aFeedClosedAfterTheEnableBeforeTheRecoveryCompletesKeepsTheResumePointAtTheDisabledStart() {
+        long atDisable = upWithACheckpoint();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(5));
+        feed.producers.setProducerState(LIVE, true);
+        feed.accept(feed.lastSnapshot(LIVE));
+        feed.clock.advance(Duration.ofSeconds(1));
+        // taken after the enable: it says nothing of what was dropped before
+        feed.live(1, LIVE, Duration.ZERO);
+        assertThat(feed.machine.checkpoint(1, LIVE)).isGreaterThan(atDisable);
+        assertThat(feed.timestampForRecovery(LIVE)).isBeforeOrEqualTo(Instant.ofEpochMilli(atDisable));
+
+        feed.machine.closing();
+        feed.close(1);
+        assertThat(feed.timestampForRecovery(LIVE)).isBeforeOrEqualTo(Instant.ofEpochMilli(atDisable));
+    }
+
+    @Test
+    void anEarlierGapOpenAtTheDisableKeepsItsStart() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.clock.advance(Duration.ofSeconds(2));
+        feed.live(1, LIVE, Duration.ZERO);
+        long lost = feed.machine.checkpoint(1, LIVE);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        // refused: the gap stays open, and its retry waits for the backoff
+        feed.refuse(feed.lastSnapshot(LIVE));
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, LIVE, Duration.ZERO);
+        assertThat(feed.machine.checkpoint(1, LIVE)).isGreaterThan(lost);
+        int before = feed.snapshots(LIVE).size();
+
+        feed.producers.setProducerState(LIVE, false);
+        feed.producers.setProducerState(LIVE, true);
+        assertThat(feed.machine.gapFrom(1, LIVE)).as("the earlier start").isEqualTo(lost);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(feed.snapshots(LIVE))
+                .as("the backoff still holds the retry back")
+                .hasSize(before);
+        feed.advance(Duration.ofSeconds(10));
+        assertThat(feed.snapshots(LIVE)).hasSize(before + 1);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(lost));
+    }
+
+    /**
+     * The client has enabled the producer, and the actor has not handled that fact yet: the machine reads the
+     * producer enabled already. Its ticks do not take it for silent, and a recovery that completes then does not
+     * bring it up past its disabled start.
+     */
+    @Test
+    void betweenTheEnableAndItsFactTheProducerNeitherGoesSilentNorComesUp() {
+        long atDisable = upWithACheckpoint();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        feed.accept(inFlight);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.enabledView = id -> true;
+        for (int second = 1; second <= 30; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.ALIVE_INTERVAL_VIOLATION);
+        feed.machine.snapshotComplete(1, LIVE, inFlight.requestId());
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("its disabled start keeps it down")
+                .isTrue();
+
+        feed.machine.producerEnabled(LIVE);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(feed.machine.gapFrom(1, LIVE)).isEqualTo(atDisable);
+    }
+
+    @Test
+    void aSecondDisableKeepsTheFirstStartAndASecondEnableDoesNothingNew() {
+        long atDisable = upWithACheckpoint();
+        feed.producers.setProducerState(LIVE, false);
+        // a message the dispatcher took before the disable, told after it
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.machine.producerDisabled(LIVE);
+        int before = feed.snapshots(LIVE).size();
+        feed.producers.setProducerState(LIVE, true);
+        int statuses = feed.statuses(LIVE).size();
+        feed.machine.producerEnabled(LIVE);
+
+        assertThat(feed.snapshots(LIVE)).as("one recovery").hasSize(before + 1);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("the first disable's start")
+                .isEqualTo(Instant.ofEpochMilli(atDisable));
+        assertThat(feed.statuses(LIVE)).as("nothing told again").hasSize(statuses);
+    }
+
+    @Test
+    void aProducerDisabledBeforeTheFeedStartsHasNoDisabledStartAndIsRecoveredFromTheStartWhenEnabled() {
+        feed.producers.setProducerState(LIVE, false);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(LIVE);
+        assertThat(feed.snapshots(LIVE)).isEmpty();
+
+        feed.producers.setProducerState(LIVE, true);
+        feed.alive(LIVE);
+        assertThat(feed.snapshots(LIVE)).hasSize(1);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("the start's full snapshot")
+                .isNull();
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aSessionOpenedWhileTheProducerIsDisabledStartsAtTheDisabledStartAndTheEnableTakesTheProducerDown() {
+        long atDisable = upWithACheckpoint();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.open(2, MessageInterest.ALL);
+        assertThat(feed.machine.gapFrom(2, LIVE)).isEqualTo(atDisable);
+        assertThat(feed.producers.isProducerDown(LIVE)).as("disabled: not told").isFalse();
+
+        feed.producers.setProducerState(LIVE, true);
+        assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+    }
+}

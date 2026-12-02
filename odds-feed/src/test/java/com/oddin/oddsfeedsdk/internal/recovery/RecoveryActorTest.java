@@ -121,6 +121,40 @@ class RecoveryActorTest {
     }
 
     @Test
+    void aDisableAndAnEnableReachTheMachineThroughTheActorAndAskForTheDisabledPeriod() throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        session.snapshotComplete(PRE, first.requestId());
+        ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(up.down()).isFalse();
+        long taken = System.currentTimeMillis();
+        session.processed(PRE, taken, taken, Stamp.of(taken), 0);
+        awaitHandled(actor);
+        long checkpoint = Math.max(taken, now);
+
+        producers.setProducerState(PRE, false);
+        producers.setProducerState(PRE, true);
+
+        Request second = api.next();
+        assertThat(second.after())
+                .as("from where the session had got to at the disable, or earlier")
+                .isNotNull()
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(checkpoint));
+        ProducerStatusChange down = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(down.down()).isTrue();
+        assertThat(down.cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        session.snapshotComplete(PRE, second.requestId());
+        ProducerStatusChange back = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(back.down()).isFalse();
+        assertThat(back.cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
     void aRecoveryDiscardedWhileItsProducerWasDisabledIsAskedAgainOnceEnabledAndOnlyThatOneBringsItUp()
             throws InterruptedException {
         RecoveryActor actor = actor(settings());
@@ -143,7 +177,11 @@ class RecoveryActorTest {
         Request second = api.next();
         assertThat(second.requestId()).isNotEqualTo(first.requestId());
         assertThat(second.after()).as("from where the first began").isNull();
-        assertThat(statuses).as("the discarded recovery brought nothing up").isEmpty();
+        assertThat(statuses)
+                .as("the discarded recovery brought nothing up; the enable put it down for what it dropped")
+                .extracting(ProducerStatusChange::cause)
+                .containsExactly(StatusCause.ENABLED_AGAIN);
+        statuses.clear();
         assertThat(producers.isProducerDown(PRE)).isTrue();
         assertThat(actor.counters().failed()).isZero();
 
@@ -364,7 +402,8 @@ class RecoveryActorTest {
     /**
      * An alive that came while the client had the producer disabled, which the actor handles only once the client
      * has enabled it again, is no alive read since the enabling: the producer, whose first recovery completed while
-     * it was disabled, stays down at the ticks after it, and comes up after the next alive.
+     * it was disabled, stays down at the ticks after it, and comes up once the recovery of what it dropped while it
+     * was disabled completes.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -417,8 +456,9 @@ class RecoveryActorTest {
         assertThat(producers.isProducerDown(PRE)).isTrue();
 
         statuses.clear();
-        now = System.currentTimeMillis();
-        actor.alive(PRE, now, Stamp.of(now), true);
+        Request second = api.next();
+        assertThat(second.requestId()).as("the recovery of the disabled time").isNotEqualTo(first.requestId());
+        session.snapshotComplete(PRE, second.requestId());
         ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
         assertThat(up.down()).isFalse();
         assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
