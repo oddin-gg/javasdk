@@ -3672,6 +3672,13 @@ final class RecoveryMachine {
         return lane == null || lane.gap == null ? -1 : lane.gap.from;
     }
 
+    /** Whether the session's gap of the producer stands for a recovery it discarded; false for no gap. */
+    boolean gapDropped(int id, long producerId) {
+        SessionState session = sessions.get(id);
+        Lane lane = session == null ? null : session.lanes.get(producerId);
+        return lane != null && lane.gap != null && lane.gap.dropped;
+    }
+
     // ---- the state
 
     /** One producer, as the actor tracks it. */

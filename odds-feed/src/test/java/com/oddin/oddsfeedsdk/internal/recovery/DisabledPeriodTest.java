@@ -709,4 +709,65 @@ class DisabledPeriodTest {
                 .as("from no later than the start")
                 .isBeforeOrEqualTo(Instant.ofEpochMilli(startedAt));
     }
+
+    /**
+     * A session that takes no snapshot completes may still hold what a completed recovery sent: its disabled start
+     * goes back to where that recovery began, not to its later checkpoint.
+     */
+    @Test
+    @Timeout(60)
+    void aSessionThatMayStillHoldACompletedRecoveryHasItsDisabledStartWhereThatRecoveryBegan() {
+        Harness split = splitFeedWithLiveUnsubscribed();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+        assertThat(split.machine.inFlightRecovery(LIVE)).isZero();
+
+        split.producers.setProducerState(LIVE, false);
+        split.producers.setProducerState(LIVE, true);
+        assertThat(split.machine.gapFrom(2, LIVE))
+                .as("where the recovery it may still hold began")
+                .isEqualTo(requireNonNull(recovery.after()).toEpochMilli());
+    }
+
+    /**
+     * A recovery is in flight that a session which takes no snapshot completes is not awaited for: the session may
+     * hold what it has sent so far, so its disabled start goes back to where the recovery began.
+     */
+    @Test
+    @Timeout(60)
+    void aSessionTheRecoveryInFlightDoesNotAwaitHasItsDisabledStartAtOrBeforeWhereThatRecoveryBegan() {
+        Harness split = splitFeedWithLiveUnsubscribed();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        assertThat(split.machine.inFlightRecovery(LIVE)).isEqualTo(recovery.requestId());
+
+        split.producers.setProducerState(LIVE, false);
+        split.producers.setProducerState(LIVE, true);
+        assertThat(split.machine.gapFrom(2, LIVE))
+                .as("at or before where the recovery in flight began")
+                .isLessThanOrEqualTo(requireNonNull(recovery.after()).toEpochMilli());
+    }
+
+    /**
+     * A high priority session 1 and a low priority session 2, which takes no snapshot completes, up; session 2 has
+     * taken a live message after live's last subscribed alive, then live says unsubscribed, and the API accepts its
+     * recovery, which session 2's checkpoint is past the start of.
+     */
+    private static Harness splitFeedWithLiveUnsubscribed() {
+        var split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        split.runWithAlives(Duration.ofSeconds(40));
+        split.clock.advance(Duration.ofSeconds(5));
+        split.live(2, LIVE, Duration.ZERO);
+        split.unsubscribed(LIVE);
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        split.accept(recovery);
+        assertThat(Instant.ofEpochMilli(split.machine.checkpoint(2, LIVE)))
+                .as("session 2's checkpoint is past where the recovery began")
+                .isAfter(recovery.after());
+        assertThat(split.machine.gapFrom(2, LIVE)).as("no gap of its own").isEqualTo(-1);
+        return split;
+    }
 }

@@ -4717,6 +4717,10 @@ class RecoveryMachineTest {
         split.machine.channelLost(2);
         split.machine.channelReopened(2);
         split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        assertThat(Instant.ofEpochMilli(split.machine.gapFrom(2, LIVE))).isAfter(recovery.after());
+        assertThat(split.machine.gapDropped(2, LIVE))
+                .as("the loss's gap begins after the recovery: it stands for no discard of it")
+                .isFalse();
         split.producers.setProducerState(LIVE, true);
         split.advance(Duration.ofSeconds(1));
 
