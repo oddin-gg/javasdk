@@ -1954,7 +1954,7 @@ final class RecoveryMachine {
 
     /**
      * As above, with the window's start moved on by {@code margin}, in millis, instead of the edge's margin: none
-     * for {@link Active#netAfter}, the safety net's own for {@link #beyondWindow}.
+     * for {@link Active#netAfter}, the safety net's own and the edge's for {@link #beyondWindow}.
      */
     private long after(Track track, long oldestGap, long margin) {
         long after = oldestGap;
@@ -2755,7 +2755,11 @@ final class RecoveryMachine {
      * <p>A checkpoint within {@link #WINDOW_MARGIN} of the window's start counts as beyond it, the
      * margin at most half the window. It is for the time from the acceptance of the recoveries to the
      * recovery asked into the new queue, which is clamped later, when the window has moved on; it is
-     * a margin for that time, not a proof that the checkpoint stays inside.
+     * a margin for that time, not a proof that the checkpoint stays inside. The {@link
+     * #WINDOW_EDGE_MARGIN} comes on top: a recovery clamped to the window asks from that far past its
+     * start, so a backlog that begins between the two would be dropped by the reset and skipped by the
+     * recovery. A window of a minute or two leaves no checkpoint inside then, and the net resets no
+     * session of such a producer: it lags instead.
      *
      * <p>The checkpoint is where what the queue may still hold begins, as {@link #heldFrom} says: a
      * completed recovery the session has not been seen to take, the reset drops too, and the
@@ -2766,7 +2770,7 @@ final class RecoveryMachine {
         long checkpoint = heldFrom(lane);
         long window = Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
                 .toMillis();
-        long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis());
+        long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis()) + WINDOW_EDGE_MARGIN.toMillis();
         return checkpoint != 0 && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin);
     }
 
