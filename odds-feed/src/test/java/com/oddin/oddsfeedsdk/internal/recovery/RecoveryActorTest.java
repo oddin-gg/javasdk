@@ -301,6 +301,60 @@ class RecoveryActorTest {
     }
 
     /**
+     * The client's start 59 s ahead; three alives joined in one slot while the actor is busy with the slot's fact:
+     * the first on time, the second ten seconds later stamped half a minute behind, the third on time again. The
+     * slot's earliest showing of the producer's clock is its second alive's, which the machine is told of besides
+     * the first and the latest it is handed: the first recovery starts there.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theFirstRecoveryStartsAtTheEarliestClockOfTheSlotWhenThatAliveIsInItsMiddle() throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var clock = FeedClock.following(wall);
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() + Duration.ofSeconds(59).toMillis());
+        var actor = actor(clock);
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var holds = new AtomicBoolean(true);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        actor.up();
+        long behind = Duration.ofSeconds(30).toMillis();
+        Stamp second;
+        try {
+            Stamp first = clock.stamp();
+            actor.alive(PRE, first.wall(), first, true);
+            // the actor has taken the slot's fact and holds it, the slot still open to join
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the slot's fact taken")
+                    .isTrue();
+            wall.advance(Duration.ofSeconds(10));
+            second = clock.stamp();
+            actor.alive(PRE, second.wall() - behind, second, true);
+            wall.advance(Duration.ofSeconds(10));
+            Stamp third = clock.stamp();
+            actor.alive(PRE, third.wall(), third, true);
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(api.next().after())
+                .as("the first recovery's start: the second alive's clock")
+                .isEqualTo(Instant.ofEpochMilli(second.wall() - behind));
+    }
+
+    /**
      * An alive that came while the client had the producer disabled, which the actor handles only once the client
      * has enabled it again, is no alive read since the enabling: the producer, whose first recovery completed while
      * it was disabled, stays down at the ticks after it, and comes up after the next alive.
