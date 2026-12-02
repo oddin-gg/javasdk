@@ -31,6 +31,12 @@ enum Failure {
     /** What the access token reads as in anything the SDK says: the broker quotes it as the user. */
     static final String TOKEN = "<access token>";
 
+    /** What a text that would hold the access token is told as: see {@link #clean}. */
+    static final String NEUTRAL = "-";
+
+    /** What it is told as when the token is {@link #NEUTRAL} itself. */
+    static final String LAST_RESORT = "?";
+
     /** What a user of a URL may hold besides unreserved characters. */
     private static final String USER = "!$&'()*+,;=:";
 
@@ -65,9 +71,14 @@ enum Failure {
 
     /**
      * A line for the events and exceptions: the broker's reason when it gave one, with the access
-     * token taken out - the broker quotes the user, and the user is the token.
+     * token taken out - the broker quotes the user, and the user is the token - and {@link #clean}
+     * once it is taken out.
      */
     static String describe(@Nullable Throwable failure, String token) {
+        return clean(reason(failure, token), token);
+    }
+
+    private static String reason(@Nullable Throwable failure, String token) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof ShutdownSignalException shutdown && replyText(shutdown) != null) {
                 return redact(replyCode(shutdown) + " " + replyText(shutdown), token);
@@ -80,12 +91,37 @@ enum Failure {
     }
 
     /**
-     * {@code failure} as a cause to hand on: the same kind and stack, its message without the token.
+     * {@code failure} as a cause to hand on: the same kind and stack, its message without the token, and
+     * without the kind's name when the token is a piece of that.
      */
     static Exception redacted(Throwable failure, String token) {
-        var copy = new Redacted(failure.getClass().getName() + ": " + describe(failure, token));
+        String reason = describe(failure, token);
+        var copy = new Redacted(clean(failure.getClass().getName() + ": " + reason, token, reason));
         copy.setStackTrace(failure.getStackTrace());
         return copy;
+    }
+
+    /**
+     * {@code text} as the SDK tells it around a redacted reason: as it is when it holds no form of the token, else
+     * the first of {@code fallbacks} that holds none, else a neutral {@value #NEUTRAL}, or {@value #LAST_RESORT}
+     * for that very token. A token short enough to be a piece of the SDK's own words - a letter, a word of a fixed
+     * text, of a class name or of {@link #TOKEN} itself, which a redaction writes in - is not told by the words
+     * around the reason either; an issued token is never so short, so this costs a real client nothing.
+     */
+    static String clean(String text, String token, String... fallbacks) {
+        if (!holdsToken(text, token)) {
+            return text;
+        }
+        for (String fallback : fallbacks) {
+            if (!holdsToken(fallback, token)) {
+                return fallback;
+            }
+        }
+        return holdsToken(NEUTRAL, token) ? LAST_RESORT : NEUTRAL;
+    }
+
+    private static boolean holdsToken(String text, String token) {
+        return !token.isEmpty() && forms(token).stream().anyMatch(text::contains);
     }
 
     /**
