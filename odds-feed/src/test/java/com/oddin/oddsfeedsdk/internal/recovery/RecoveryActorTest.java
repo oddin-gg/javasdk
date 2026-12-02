@@ -3548,9 +3548,12 @@ class RecoveryActorTest {
         while (!(recovery.path().equals("recovery") && recovery.producer().equals("pre"))) {
             recovery = api.next();
         }
-        assertThat(requireNonNull(recovery.after()).toEpochMilli())
-                .as("from before the new channel's message, which came after the loss")
-                .isLessThan(newer);
+        // the session took nothing since its first recoveries completed: what it took before their snapshot
+        // completes may not have been handled yet, so the loss may start before them, at a full snapshot
+        Instant after = recovery.after();
+        assertThat(after == null || after.toEpochMilli() < newer)
+                .as("from before the new channel's message, which came after the loss" + ": " + after)
+                .isTrue();
     }
 
     @Test
@@ -3589,9 +3592,12 @@ class RecoveryActorTest {
             recovery = api.next();
         }
         assertThat(once).as("the hook ran").isTrue();
-        assertThat(requireNonNull(recovery.after()).toEpochMilli())
-                .as("from before the new channel's message")
-                .isLessThan(newer);
+        // the session took nothing since its first recoveries completed: what it took before their snapshot
+        // completes may not have been handled yet, so the loss may start before them, at a full snapshot
+        Instant after = recovery.after();
+        assertThat(after == null || after.toEpochMilli() < newer)
+                .as("from before the new channel's message" + ": " + after)
+                .isTrue();
     }
 
     @Test
