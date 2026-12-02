@@ -2372,7 +2372,7 @@ class SafetyNetTest {
     }
 
     @Test
-    void aProducerEnabledWhileASessionThatReceivesItIsBeingResetIsDownUntilTheRecoveryAfterTheReset() {
+    void aProducerEnabledWhileASessionThatReceivesItIsBeingResetIsDownForTheReset() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
         int before = feed.calls.size();
         // disabled just before the net acts, so no alive of it has been missed for long when it is enabled again
@@ -2390,7 +2390,7 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("enabled while the session's queue is being replaced")
                 .isTrue();
-        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SAFETY_NET_RESET);
         feed.resetDone();
         feed.alive(LIVE);
         assertThat(feed.producers.isProducerDown(LIVE))
@@ -2744,7 +2744,7 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("its recovery of the reset's gap runs, and it is not up for it")
                 .isTrue();
-        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SAFETY_NET_RESET);
         assertThat(feed.machine.inFlightRecovery(LIVE)).isNotZero();
         feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
@@ -2946,7 +2946,7 @@ class SafetyNetTest {
         // its alive comes before any tick: the recovery of the reset's gap goes out with the enable, or with it
         feed.alive(LIVE);
         assertThat(downAtRequest).as("down when its recovery goes out").containsExactly(true);
-        assertThat(causeAtRequest).containsExactly(StatusCause.ENABLED_AGAIN);
+        assertThat(causeAtRequest).as("the reset's gap keeps its cause").containsExactly(StatusCause.SAFETY_NET_RESET);
         feed.onRequest = call -> {};
         feed.complete(feed.lastSnapshot(LIVE), 1);
         assertThat(feed.producers.isProducerDown(LIVE))
@@ -4307,7 +4307,7 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("down for the reset's gap, which its recovery has yet to repeat")
                 .isTrue();
-        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.SAFETY_NET_RESET);
     }
 
     /** The net's resets, each one taken and finished, until session 1 lags: the seconds of each from {@code start}. */

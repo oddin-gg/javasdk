@@ -910,7 +910,8 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   from before the disable, not from what the client had processed.
 - **1.0:** At the disable each session remembers where it had got to, and the resume point does not pass
   it. At the enable each session has a gap from there, the producer is down with the new cause
-  `ENABLED_AGAIN` (reason `OTHER`), and a recovery from the earliest start is asked for through the usual
+  `ENABLED_AGAIN` (reason `OTHER`), or with the cause of a stronger gap open then (a safety-net reset's,
+  or the producer's own after an unsubscribed alive or a silence), and a recovery from the earliest start is asked for through the usual
   path; the producer is up once it completes. This holds for a disable of any length, one with nothing in
   between included; a disable longer than the stateful recovery window is asked from the window's start, as
   any gap that old. The inactivity counts from the enable, so a long disable is not `ALIVE_INTERVAL_VIOLATION`
