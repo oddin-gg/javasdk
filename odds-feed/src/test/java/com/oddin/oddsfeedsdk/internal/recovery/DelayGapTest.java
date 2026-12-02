@@ -12,7 +12,9 @@ import com.oddin.oddsfeedsdk.mq.entities.ProducerStatusReason;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -733,6 +735,65 @@ class DelayGapTest {
         assertThat(feed.machine.gapFrom(1, PRE)).isEqualTo(-1);
         assertThat(feed.calls).hasSize(before);
         assertThat(lateFrom(1)).isEqualTo(from);
+    }
+
+    /**
+     * A lane that has turned quiet since the last look at the clock keeps where it was late from once the feed
+     * begins to close, as that look would have kept it. While the feed runs, only the tick looks.
+     */
+    @Test
+    void aLaneQuietAsTheFeedBeginsToCloseKeepsWhereItWasLateFrom() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        waitUnticked(LATE_BY);
+        feed.machine.quietLanesAtClose();
+        assertThat(keepsLateStart(1)).as("while the feed runs").isFalse();
+
+        feed.machine.closing();
+        assertThat(lateFrom(1)).as("where it held from at its last take").isEqualTo(feed.machine.checkpoint(1, PRE));
+    }
+
+    /**
+     * A sample read at the close, not handled: a late live delivery of the session's current queue keeps where its
+     * lane was late from; a replayed message, a message with no time and one of a queue that is gone keep nothing.
+     */
+    @Test
+    void aSampleReadAtTheCloseKeepsALateStartOnlyForALateLiveDeliveryOfTheCurrentQueue() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.machine.closing();
+        Stamp taken = feed.feedClock.stamp();
+        long old = feed.now() - LATE_BY.toMillis();
+
+        feed.machine.sampleAtClose(1, PRE, old, taken, RecoveryMachine.NEWEST_QUEUE, 7);
+        assertThat(keepsLateStart(1)).as("a replayed message").isFalse();
+        feed.machine.sampleAtClose(1, PRE, 0, taken, RecoveryMachine.NEWEST_QUEUE, 0);
+        assertThat(keepsLateStart(1)).as("a message with no time").isFalse();
+        feed.machine.channelLost(1, 3);
+        feed.machine.sampleAtClose(1, PRE, old, taken, 3, 0);
+        assertThat(keepsLateStart(1)).as("a message of the queue lost").isFalse();
+        feed.machine.sampleAtClose(1, PRE, old, taken, 4, 0);
+        assertThat(keepsLateStart(1))
+                .as("a late live message of the queue after it")
+                .isTrue();
+    }
+
+    /**
+     * An alive left unhandled at the close takes the point back to where a lane it would make quiet was late from:
+     * the checkpoint the lane had at its last take. An alive too old to make a lane quiet takes nothing back.
+     */
+    @Test
+    void anAliveLeftAtTheCloseTakesThePointBackToWhereALaneItMakesQuietWasLateFrom() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        // no tick, no alive
+        feed.clock.advance(LATE_BY);
+        var backTo = new HashMap<Long, Long>();
+
+        feed.machine.quietStartsWithAlive(PRE, mono() - MAX_INACTIVITY.toMillis() - 1, backTo);
+        assertThat(backTo).as("an alive too old").isEmpty();
+        feed.machine.quietStartsWithAlive(PRE, mono(), backTo);
+        assertThat(backTo).containsExactly(Map.entry(PRE, feed.machine.checkpoint(1, PRE)));
     }
 
     /** A late delivery sets the start between two ticks: a recovery that completes then does not bring it up. */

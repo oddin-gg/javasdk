@@ -17,6 +17,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import org.jspecify.annotations.Nullable;
@@ -1530,7 +1531,7 @@ class RecoveryMachineTest {
         assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(feed.now()));
 
         feed.machine.closing();
-        feed.machine.unhandledAtClose();
+        feed.machine.unhandledAtClose(Map.of());
         assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(lastSubscribed));
         assertThat(feed.timestampForRecovery(LIVE))
                 .as("no session receives it: the client's start")
@@ -1544,13 +1545,13 @@ class RecoveryMachineTest {
         cold.start();
         assertThat(cold.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(seed));
         cold.machine.closing();
-        cold.machine.unhandledAtClose();
+        cold.machine.unhandledAtClose(Map.of());
         assertThat(cold.timestampForRecovery(PRE)).as("a full snapshot").isNull();
 
         var notStarted = new Harness();
         notStarted.producers.setProducerRecoveryFromTimestamp(PRE, seed);
         notStarted.open(1, MessageInterest.ALL);
-        notStarted.machine.unhandledAtClose();
+        notStarted.machine.unhandledAtClose(Map.of());
         assertThat(notStarted.timestampForRecovery(PRE))
                 .as("never started: the client's start")
                 .isEqualTo(Instant.ofEpochMilli(seed));
@@ -1568,7 +1569,7 @@ class RecoveryMachineTest {
         var published = requireNonNull(feed.timestampForRecovery(PRE));
 
         feed.machine.closing();
-        feed.machine.unhandledAtClose();
+        feed.machine.unhandledAtClose(Map.of());
         var persisted = feed.timestampForRecovery(PRE);
         // 0 is a cold start to a restart: its own now minus the interval, later than what was never recovered
         assertThat(persisted)
@@ -1589,7 +1590,7 @@ class RecoveryMachineTest {
         assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(seed));
 
         feed.machine.closing();
-        feed.machine.unhandledAtClose();
+        feed.machine.unhandledAtClose(Map.of());
         assertThat(feed.timestampForRecovery(PRE))
                 .as("the client's start, older than a cold start's")
                 .isEqualTo(Instant.ofEpochMilli(seed));
@@ -1604,7 +1605,7 @@ class RecoveryMachineTest {
         feed.live(1, PRE, Duration.ZERO);
 
         feed.machine.closing();
-        feed.machine.unhandledAtClose();
+        feed.machine.unhandledAtClose(Map.of());
         assertThat(feed.timestampForRecovery(PRE))
                 .as("no interval: 0 is a full snapshot to a restart as well")
                 .isNull();
@@ -1623,7 +1624,7 @@ class RecoveryMachineTest {
         assertThat(feed.timestampForRecovery(PRE)).isEqualTo(processed);
 
         feed.machine.closing();
-        feed.machine.unhandledAtClose();
+        feed.machine.unhandledAtClose(Map.of());
         // read as the actor leaves it: nothing publishes after the fallback
         assertThat(requireNonNull(feed.producers.getProducer(PRE)).getTimestampForRecovery())
                 .as("the published point, older than the last subscribed alive")
