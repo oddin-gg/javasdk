@@ -42,6 +42,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -50,6 +51,9 @@ class AmqpTransportTest {
 
     private static final String ODDS_CHANGE = "feed/odds_change/odds_change_markets_only.xml";
     private static final Duration WAIT = Duration.ofSeconds(10);
+    /** A token that is a word of what an open closed meanwhile fails with. */
+    private static final String CLOSED = "closed";
+
     private static @Nullable FakeFeed feed;
 
     private final Recorded events = new Recorded();
@@ -885,17 +889,18 @@ class AmqpTransportTest {
         }
     }
 
-    @Test
-    void aTransportClosedAsItOpensFailsTheOpenAndTellsNoUp() throws Exception {
-        AmqpTransport transport = transport(settings(10, 1 << 20), false);
+    /** Also with a token that is a word of what the open's failure says: no message of it holds the token. */
+    @ParameterizedTest
+    @ValueSource(strings = {"test-token", CLOSED})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aTransportClosedAsItOpensFailsTheOpenAndTellsNoUp(String token) throws Exception {
+        AmqpTransport transport = transport(withToken(settings(10, 1 << 20), token), false);
         transport.addSession(allKeys());
         transport.afterChannelsOpen = () -> {
             Thread.ofVirtual().start(transport::close);
             awaitQuietly(transport::isClosed);
         };
-        assertThatThrownBy(transport::open)
-                .isInstanceOf(InitException.class)
-                .hasMessageContaining("closed as it opened");
+        assertThatThrownBy(transport::open).satisfies(e -> assertClosedAsItOpened(e, token));
         assertThat(events.events).containsExactly("connecting");
         long deadline = System.nanoTime() + WAIT.toNanos();
         while (!feed().openConnections().isEmpty() && System.nanoTime() < deadline) {
@@ -1024,8 +1029,11 @@ class AmqpTransportTest {
                 .isEmpty();
     }
 
-    @Test
-    void closeDoesNotWaitForTheFirstConnectsHandshake() throws Exception {
+    /** Also with a token that is a word of what the open's failure says: no message of it holds the token. */
+    @ParameterizedTest
+    @ValueSource(strings = {"test-token", CLOSED})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void closeDoesNotWaitForTheFirstConnectsHandshake(String token) throws Exception {
         try (var silent = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             var accepted = new CompletableFuture<Socket>();
             Thread.ofVirtual().start(() -> {
@@ -1035,7 +1043,7 @@ class AmqpTransportTest {
                     accepted.completeExceptionally(e);
                 }
             });
-            var base = settings(10, 1 << 20);
+            var base = withToken(settings(10, 1 << 20), token);
             // a broker that takes the connection and never answers the handshake, within a connect
             // timeout far longer than close() may take
             var unanswered = new AmqpSettings(
@@ -1068,15 +1076,17 @@ class AmqpTransportTest {
             // the broker hangs up, so the handshake ends; the open finds the transport closed
             assertThatThrownBy(() -> opening.get(WAIT.toSeconds(), TimeUnit.SECONDS))
                     .cause()
-                    .isInstanceOf(InitException.class)
-                    .hasMessageContaining("closed as it opened");
+                    .satisfies(e -> assertClosedAsItOpened(e, token));
             assertThat(events.events).containsExactly("connecting");
         }
     }
 
-    @Test
-    void aFirstConnectThatSucceedsAfterCloseIsCutBeforeAnyChannelOpens() throws Exception {
-        AmqpTransport transport = transport(settings(10, 1 << 20), true);
+    /** Also with a token that is a word of what the open's failure says: no message of it holds the token. */
+    @ParameterizedTest
+    @ValueSource(strings = {"test-token", CLOSED})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aFirstConnectThatSucceedsAfterCloseIsCutBeforeAnyChannelOpens(String token) throws Exception {
+        AmqpTransport transport = transport(withToken(settings(10, 1 << 20), token), true);
         var session = (SessionChannel) transport.addSession(allKeys());
         long before = session.epoch();
         long aliveBefore = alive(transport).epoch();
@@ -1093,9 +1103,7 @@ class AmqpTransportTest {
             awaitQuietly(() -> closing.getCount() == 0);
         };
         try {
-            assertThatThrownBy(transport::open)
-                    .isInstanceOf(InitException.class)
-                    .hasMessageContaining("closed as it opened");
+            assertThatThrownBy(transport::open).satisfies(e -> assertClosedAsItOpened(e, token));
         } finally {
             release.countDown();
         }
@@ -1763,6 +1771,38 @@ class AmqpTransportTest {
                         .anySatisfy(cause ->
                                 assertThat(String.valueOf(cause.getMessage())).contains(why)));
         assertThat(broker.logins()).as("no login got as far as the broker").hasSize(loginsBefore);
+    }
+
+    /**
+     * The open's failure for a transport closed as it opened: it says so - in fewer words for a token that is one of
+     * them - and no message of it, nor of a cause, holds the token.
+     */
+    private static void assertClosedAsItOpened(Throwable failure, String token) {
+        assertThat(failure).isInstanceOf(InitException.class).hasMessageStartingWith("Failed to open the feed");
+        if (!token.equals(CLOSED)) {
+            assertThat(failure).hasMessageContaining("closed as it opened");
+        }
+        assertThat(chain(failure))
+                .as("the cause chain")
+                .allSatisfy(
+                        cause -> assertThat(String.valueOf(cause.getMessage())).doesNotContain(token));
+    }
+
+    private static AmqpSettings withToken(AmqpSettings base, String token) {
+        return new AmqpSettings(
+                base.host(),
+                base.port(),
+                base.virtualHost(),
+                token,
+                base.tls(),
+                base.connectionName(),
+                base.prefetch(),
+                base.maxMessageSize(),
+                base.heartbeat(),
+                base.connectTimeout(),
+                base.firstBackoff(),
+                base.maxBackoff(),
+                base.resourceBackoff());
     }
 
     private static List<Throwable> chain(Throwable failure) {

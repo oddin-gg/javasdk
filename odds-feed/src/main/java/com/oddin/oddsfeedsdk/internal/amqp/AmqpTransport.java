@@ -259,9 +259,9 @@ public final class AmqpTransport implements AutoCloseable {
             if (closed) {
                 // close() waits for the lock; the transport it closes is not told up
                 closeEverything();
+                String token = settings.accessToken();
                 throw new InitException(
-                        "Failed to open the feed: the feed was closed as it opened",
-                        new IOException("closed while opening"));
+                        closedAsItOpened(token), new IOException(Failure.clean("closed while opening", token)));
             }
             // up before opened: a loss the listener then ignores is found below, and told after up
             events.up();
@@ -285,9 +285,7 @@ public final class AmqpTransport implements AutoCloseable {
         closeEverything();
         String token = settings.accessToken();
         if (closedMeanwhile) {
-            return new InitException(
-                    Failure.clean("Failed to open the feed: the feed was closed as it opened", token),
-                    Failure.redacted(e, token));
+            return new InitException(closedAsItOpened(token), Failure.redacted(e, token));
         }
         return new InitException(
                 Failure.clean(
@@ -296,6 +294,12 @@ public final class AmqpTransport implements AutoCloseable {
                         token,
                         "Failed to open the feed: " + Failure.describe(e, token)),
                 Failure.redacted(e, token));
+    }
+
+    /** What an open that a close came during fails with: in fewer words when the token is a word of it. */
+    private static String closedAsItOpened(String token) {
+        return Failure.clean(
+                "Failed to open the feed: the feed was closed as it opened", token, "Failed to open the feed");
     }
 
     /**
