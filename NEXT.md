@@ -1142,7 +1142,12 @@ and REST workers post facts to it; it decides and posts work out.
   as an essential fact, in the order the changes were made, under a lock of its own, so a disable
   and an enable between two ticks are both seen; the actor handles the disable before any message
   or alive a session takes after the enable, and until it has handled the enable the producer
-  counts as disabled for the tick and its disabled starts keep it down at a completion. 0.0.x
+  counts as disabled: the tick skips it, no recovery of it is asked for and no status of it told, and
+  its disabled starts keep it down at a completion. A change cannot be lost while the feed runs: the
+  essential queue has no bound, and only a closed actor refuses one. A session that had taken nothing
+  of the producer when it was disabled is recovered from the start it began with (the client's start,
+  the initial snapshot interval's, or a full snapshot); a start the client sets after `open()` is
+  ignored, so it moves nothing: more is repeated than needed, nothing is lost. 0.0.x
   recovered nothing after a short disable and, after one longer than the maximum inactivity, took
   the producer down with `ALIVE_INTERVAL_VIOLATION` and recovered from its last alive (KD-46).
 - The safety net. Message rates depend on what a client has booked, and the SDK does
