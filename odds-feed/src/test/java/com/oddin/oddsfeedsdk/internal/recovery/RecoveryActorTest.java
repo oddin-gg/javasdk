@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.stream.LongStream;
@@ -63,6 +64,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -2486,6 +2488,346 @@ class RecoveryActorTest {
         awaitTimestampForRecovery(
                 requireNonNull(producers.getProducer(PRE)), behindAt::equals, "the session behind's checkpoint");
         return behindAt;
+    }
+
+    // ---- the close keeps where a lane was late from
+
+    /** What becomes of the facts queued as the close comes. */
+    enum AtTheClose {
+        /** Handled. */
+        HANDLED,
+        /** Handled, with session 1's closure queued after them. */
+        HANDLED_THEN_SESSION_CLOSED,
+        /** Left unhandled: the close has no time for them. */
+        LEFT
+    }
+
+    /**
+     * Session 1 takes its last message, a recovery of session 2's lost queue completes and moves session 1's
+     * checkpoint past that take, and the actor then handles nothing for longer than the maximum inactivity: the
+     * last alive it handled is stale, and a fresh one waits in its queue as the close comes. Handled, the fresh alive
+     * makes session 1's lane quiet, and the close keeps where the lane held from at its last take as where it was
+     * late from, before its session's closure can take it away; left unhandled, it takes the point back there all
+     * the same.
+     */
+    @ParameterizedTest
+    @EnumSource(AtTheClose.class)
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aFreshAliveQueuedAtTheCloseKeepsWhereALaneTurnedQuietWasLateFrom(AtTheClose atTheClose)
+            throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = checkpointPastTheLastTake(actor, clock, one, two);
+
+        clock.advance(Duration.ofSeconds(25));
+        hold(actor, one, actor::closeBegun);
+        if (atTheClose == AtTheClose.LEFT) {
+            actor.finishWait = Duration.ZERO;
+        }
+        alivesOfBoth(actor, clock);
+        if (atTheClose == AtTheClose.HANDLED_THEN_SESSION_CLOSED) {
+            one.closed();
+        }
+        assertThat(actor.close(System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS)))
+                .as("the actor ended")
+                .isTrue();
+
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("no later than session 1's last take")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+    }
+
+    /**
+     * The feed's own order: it tells the actor it is closing, then closes the sessions, and an alive comes between,
+     * all handled while the actor still runs. The alive makes session 1's lane quiet, and the lane keeps where it was
+     * late from before the session's closure takes it away.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aFreshAliveBetweenTheFeedsClosingAndASessionsClosureKeepsWhereTheLaneTurnedQuietWasLateFrom()
+            throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = checkpointPastTheLastTake(actor, clock, one, two);
+
+        clock.advance(Duration.ofSeconds(25));
+        actor.closing();
+        alivesOfBoth(actor, clock);
+        one.closed();
+        handledSoFar(actor, two);
+        Producer held = requireNonNull(producers.getProducer(PRE));
+        assertThat(held.getTimestampForRecovery())
+                .as("with the actor still running")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+        assertThat(actor.close(System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS)))
+                .as("the actor ended")
+                .isTrue();
+        assertThat(held.getTimestampForRecovery())
+                .as("once it has closed")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+    }
+
+    /**
+     * A lane that has turned quiet since the last look at the clock keeps where it was late from as the close
+     * begins, though its session's closure is the first fact the close handles.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLaneQuietAsTheCloseBeginsKeepsWhereItWasLateFromThoughItsSessionClosesFirst() throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = checkpointPastTheLastTake(actor, clock, one, two);
+        clock.advance(Duration.ofSeconds(15));
+        alivesOfBoth(actor, clock);
+        handledSoFar(actor, one);
+
+        // no tick looks at the time: the lane turns quiet unseen
+        clock.advance(Duration.ofSeconds(10));
+        hold(actor, one, actor::closeBegun);
+        one.closed();
+        assertThat(actor.close(System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS)))
+                .as("the actor ended")
+                .isTrue();
+
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("no later than session 1's last take")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+    }
+
+    /**
+     * A completion moves session 1's checkpoint past its last take, and a loss of its queue, or of the connection,
+     * comes as the actor closes: handled, the loss opens the lane's gap where the lane held from at that take, before
+     * the published point and the last subscribed alive; left unhandled, it takes the point back there as well.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"channel, handled", "channel, left", "connection, handled", "connection, left"})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLossQueuedAtTheCloseTakesThePointBackToWhereItsGapWouldStart(String loss) throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = checkpointPastTheLastTake(actor, clock, one, two);
+
+        hold(actor, one, actor::closeBegun);
+        if (loss.endsWith("left")) {
+            actor.finishWait = Duration.ZERO;
+        }
+        if (loss.startsWith("channel")) {
+            one.channelLost();
+        } else {
+            actor.down("lost");
+        }
+        assertThat(actor.close(System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS)))
+                .as("the actor ended")
+                .isTrue();
+
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("no later than where session 1's lane held from at its last take")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+    }
+
+    /**
+     * Session 1 takes a live message, or an alive, older than the maximum inactivity, and a completion that moves its
+     * checkpoint on is handled before it, as essential facts are; then the close comes, with the message taken off
+     * the queue as it came, or still queued, and the session's closure queued after it. Neither is handled, which
+     * would move the point; read before the closure takes the lane, the late delivery takes the point back to where
+     * the lane held from when it was taken, the completion accounted for.
+     */
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "a message taken as the close came",
+                "a message still queued",
+                "a message still queued, its session's closure after it",
+                "an alive still queued"
+            })
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLateDeliveryReadAtTheCloseTakesThePointBackToWhereItsLaneHeldFrom(String where) throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = sessionTwosQueueLost(actor, clock, one, two);
+        List<Request> recoveries = List.of(api.next(), api.next());
+
+        clock.advance(Duration.ofSeconds(1));
+        var released = new AtomicBoolean();
+        hold(actor, one, released::get);
+        long now = clock.millis();
+        long generated = now - Duration.ofSeconds(25).toMillis();
+        if (where.startsWith("an alive")) {
+            one.alive(PRE, generated, Stamp.of(now), true);
+        } else {
+            one.processed(PRE, generated, Stamp.of(now), 0);
+        }
+        clock.advance(Duration.ofSeconds(1));
+        for (Request recovery : recoveries) {
+            one.snapshotComplete(producerOf(recovery), recovery.requestId());
+            two.snapshotComplete(producerOf(recovery), recovery.requestId());
+        }
+        // the completions are handled first; the close comes before the take of the delivery, or as it is taken
+        var closer = new AtomicReference<Thread>();
+        var closing = new CountDownLatch(1);
+        var armed = new AtomicBoolean(true);
+        Runnable close = () -> {
+            if (armed.compareAndSet(true, false)) {
+                if (where.endsWith("closure after it")) {
+                    one.closed();
+                }
+                closer.set(Thread.ofPlatform().start(actor::close));
+                spinUntil(actor::closeBegun);
+                closing.countDown();
+            }
+        };
+        if (where.contains("still queued")) {
+            actor.beforeRequestPoll = close;
+        } else {
+            actor.beforeSamplePoll = close;
+        }
+        released.set(true);
+        assertThat(closing.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the close begun")
+                .isTrue();
+        requireNonNull(closer.get()).join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+
+        assertThat(actor.running()).isFalse();
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("no later than where session 1's lane held from when it took the late delivery")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+    }
+
+    /** A producer the list does not have: a session's message of it moves nothing, and marks the actor's turns. */
+    private static final long NO_PRODUCER = 99;
+
+    /**
+     * An actor on a clock that moves only when the test moves it, whose turns tick once, as they begin: nothing looks
+     * at the time unless a fact does.
+     */
+    private RecoveryActor untickedActor(MovableClock clock) {
+        long frozen = System.nanoTime();
+        var actor = new RecoveryActor(
+                producers,
+                settings(),
+                api,
+                events(),
+                workers,
+                FeedClock.following(clock),
+                () -> frozen,
+                new Random(1),
+                RecoveryActor.CONTROL_CAPACITY,
+                RecoveryActor.SAMPLE_CAPACITY);
+        this.actor = actor;
+        return actor;
+    }
+
+    /**
+     * Two sessions with both producers up, each taking a live message of the prematch producer, at the time this
+     * returns; a subscribed alive a second later; then session 2's queue is lost, and its recoveries go out, a second
+     * after the alive.
+     */
+    private long sessionTwosQueueLost(RecoveryActor actor, MovableClock clock, SessionFacts one, SessionFacts two)
+            throws InterruptedException {
+        actor.start();
+        actor.up();
+        alivesOfBoth(actor, clock);
+        for (Request first : List.of(api.next(), api.next())) {
+            one.snapshotComplete(producerOf(first), first.requestId());
+            two.snapshotComplete(producerOf(first), first.requestId());
+        }
+        clock.advance(Duration.ofSeconds(5));
+        long taken = clock.millis();
+        one.processed(PRE, taken, Stamp.of(taken), 0);
+        two.processed(PRE, taken, Stamp.of(taken), 0);
+        handledSoFar(actor, one);
+        clock.advance(Duration.ofSeconds(1));
+        alivesOfBoth(actor, clock);
+        clock.advance(Duration.ofSeconds(1));
+        two.channelLost();
+        two.channelReopened();
+        return taken;
+    }
+
+    /**
+     * As above, with the recoveries of session 2's lost queue completed a second later, seen by both sessions:
+     * session 1's checkpoint is past its last take, at the time this returns, and so is the point published.
+     */
+    private long checkpointPastTheLastTake(RecoveryActor actor, MovableClock clock, SessionFacts one, SessionFacts two)
+            throws InterruptedException {
+        long taken = sessionTwosQueueLost(actor, clock, one, two);
+        List<Request> recoveries = List.of(api.next(), api.next());
+        clock.advance(Duration.ofSeconds(1));
+        for (Request recovery : recoveries) {
+            one.snapshotComplete(producerOf(recovery), recovery.requestId());
+            two.snapshotComplete(producerOf(recovery), recovery.requestId());
+        }
+        handledSoFar(actor, one);
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("the point once the completion moved session 1's checkpoint on")
+                .isAfter(Instant.ofEpochMilli(taken));
+        return taken;
+    }
+
+    /** A subscribed alive of each producer, generated and received now. */
+    private static void alivesOfBoth(RecoveryActor actor, MovableClock clock) {
+        long now = clock.millis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        actor.alive(LIVE, now, Stamp.of(now), true);
+    }
+
+    /**
+     * Returns once the actor has handled every fact posted so far: a session's message of no producer, the last
+     * sample, is handled after every sample before it and every essential fact posted before it.
+     */
+    private static void handledSoFar(RecoveryActor actor, SessionFacts session) throws InterruptedException {
+        var reached = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (ofNoProducer(fact)) {
+                reached.countDown();
+            }
+        };
+        session.processed(NO_PRODUCER, 1, Stamp.of(1), 0);
+        assertThat(reached.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the actor's turn")
+                .isTrue();
+    }
+
+    /**
+     * Holds the actor inside a session's message of no producer, until {@code until} holds, so whatever is posted
+     * meanwhile waits in its queue; returns once the actor is held.
+     */
+    private static void hold(RecoveryActor actor, SessionFacts session, BooleanSupplier until)
+            throws InterruptedException {
+        var held = new CountDownLatch(1);
+        var once = new AtomicBoolean(true);
+        actor.beforeHandle = fact -> {
+            if (ofNoProducer(fact) && once.compareAndSet(true, false)) {
+                held.countDown();
+                spinUntil(until);
+            }
+        };
+        session.processed(NO_PRODUCER, 1, Stamp.of(1), 0);
+        assertThat(held.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the actor held")
+                .isTrue();
+    }
+
+    private static boolean ofNoProducer(RecoveryActor.Fact fact) {
+        return fact instanceof RecoveryActor.Fact.Processed message && message.producerId() == NO_PRODUCER;
+    }
+
+    /** Waits on the calling thread until {@code condition} holds, for the test's wait at most. */
+    private static void spinUntil(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+        while (!condition.getAsBoolean() && System.nanoTime() - deadline < 0) {
+            Thread.onSpinWait();
+        }
     }
 
     @Test

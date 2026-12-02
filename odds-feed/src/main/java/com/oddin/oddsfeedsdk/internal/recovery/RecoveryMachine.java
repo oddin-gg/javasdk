@@ -440,26 +440,124 @@ final class RecoveryMachine {
      * that closes takes its checkpoint out of the point; at shutdown that would move the point past
      * its unprocessed messages, and the point the client persists would depend on the order the
      * sessions close in. A gap opened meanwhile still takes the point back.
+     *
+     * <p>A lane that has turned quiet since the last look at the clock keeps where it was late from, as that look
+     * would have kept it ({@link #quietLanesAtClose}): the next look comes after the close, and a session's closure
+     * would take the lane, and its late start, with it.
      */
     void closing() {
         closing = true;
+        quietLanesAtClose();
+    }
+
+    /**
+     * Once the feed is closing, each lane that has turned quiet - it took nothing for longer than the maximum
+     * inactivity while its producer's alives say it sends - keeps where it was late from, as the tick's look would
+     * ({@link #checkDelay}). The actor looks again after each essential fact it handles from then on: a fresh alive
+     * among them makes a lane quiet that the stale alives before it did not, and a session's closure after it would
+     * take the lane away. Nothing while the feed runs: the tick looks then.
+     */
+    void quietLanesAtClose() {
+        if (!closing) {
+            return;
+        }
+        long mono = mono();
+        for (Track track : tracks.values()) {
+            if (!enabledAsHeard(track)) {
+                continue;
+            }
+            for (SessionState session : sessions.values()) {
+                Lane lane = session.lanes.get(track.id);
+                if (lane != null && bound(session) && quiet(track, lane, mono)) {
+                    lateWhileQuiet(session, track, lane, mono);
+                }
+            }
+        }
+    }
+
+    /**
+     * A sample the actor still held as it closed, not handled: a late live delivery or alive of the session's current
+     * queue is a start of its lane, judged as {@link #processed} and {@link #sessionAlive} judge it, so the point
+     * published does not pass what the queue may have dropped before it. It moves no checkpoint; where the lane held
+     * from when it was taken accounts for a completion handled ahead of it. A replayed message says nothing of the
+     * queue's delay.
+     */
+    void sampleAtClose(int id, long producerId, long generatedAt, Stamp taken, long epoch, long requestId) {
+        SessionState session = sessions.get(id);
+        Track track = known(producerId);
+        Lane lane = session == null || track == null ? null : session.lanes.get(producerId);
+        if (session != null
+                && track != null
+                && lane != null
+                && requestId == 0
+                && generatedAt > 0
+                && current(session, epoch)) {
+            observeLate(session, lane, track, generatedAt, taken, startAt(lane, taken.mono()));
+        }
+    }
+
+    /**
+     * Where an alive of the producer left unhandled at the close, received at {@code received} on the monotonic
+     * clock, would make each of its lanes late from were it handled now: a lane it makes quiet is late from where
+     * it held from at its last take ({@link #quietLanesAtClose}). The earliest goes into {@code backTo}.
+     */
+    void quietStartsWithAlive(long producerId, long received, Map<Long, Long> backTo) {
+        Track track = known(producerId);
+        long mono = mono();
+        long limit = settings.maxInactivity().toMillis();
+        if (track == null || !enabledAsHeard(track) || mono - received > limit) {
+            return;
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(producerId);
+            if (lane != null && bound(session) && lane.lastAt != 0 && mono - lane.lastAt > limit) {
+                backTo.merge(producerId, startAt(lane, lane.lastAt), Math::min);
+            }
+        }
+    }
+
+    /**
+     * Where a loss of the session's queue left unhandled at the close would open each of its lanes' gaps ({@link
+     * #lostFrom}), into {@code backTo}: before the published point when a completion has moved a checkpoint past
+     * a delivery not handled yet, or a lane was late.
+     */
+    void lostAtClose(int id, Map<Long, Long> backTo) {
+        SessionState session = sessions.get(id);
+        if (session == null) {
+            return;
+        }
+        session.lanes.forEach(
+                (producerId, lane) -> backTo.merge(producerId, lostFrom(track(producerId), session, lane), Math::min));
+    }
+
+    /** {@link #lostAtClose} for every session: a lost connection left unhandled at the close lost every queue. */
+    void connectionLostAtClose(Map<Long, Long> backTo) {
+        for (int id : sessions.keySet()) {
+            lostAtClose(id, backTo);
+        }
     }
 
     /**
      * The actor closed with facts still queued, not handled: each published resume point goes back
-     * to its producer's last subscribed alive, or to 0, a full snapshot, without one. Of those facts
-     * only an unsubscribed alive could have taken a point further back, with the gap it opens from
-     * that alive - or, with none, from a time only the fact has - and a discard of a recovery's
-     * messages, which the actor hands to {@link #discardedAtClose} before this. A session opened
-     * among them starts from the point there is or that alive, a lost queue from a checkpoint; the
-     * rest move nothing back. So the point is never ahead of what a fact left could have needed; and
-     * it only goes back, as every point does once the feed is closing.
+     * to its producer's last subscribed alive, or to 0, a full snapshot, without one, and to where the
+     * facts left could have taken it further back ({@code backTo}, by producer): a lane an alive left
+     * makes quiet ({@link #quietStartsWithAlive}), and a lost queue or connection ({@link #lostAtClose}).
+     * An unsubscribed alive opens its gap from the last subscribed alive, or, with none, from a time only
+     * the fact has; a discard of a recovery's messages the actor hands to {@link #discardedAtClose} before
+     * this. A session opened among them starts from the point there is or that alive; a reset done opened
+     * its lanes' gaps from where its loss starts already as it was made, and its session took no completion
+     * since; the rest move nothing back. So the point is never ahead of what a fact left could have needed;
+     * and it only goes back, as every point does once the feed is closing.
      */
-    void unhandledAtClose() {
+    void unhandledAtClose(Map<Long, Long> backTo) {
         for (Track track : tracks.values()) {
             // NO_POINT is below any point, so a producer with nothing published - the feed never
             // started, or no session received it, and nothing was processed - keeps the client's start
             long floor = Math.min(track.published, track.safePoint);
+            Long back = backTo.get(track.id);
+            if (back != null) {
+                floor = Math.min(floor, back);
+            }
             if (floor != track.published) {
                 LOG.warn(
                         "The recovery actor closed with facts it could not handle: producer {} resumes from {}",
@@ -3853,9 +3951,7 @@ final class RecoveryMachine {
                 seenLate(track, lane, mono);
             }
             if (quiet && bound(session)) {
-                // what the session spent on replayed messages meanwhile explains that much of the silence
-                boolean genuine = mono - lane.lastAt - session.replayed.within(lane.lastAt, mono) > limit;
-                lateFound(track, lane, startAt(lane, lane.lastAt), mono, genuine);
+                lateWhileQuiet(session, track, lane, mono);
             }
             if (late) {
                 delayed = true;
@@ -3888,6 +3984,16 @@ final class RecoveryMachine {
             // the flag flipped with no change of the producer's state to carry it: told at the cause level
             tell(track, new ProducerStatusChange(track.id, track.down, track.delayed, track.cause, wall()), false);
         }
+    }
+
+    /**
+     * A quiet lane of a bound queue is late from where it held from at its last take. Genuine when the silence
+     * outlasts the limit with what the session spent on replayed messages meanwhile taken out.
+     */
+    private void lateWhileQuiet(SessionState session, Track track, Lane lane, long mono) {
+        long limit = settings.maxInactivity().toMillis();
+        boolean genuine = mono - lane.lastAt - session.replayed.within(lane.lastAt, mono) > limit;
+        lateFound(track, lane, startAt(lane, lane.lastAt), mono, genuine);
     }
 
     /**
