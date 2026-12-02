@@ -842,8 +842,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 case Fact.Alives(var producer) -> {
                     AliveSlot slot = alives.remove(producer);
                     if (slot != null) {
+                        AliveSlot.Seen first = slot.first();
+                        machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received());
                         AliveSlot.Seen lowest = slot.lowest();
-                        if (lowest != null) {
+                        if (lowest != null && !lowest.equals(first)) {
                             machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received());
                         }
                         for (AliveSlot.Seen alive : slot.inOrder()) {
@@ -1115,9 +1117,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     /**
      * The alives of one producer the actor has not taken yet, as much of them as the machine needs:
      * the last subscribed one before the first unsubscribed one, where a gap starts; that first
-     * unsubscribed one, which opens the gap; and the latest. And the one that shows the producer's
-     * clock earliest at its own receipt, for the machine's first alive of the producer (see {@link
-     * RecoveryMachine#clockSeen}). Guarded by its map's compute.
+     * unsubscribed one, which opens the gap; and the latest. And, for the machine's first alive of the
+     * producer (see {@link RecoveryMachine#clockSeen}), the first, received earliest, and the one that
+     * shows the producer's clock earliest at its own receipt. Guarded by its map's compute.
      */
     private static final class AliveSlot {
         record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed) {
@@ -1127,6 +1129,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             }
         }
 
+        private final Seen first;
         private Seen latest;
         private @Nullable Seen lastSubscribedBeforeUnsubscribed;
         private @Nullable Seen firstUnsubscribed;
@@ -1136,6 +1139,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         private @Nullable Seen lowest;
 
         AliveSlot(Seen first) {
+            this.first = first;
             this.latest = first;
         }
 
@@ -1151,6 +1155,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 firstUnsubscribed = alive;
             }
             latest = alive;
+        }
+
+        /** The alive that came first. */
+        Seen first() {
+            return first;
         }
 
         /** The alive that shows the producer's clock earliest at its receipt, or null for none. */

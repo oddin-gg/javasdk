@@ -442,6 +442,49 @@ class RecoveryMachineTest {
         assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(feed.now()));
     }
 
+    /**
+     * The client's start is 59 s ahead, the producer half a minute behind the SDK's clock, and its
+     * first alive stamped 20 s ahead of the SDK's: the alive dispatcher, with no offset before it,
+     * marks it at the SDK's clock. The session's queue is not bound, so nothing is asked for. The
+     * alive ten seconds later, stamped right, shows the producer's clock behind: the session's start
+     * goes back to the producer's clock at the first alive, so the resume point does not follow the
+     * producer's clock past what the session never received. Once the recovery is asked for, an alive
+     * that shows the producer's clock further behind lowers nothing.
+     */
+    @Test
+    void aLaterAliveBeforeTheFirstRecoveryTakesTheStartBackToTheProducersClockAtTheFirstAlive() {
+        long behind = Duration.ofSeconds(30).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                PRE, feed.now() + Duration.ofSeconds(59).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.machine.channelLost(1);
+        feed.clock.advance(Duration.ofSeconds(1));
+        long first = feed.now();
+        feed.machine.alive(PRE, first + Duration.ofSeconds(20).toMillis(), first, feed.feedClock.stamp(), true);
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.machine.alive(PRE, feed.now() - behind, feed.feedClock.stamp(), true);
+        assertThat(feed.snapshots(PRE))
+                .as("recoveries while the queue is not bound")
+                .isEmpty();
+        assertThat(feed.machine.checkpoint(1, PRE)).as("the session's start").isEqualTo(first - behind);
+        for (int i = 0; i < 6; i++) {
+            feed.clock.advance(Duration.ofSeconds(10));
+            feed.machine.alive(PRE, feed.now() - behind, feed.feedClock.stamp(), true);
+        }
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("the resume point a minute on")
+                .isEqualTo(Instant.ofEpochMilli(first - behind));
+
+        feed.machine.channelReopened(1);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(first - behind));
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.machine.alive(PRE, feed.now() - 2 * behind, feed.feedClock.stamp(), true);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("the session's start once the recovery was asked for")
+                .isEqualTo(first - behind);
+    }
+
     /** What a recovery clamped to the stateful window of 4320 minutes logs, at the level. */
     private static String clampLine(String level, Outbox.Call.Snapshot recovery, long gapStart) {
         var after = requireNonNull(recovery.after());
