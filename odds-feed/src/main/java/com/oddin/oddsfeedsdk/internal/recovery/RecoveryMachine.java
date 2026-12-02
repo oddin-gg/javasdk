@@ -150,6 +150,15 @@ final class RecoveryMachine {
     private static final Duration WINDOW_MARGIN = Duration.ofMinutes(10);
 
     /**
+     * How far past the stateful recovery window's start a recovery asks from when its start is clamped or raised to
+     * it: an alive delayed in transit makes the earliest clock of the minute ({@link #windowNow}) read early by its
+     * delay, and a start at the window's very edge by that clock would lie before the API's window, and be refused
+     * on every retry while that alive is among those of the minute. The cost is up to a minute at the edge of a gap
+     * that began before the window, or in its first minute.
+     */
+    static final Duration WINDOW_EDGE_MARGIN = Duration.ofMinutes(1);
+
+    /**
      * How long an alive's offset counts for the stateful recovery window's start, by the monotonic clock:
      * the minute the alive dispatcher keeps the offsets for its marks.
      */
@@ -1425,10 +1434,14 @@ final class RecoveryMachine {
         lane.gap = gap;
     }
 
-    /** Where a recovery's messages begin: its start, or where the producer's gap it covered began, if earlier. */
+    /**
+     * Where a recovery's messages begin: its start, or where the producer's gap it covered began, if earlier. The
+     * start without the window edge's margin ({@link Active#netAfter}): the lanes and the safety net judge a recovery
+     * clamped to the window as they did before the margin.
+     */
     private static long recoveryStart(Track track, Active active) {
         Gap gap = track.gap;
-        return gap != null && gap.seq <= active.covers ? Math.min(active.after, gap.from) : active.after;
+        return gap != null && gap.seq <= active.covers ? Math.min(active.netAfter, gap.from) : active.netAfter;
     }
 
     /**
@@ -1859,9 +1872,20 @@ final class RecoveryMachine {
         long wall = wall();
         long gapStart = oldestGap(track);
         long after = after(track, gapStart);
+        // where the machine counts its messages from: the start without the window edge's margin
+        long netAfter = Math.min(after, after(track, gapStart, 0));
         long requestId = ids.next(this::inFlight);
         var active = new Active(
-                requestId, ++sentSeq, after, wall, mono, producerNow(track), pointNow(track), gapSeq, awaited(track));
+                requestId,
+                ++sentSeq,
+                after,
+                netAfter,
+                wall,
+                mono,
+                producerNow(track),
+                pointNow(track),
+                gapSeq,
+                awaited(track));
         active.causes.add(track.cause);
         track.active = active;
         track.lastRequestId = requestId;
@@ -1921,13 +1945,17 @@ final class RecoveryMachine {
      * window and capped at the producer's now, but never before the window's start, where a
      * producer ahead of the SDK by more than its window would put it; for none, 0.0.x's initial
      * snapshot interval when set, else 0 for a full snapshot. The window counts back from the
-     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}).
+     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}), and
+     * its start is taken {@link #WINDOW_EDGE_MARGIN} past where it is.
      */
     private long after(Track track, long oldestGap) {
-        return after(track, oldestGap, 0);
+        return after(track, oldestGap, WINDOW_EDGE_MARGIN.toMillis());
     }
 
-    /** As above, with the window's start moved on by {@code margin}, in millis: for {@link #beyondWindow}. */
+    /**
+     * As above, with the window's start moved on by {@code margin}, in millis, instead of the edge's margin: none
+     * for {@link Active#netAfter}, the safety net's own for {@link #beyondWindow}.
+     */
     private long after(Track track, long oldestGap, long margin) {
         long after = oldestGap;
         int window = track.producer.getStatefulRecoveryWindowInMinutes();
@@ -1936,6 +1964,8 @@ final class RecoveryMachine {
         }
         // the window counts back from now by the producer's clock, as the gaps' starts are; by the earliest the
         // alives of the minute show, so one stamped ahead moves the start past nothing the producer sent
+        // the margin is in it before anything is decided: a gap that begins between the window's start and the margin
+        // is clamped, and a producer ahead is raised once the start with the margin lies past the SDK's clock
         long windowStart = windowNow(track) - Duration.ofMinutes(window).toMillis() + margin;
         // a producer's clock ahead of the SDK's by more than its window, as every alive of the minute shows it: the
         // cap at the SDK's clock would ask from before the window, which the API refuses; the window's start is all
@@ -3522,8 +3552,14 @@ final class RecoveryMachine {
         final long requestId;
         /** Its place in the order requests were sent in, {@link #sentSeq}. */
         final long seq;
-        /** Epoch millis, 0 for a full snapshot. */
+        /** What it asks from: epoch millis, 0 for a full snapshot. */
         final long after;
+        /**
+         * {@link #after} without {@link #WINDOW_EDGE_MARGIN}, which only the request carries: where the machine
+         * counts the recovery's messages from - a lane's gap and what its queue may hold, and so the safety net's
+         * check of the window - as strictly as before the margin.
+         */
+        final long netAfter;
 
         /** When it was asked for, by the SDK's wall clock: what {@link Recovery} publishes. */
         final long issuedWall;
@@ -3566,6 +3602,7 @@ final class RecoveryMachine {
                 long requestId,
                 long seq,
                 long after,
+                long netAfter,
                 long issuedWall,
                 long issuedMono,
                 long requestedAt,
@@ -3575,6 +3612,7 @@ final class RecoveryMachine {
             this.requestId = requestId;
             this.seq = seq;
             this.after = after;
+            this.netAfter = netAfter;
             this.issuedWall = issuedWall;
             this.issuedMono = issuedMono;
             this.requestedAt = requestedAt;

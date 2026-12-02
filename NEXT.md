@@ -817,10 +817,11 @@ and REST workers post facts to it; it decides and posts work out.
   steps back, nothing placed while it ran ahead lies after what the producer sends next.
   The cost, for a producer whose clock is really ahead, is that each recovery repeats up
   to that lead: duplicates, never a gap. What compares the producer's own timestamps -
-  a message's age, whether a message was sent before a request, the stateful recovery
-  window, a checkpoint after the producer's clock - reads the producer's clock as its last
-  alive shows it, two readings of one clock, so nothing on time looks late for a clock
-  that runs ahead. Whether a session has taken what a completed recovery sent (above) is
+  a message's age, whether a message was sent before a request, a checkpoint after the
+  producer's clock - reads the producer's clock as its last alive shows it, two readings of
+  one clock, so nothing on time looks late for a clock that runs ahead. The stateful
+  recovery window counts back from the earliest clock the alives of the last minute show
+  (below). Whether a session has taken what a completed recovery sent (above) is
   read on the producer's raw stamps alone, no point and no cap: the session passes the mark
   with the stamp, as written, of a live message or subscribed alive it takes. Whatever the
   producer sent before the completion is stamped no later than its clock then, which each
@@ -872,7 +873,19 @@ and REST workers post facts to it; it decides and posts work out.
   clock, as the gaps' starts are, with the offset measured on its alives - and, once capped
   at the producer's now, never lies before the window's start: a producer ahead of the SDK by
   more than its window is asked from the window's start, with the warning of a clamped
-  recovery; the checkpoints and the resume point stay no later than the SDK's clock - and a cold
+  recovery; the checkpoints and the resume point stay no later than the SDK's clock. The
+  window counts back from the earliest clock the alives of the last minute show, every alive
+  of the minute counted, also those the actor joined in one slot, so one alive stamped ahead
+  moves the start past nothing the producer sent. A start clamped or raised to the window's
+  start - a gap older than the window, or a producer ahead of the SDK by more than its
+  window - asks from one minute past it (`WINDOW_EDGE_MARGIN`): an alive delayed in transit
+  makes the earliest clock read early by its delay, and a start at the window's very edge by
+  that clock would lie before the API's window and be refused on every retry while that alive
+  is among those of the minute. The cost is up to a minute at the edge of a gap that began
+  before the window, or in its first minute; a gap inside the window otherwise is asked for
+  whole. Only the request carries the margin: the machine counts a recovery's messages - a
+  lane's gap, what its queue may still hold, the resume point and the safety net's check of
+  the window - from the start without it, as strictly as before - and a cold
   start with no seed requests a full snapshot, or the configured initial snapshot
   interval, counted back from when the gap opened, so asking again does not move it.
   That start is also the session's checkpoint until it processes something, so a later

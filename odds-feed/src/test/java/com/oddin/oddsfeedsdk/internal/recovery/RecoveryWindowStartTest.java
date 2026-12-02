@@ -1,6 +1,8 @@
 package com.oddin.oddsfeedsdk.internal.recovery;
 
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.LIVE;
 import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.oddin.oddsfeed.fakes.FeedMessages;
@@ -43,12 +45,44 @@ import org.junit.jupiter.api.Timeout;
 class RecoveryWindowStartTest {
 
     private static final long WAIT_SECONDS = 10;
+    /** How far past the window's start a recovery clamped to it asks from. */
+    private static final Duration EDGE = Duration.ofMinutes(1);
+
+    private final Harness delayed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(90)), false, 60);
+    private final AliveChannel delayedChannel = new AliveChannel(delayed);
+
     private final Harness feed = new Harness(Harness.settings(), false, 60);
     private final AliveChannel channel = new AliveChannel(feed);
 
     @AfterEach
     void close() {
         channel.close();
+        delayedChannel.close();
+    }
+
+    /**
+     * The first recovery's gap is ninety minutes old, from the initial snapshot interval, and the window an hour. One
+     * alive was thirty seconds in transit, and the next is on time: the earliest clock of the minute reads thirty
+     * seconds early, and the recovery still asks from inside the API's window by the producer's true clock - the
+     * window's start and the edge's minute by the earliest clock, half a minute past the true window's start.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveDelayedInTransitMovesAnOldGapsRecoveryBeforeTheApisWindowNot() {
+        long late = Duration.ofSeconds(30).toMillis();
+        delayed.open(1, MessageInterest.ALL);
+        delayed.machine.start();
+        delayedChannel.alive(delayed.now() - late);
+        delayed.advance(Duration.ofSeconds(10));
+        delayedChannel.alive(delayed.now());
+        delayed.machine.connectionUp();
+
+        Instant after = requireNonNull(delayed.lastSnapshot(PRE).after());
+        long windowStart = delayed.now() - Duration.ofHours(1).toMillis();
+        assertThat(after).as("inside the API's window by the true clock").isAfter(Instant.ofEpochMilli(windowStart));
+        assertThat(after)
+                .as("the window's start by the earliest clock, and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(windowStart - late + EDGE.toMillis()));
     }
 
     /**
@@ -122,6 +156,100 @@ class RecoveryWindowStartTest {
         assertThat(feed.timestampForRecovery(PRE)).as("the resume point").isEqualTo(Instant.ofEpochMilli(checkpoint));
         feed.open(2, MessageInterest.ALL);
         assertThat(feed.machine.checkpoint(2, PRE)).as("a session opened then").isEqualTo(checkpoint);
+    }
+
+    /**
+     * The first recovery's gap is sixty minutes and fifteen seconds old - the initial snapshot interval counted back
+     * from the producer's clock as the first alive shows it - the window an hour, and that alive was thirty seconds
+     * in transit: the gap is inside the window by the earliest clock, which reads thirty seconds early, but
+     * before the edge's margin, and outside the API's window by the producer's true clock. It is clamped to the
+     * window's start and the edge's minute all the same.
+     */
+    @Test
+    @Timeout(60)
+    void aGapInsideTheWindowByTheEarliestClockButBeforeTheEdgesMarginIsClampedToIt() {
+        var feed = new Harness(
+                Harness.withInitialSnapshotInterval(Duration.ofMinutes(59).plusSeconds(35)), false, 60);
+        try (var alives = new AliveChannel(feed)) {
+            long late = Duration.ofSeconds(30).toMillis();
+            feed.open(1, MessageInterest.ALL);
+            feed.machine.start();
+            alives.alive(feed.now() - late);
+            feed.advance(Duration.ofSeconds(10));
+            alives.alive(feed.now());
+            feed.machine.connectionUp();
+
+            Instant after = requireNonNull(feed.lastSnapshot(PRE).after());
+            long windowStart = feed.now() - Duration.ofHours(1).toMillis();
+            assertThat(after).as("inside the API's window").isAfter(Instant.ofEpochMilli(windowStart));
+            assertThat(after)
+                    .as("the window's start by the earliest clock, and the edge's minute")
+                    .isEqualTo(Instant.ofEpochMilli(windowStart - late + EDGE.toMillis()));
+        }
+    }
+
+    /**
+     * The producer is steadily sixty minutes and ten seconds ahead of the SDK, the window an hour, and one alive was
+     * thirty seconds in transit: the window's start by the earliest clock lies before the SDK's clock, the edge's
+     * minute past it after. The recovery asks from the window's start and the edge's minute, after the SDK's clock,
+     * not from the SDK's clock, which is ten seconds before the API's window.
+     */
+    @Test
+    @Timeout(60)
+    void aProducerAheadByLittleMoreThanItsWindowIsAskedFromTheEdgesMarginPastTheSdksClock() {
+        var feed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(10)), false, 60);
+        try (var alives = new AliveChannel(feed)) {
+            long ahead = Duration.ofMinutes(60).plusSeconds(10).toMillis();
+            long late = Duration.ofSeconds(30).toMillis();
+            feed.open(1, MessageInterest.ALL);
+            feed.machine.start();
+            alives.alive(feed.now() + ahead - late);
+            feed.advance(Duration.ofSeconds(10));
+            alives.alive(feed.now() + ahead);
+            feed.machine.connectionUp();
+
+            Instant after = requireNonNull(feed.lastSnapshot(PRE).after());
+            long apiWindowStart = feed.now() + ahead - Duration.ofHours(1).toMillis();
+            assertThat(after).as("inside the API's window").isAfter(Instant.ofEpochMilli(apiWindowStart));
+            assertThat(after)
+                    .as("the window's start by the earliest clock, and the edge's minute")
+                    .isEqualTo(Instant.ofEpochMilli(apiWindowStart - late + EDGE.toMillis()));
+        }
+    }
+
+    /**
+     * The high priority session's queue is lost with its checkpoint an hour and a half old, and the recovery is
+     * clamped to the window: it asks from the window's start and the edge's minute, but the low priority session,
+     * which sees no snapshot complete and took a message just before, may still hold what it sent from the window's
+     * start itself. The machine counts the recovery's messages from there, as it did before the margin - the start
+     * the safety net reads too ({@code heldFrom}) - and so does the resume point.
+     */
+    @Test
+    @Timeout(60)
+    void whatTheMachineCountsAClampedRecoverysMessagesFromIsTheWindowsStartWithoutTheEdgesMargin() {
+        var split = new Harness(Harness.settings(), false, 60);
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        for (int i = 0; i < 540; i++) {
+            split.advance(Duration.ofSeconds(10));
+            split.alive(PRE);
+            split.alive(LIVE);
+        }
+        split.live(2, PRE, Duration.ZERO);
+
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        long windowStart = split.now() - Duration.ofHours(1).toMillis();
+        assertThat(split.lastSnapshot(PRE).after())
+                .as("the request: the window's start and the edge's margin")
+                .isEqualTo(Instant.ofEpochMilli(windowStart + EDGE.toMillis()));
+        split.complete(split.lastSnapshot(PRE), 1);
+
+        assertThat(split.timestampForRecovery(PRE))
+                .as("the resume point: where session 2 may still hold the recovery's messages from")
+                .isEqualTo(Instant.ofEpochMilli(windowStart));
     }
 
     /**
