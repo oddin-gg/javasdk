@@ -738,10 +738,10 @@ and REST workers post facts to it; it decides and posts work out.
   recovery that completed without one, on the API's answer, as when the high-priority
   session closed, counts as published in full once nothing of it has come for the
   snapshot-complete timeout, as its own deadline counts. So the mark is something stamped
-  later than the highest stamp the producer had given at the completion - its alives and the
-  sessions' messages and alives, as it wrote them, never lowered by a step back of its clock,
-  and none more than a day past the SDK's clock - moved on by the time since the SDK received
-  it, by more than the maximum inactivity, a margin for the delivery's delay, and by the
+  later than the producer's clock at the completion as the best of its samples shows it -
+  each a stamp of its alives or of the sessions' messages and alives, as it wrote it, moved
+  on by the time since the SDK had it; none more than a day past the SDK's clock - by more
+  than the maximum inactivity, a margin for the best sample's delay, and by the
   snapshot-complete timeout too without a `snapshot_complete`; a message of the recovery
   the session takes after it moves the mark on, and without a `snapshot_complete` so does
   one any session takes, but never for a session that saw the `snapshot_complete` of the
@@ -815,18 +815,15 @@ and REST workers post facts to it; it decides and posts work out.
   that runs ahead. Whether a session has taken what a completed recovery sent (above) is
   read on the producer's raw stamps alone, no point and no cap: the session passes the mark
   with the stamp, as written, of a live message or subscribed alive it takes. Whatever the
-  producer sent before the completion is stamped no later than its clock then, which has
-  moved on from the highest stamp by the time since the SDK received it, counted, and by
-  that delivery's delay, which the margin covers - whether the clock jumped forward, which
-  the first stamp that shows it raises the highest stamp by, or stepped back, which the
-  highest stamp does not follow. A delivery delay beyond the margin is not covered: a steady
-  delay of the alive channel reads as a clock offset, and nothing measures it. After a step
-  back the session is
-  held until the producer's clock has passed where it was and the margin: a longer hold, an
-  earlier resume point and a larger recovery after a loss meanwhile, never a gap. A stamp
-  given ahead by a bad value, less than a day, lengthens the holds that follow the same way
-  while it is the highest; one more than a day ahead counts neither for the highest stamp nor
-  for what a session passes the mark with; and one less far ahead, queued ahead of a recovery's
+  producer sent before the completion is stamped no later than its clock then, which each
+  sample shows less only the delay before the SDK had it; the best sample counts, so one that
+  waited in a session's queue, stamped higher but taken late, shortens nothing. A delay of the
+  best sample beyond the margin is not covered: a steady delay of the alive channel reads as a
+  clock offset, and nothing measures it. A stamp
+  given ahead by a bad value, less than a day, lengthens every hold after it by as much, for
+  as long as the SDK runs; one more than a day ahead counts neither as a sample nor for what
+  a session passes the mark with, and a producer whose clock runs steadily more than a day
+  ahead therefore never releases a hold of a session that takes no `snapshot_complete`; and one less far ahead, queued ahead of a recovery's
   payload and taken after its completion, releases its hold: the feed's stamps are trusted, as
   for the checkpoints. A producer clock that steps back or jumps forward, as opposed to
   running steadily ahead or behind, is not handled: points and holds assume the producer's
