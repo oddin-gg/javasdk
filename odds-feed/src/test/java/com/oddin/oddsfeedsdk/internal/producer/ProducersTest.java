@@ -23,6 +23,8 @@ import java.time.InstantSource;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Date;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -169,6 +171,63 @@ class ProducersTest {
         assertThat(producers.enableEpochAt(1L, producers.stateChanges()))
                 .as("arrived after it")
                 .isEqualTo(enabled);
+    }
+
+    @Test
+    void theListenerHearsEachChangeOfAProducersStateOnceAndNothingElse() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        List<String> heard = new CopyOnWriteArrayList<>();
+        producers.listen((id, enabled) -> heard.add(id + (enabled ? " enabled" : " disabled")));
+
+        producers.setProducerState(1L, true);
+        producers.setProducerState(1L, false);
+        producers.setProducerState(1L, false);
+        producers.setProducerState(99L, false);
+        producers.setProducerState(1L, true);
+        assertThat(heard).containsExactly("1 disabled", "1 enabled");
+    }
+
+    /**
+     * Two threads change one producer at once: the listener hears the changes in the order they were made. The
+     * first change's listener is held until the second thread waits; without the lock the second change would be
+     * heard first.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theListenerHearsTheChangesOfTwoThreadsInTheOrderTheyWereMade() throws InterruptedException {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        List<Boolean> heard = new CopyOnWriteArrayList<>();
+        var inListener = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        producers.listen((id, enabled) -> {
+            if (!enabled) {
+                inListener.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            heard.add(enabled);
+        });
+        Thread disabling = Thread.ofPlatform().start(() -> producers.setProducerState(1L, false));
+        Thread enabling = Thread.ofPlatform().unstarted(() -> producers.setProducerState(1L, true));
+        try {
+            assertThat(inListener.await(30, TimeUnit.SECONDS)).isTrue();
+            enabling.start();
+            // the second change waits for the lock, or, without it, is made and heard at once
+            while (enabling.getState() != Thread.State.WAITING && enabling.getState() != Thread.State.TERMINATED) {
+                Thread.onSpinWait();
+            }
+        } finally {
+            release.countDown();
+        }
+        disabling.join();
+        enabling.join();
+        assertThat(heard).containsExactly(false, true);
+        assertThat(producers.isProducerEnabled(1L)).isTrue();
     }
 
     @ParameterizedTest
