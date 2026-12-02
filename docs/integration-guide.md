@@ -210,11 +210,15 @@ Before you take the feed to production:
       that have none; any other interest takes those of its own node, or, with no node id, of
       the instances that have none. The SDK drops what it did not ask for, counts it as `recovery.unknown_completions`, and logs the first at INFO, with
       this advice, and the rest at DEBUG. A distinct node id on every instance ends it.
-- [ ] **A queue length limit on the broker above the prefetch.** The SDK does not declare an
-      `x-max-length` for its queues; the broker's operator may set one. If it is not larger than
-      the configured prefetch (200 by default), the broker silently drops the oldest ready messages
-      of a session that falls behind, and the SDK cannot see it. Check the limit that applies to
-      you, and raise the prefetch only below it.
+- [ ] **The broker's queue length limit that applies to you.** The SDK does not declare an
+      `x-max-length` for its queues; the broker's operator may set one. RabbitMQ counts only ready
+      messages toward it, not the unacknowledged ones a session holds under the prefetch, and by
+      default drops the oldest ready message of a queue that is over the limit. So the limit is no
+      condition on the prefetch, and a limit above the prefetch does not prevent the loss: it decides
+      how much backlog a session that falls behind can build before the broker drops its oldest
+      messages. The SDK does not see those messages unless the session falls behind enough to be
+      reported as delayed; a later release recovers them. Ask for the limit that applies to you and
+      keep your listeners fast enough for it.
 - [ ] **A memory budget per session.** A session holds at most `prefetch` messages, each at most
       `maximumMessageSize`, so its queue holds at most their product: 200 x 1 MiB = 200 MiB by
       default. On top of that the AMQP client assembles a body before the SDK can see its size, up
