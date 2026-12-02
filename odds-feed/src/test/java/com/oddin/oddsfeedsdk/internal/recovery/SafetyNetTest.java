@@ -638,6 +638,30 @@ class SafetyNetTest {
                 .hasSize(1);
     }
 
+    /**
+     * The client disabled and enabled a producer after the net asked for its recoveries, and the actor handles the
+     * last acceptance before the facts of both changes: the enable opens the gap of the disabled time, which the
+     * recovery the net asked for does not cover, so the reset is not made and spent before it.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableAndAnEnableNotHandledYetCancelTheResetAtTheLastAcceptance() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        int before = feed.calls.size();
+        stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        feed.accept(feed.lastSnapshot(PRE));
+
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, false);
+        feed.producers.setProducerState(LIVE, true);
+        feed.accept(feed.lastSnapshot(LIVE));
+        assertThat(feed.resets).as("not made").isEmpty();
+        assertThat(feed.failureReasons).containsExactly("producer state changed");
+
+        feed.handOverChanges();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+    }
+
     @Test
     void aProducerEnabledSinceTheNetAskedForItsRecoveriesCancelsTheResetAtTheLastAcceptance() {
         Harness feed = Harness.upWith(MessageInterest.ALL);
