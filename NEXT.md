@@ -419,10 +419,13 @@ because the health event itself would queue behind the wedge.
 - When a session closes, its channel closes. Unacknowledged messages on that channel
   are dropped by the broker together with the exclusive queue. That is intended.
 - The broker's own queue length limit is set by the operator, not by the SDK. The SDK
-  does not declare `x-max-length`. The operator's limit must be larger than the
-  configured prefetch, otherwise the broker drops the oldest ready messages silently
-  and the safety net cannot see it; the configuration documentation and the onboarding
-  checklist say so.
+  does not declare `x-max-length`. The broker counts only ready messages toward it, not
+  the unacknowledged ones held under the prefetch, and `x-overflow` defaults to
+  `drop-head`, so a limit above the prefetch does not prevent a loss. The limit decides
+  how much backlog a session that falls behind can build before the broker drops its
+  oldest messages. The SDK does not see those messages unless the session falls behind
+  enough to be reported as delayed; a later release recovers them. The configuration
+  documentation and the onboarding checklist say so.
 
 ### REST
 
@@ -1975,7 +1978,7 @@ group by group.
 30. Logging cleanup, done: levels and throttling, one wording, and the logger names in
     section 4, Logging. Noisy logs were a client complaint.
 31. README, examples, release notes and upgrade guide, integration guide with the
-    onboarding checklist (distinct node ids, the operator's queue limit above prefetch,
+    onboarding checklist (distinct node ids, what the operator's queue length limit drops,
     the per-session memory budget with the AMQP client's own buffer) and resuming after
     a restart, FAQ update. The upgrade guide takes its list from KNOWN-DIFFERENCES.md,
     and says what a start with the API down costs (KD-36). The replay guide says that a replay run again within the
@@ -2043,8 +2046,9 @@ Critical path: 3 to 6, then 10, then 16, then 17 to 22, then 24, then 26, then 4
 - **Shared node ids.** Two instances configured with the same node id can confuse each
   other's recoveries. The SDK cannot detect it. Documentation and the onboarding
   checklist carry the rule.
-- **Operator queue limit below prefetch.** Silent drop-head loss the SDK cannot see.
-  The onboarding checklist carries the rule.
+- **Operator queue length limit.** The broker drops the oldest ready messages of a session
+  that falls behind past the limit; the SDK does not see them unless the session is reported
+  as delayed. The onboarding checklist carries the rule.
 - **JAXB speed.** Measured in Phase 1 and settled: the JDK's StAX parser was the cost, and
   JAXB on Woodstox is about a sixth slower than a hand-written StAX reader (`benchmarks/README.md`).
 - **Two Java 8 clients.** They cannot use 1.0. The old line covers them until the
