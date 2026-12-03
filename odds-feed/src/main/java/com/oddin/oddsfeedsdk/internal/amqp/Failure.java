@@ -121,13 +121,17 @@ enum Failure {
     }
 
     private static boolean holdsToken(String text, String token) {
-        return !token.isEmpty() && forms(token).stream().anyMatch(text::contains);
+        if (token.isEmpty()) {
+            return false;
+        }
+        String upper = upperHex(text);
+        return forms(token).stream().anyMatch(form -> upper.contains(upperHex(form)));
     }
 
     /**
      * {@code text} without the token, in the forms a quoting broker, a proxy or the client library
      * can render it in: as it is, backslash-escaped for a string, and percent-encoded as a user, a
-     * path or a query value, in either case of the hex digits.
+     * path or a query value, with the hex digits of each escape in either case, mixed too.
      */
     static String redact(String text, String token) {
         if (token.isEmpty()) {
@@ -136,12 +140,35 @@ enum Failure {
         String redacted = text;
         // the longest first, so that a form that holds a shorter one is not left in pieces
         for (String form : forms(token)) {
-            redacted = redacted.replace(form, TOKEN);
+            redacted = replaced(redacted, form);
         }
         return redacted;
     }
 
-    /** The token, and what it reads as when escaped or percent-encoded, longest first. */
+    /**
+     * {@code text} with {@code form} replaced by {@link #TOKEN} wherever it is, the hex digits of its escapes in
+     * whatever case: both are compared with them in upper case, which keeps every character where it is.
+     */
+    private static String replaced(String text, String form) {
+        String upper = upperHex(text);
+        String target = upperHex(form);
+        int at = upper.indexOf(target);
+        if (at < 0) {
+            return text;
+        }
+        var out = new StringBuilder();
+        int from = 0;
+        for (; at >= 0; at = upper.indexOf(target, from)) {
+            out.append(text, from, at).append(TOKEN);
+            from = at + target.length();
+        }
+        return out.append(text, from, text.length()).toString();
+    }
+
+    /**
+     * The token, and what it reads as when escaped or percent-encoded, longest first; the hex digits of the escapes
+     * in upper case, which {@link #redact} and {@link #clean} compare in any case.
+     */
     private static List<String> forms(String token) {
         var forms = new TreeSet<String>(
                 Comparator.comparingInt(String::length).reversed().thenComparing(Comparator.naturalOrder()));
@@ -154,9 +181,6 @@ enum Failure {
             for (String bare : List.of("", USER, USER + "@", USER + "@/", USER + "@/?#[]")) {
                 forms.add(percentEncoded(text, bare));
             }
-        }
-        for (String form : List.copyOf(forms)) {
-            forms.add(lowerHex(form));
         }
         forms.remove("");
         return List.copyOf(forms);
@@ -180,15 +204,23 @@ enum Failure {
         return out.toString();
     }
 
-    /** The hex digits of the {@code %XX} escapes in lower case, the rest as it is. */
-    private static String lowerHex(String encoded) {
-        var out = new StringBuilder(encoded);
-        for (int i = 0; i + 2 < out.length(); i++) {
-            if (out.charAt(i) == '%') {
-                out.replace(i + 1, i + 3, out.substring(i + 1, i + 3).toLowerCase(Locale.ROOT));
+    /** The hex digits of the {@code %XX} escapes in upper case, the rest as it is, every character in its place. */
+    private static String upperHex(String text) {
+        if (text.indexOf('%') < 0) {
+            return text;
+        }
+        char[] chars = text.toCharArray();
+        for (int i = 0; i + 2 < chars.length; i++) {
+            if (chars[i] == '%' && isHex(chars[i + 1]) && isHex(chars[i + 2])) {
+                chars[i + 1] = Character.toUpperCase(chars[i + 1]);
+                chars[i + 2] = Character.toUpperCase(chars[i + 2]);
             }
         }
-        return out.toString();
+        return new String(chars);
+    }
+
+    private static boolean isHex(char c) {
+        return Character.digit(c, 16) >= 0 && c < 0x80;
     }
 
     /** The broker's reply code, of a connection's close or a channel's; 0 for none. */

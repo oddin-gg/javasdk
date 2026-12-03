@@ -85,6 +85,15 @@ class FailureTest {
         assertThat(Failure.redacted(refused, "secret-token").getStackTrace()).isEqualTo(refused.getStackTrace());
     }
 
+    /** A percent-encoded token is taken out with the hex digits of its escapes in any case, mixed too. */
+    @Test
+    void anEncodedTokenIsTakenOutWhateverTheCaseOfItsHexDigits() {
+        assertThat(Failure.redact("vhost '/x%2f%3F' and '/x%2F%3f' and '/x%2f%3f' for user '/?'", "/?"))
+                .isEqualTo(
+                        "vhost '/x<access token>' and '/x<access token>' and '/x<access token>' for user '<access token>'");
+        assertThat(Failure.redact("a%2fb %ZZ%2", "/")).as("the rest as it is").isEqualTo("a<access token>b %ZZ%2");
+    }
+
     /**
      * The broker, and the client library with it, put the user in more places than the reply text: in
      * a message of the exception that wraps it, in a cause, in a suppressed one, and in the forms of a
@@ -275,6 +284,8 @@ class FailureTest {
         for (String[] held : List.of(
                 new String[] {"/", "Failed to open the feed: the broker mq%2Fone:5671 refused"},
                 new String[] {"/", "Failed to open the feed: the broker mq%2fone:5671 refused"},
+                new String[] {"/?", "Failed to open the feed: the virtual host /x%2f%3F refused"},
+                new String[] {"/?", "Failed to open the feed: the virtual host /x%2F%3f refused"},
                 new String[] {"a b", "Failed to open the feed: the broker mq-a+b:5671 refused"},
                 new String[] {"it's", "Failed to open the feed: the broker said it\\'s 'down'"})) {
             String token = held[0];

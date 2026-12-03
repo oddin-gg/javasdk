@@ -227,6 +227,49 @@ class AmqpTokenLeakTest {
         soft.assertAll();
     }
 
+    /**
+     * The configured virtual host holds the token percent-encoded with the hex digits in mixed case, and the broker
+     * refuses it: what the open throws holds that form nowhere, neither in the SDK's text around the broker's reason,
+     * which names the virtual host, nor in the reason, which quotes it.
+     */
+    @Test
+    @Timeout(value = 120, threadMode = SEPARATE_THREAD)
+    void aRefusedOpenTellsNoMixedCaseEscapeOfTheTokenInTheVirtualHost() {
+        String token = "/?";
+        String mixed = "%2f%3F";
+        var base = AmqpTransportTest.settings(feed, 10, 1 << 20);
+        var settings = new AmqpSettings(
+                base.host(),
+                base.port(),
+                base.virtualHost() + "-" + mixed,
+                token,
+                base.tls(),
+                base.connectionName(),
+                base.prefetch(),
+                base.maxMessageSize(),
+                base.heartbeat(),
+                base.connectTimeout(),
+                base.firstBackoff(),
+                base.maxBackoff(),
+                base.resourceBackoff());
+        var events = new Recorded();
+        try (var transport = new AmqpTransport(settings, FakeFeed.EXCHANGE, events, null, FeedClock.system(), WINDOW)) {
+            transport.addSession(RoutingKeys.forSession(MessageInterest.ALL, List.of(), null, true));
+            var thrown = assertThatThrownBy(transport::open)
+                    .isInstanceOf(InitException.class)
+                    .actual();
+            var soft = new SoftAssertions();
+            for (Throwable reachable : TokenForms.reachable(thrown)) {
+                soft.assertThat(String.valueOf(reachable.getMessage()))
+                        .as("the message of " + reachable.getClass().getName())
+                        .isNotEmpty()
+                        .doesNotContainIgnoringCase("%2f%3f");
+            }
+            soft.assertThat(thrown.getMessage()).as("the failure is told").startsWith("Failed to open the feed");
+            soft.assertAll();
+        }
+    }
+
     /** The forms differ for the token that has a user, a path and a query of its own, so the test tells them apart. */
     @Test
     void theFormsOfATokenWithReservedCharactersAreSeveral() {
