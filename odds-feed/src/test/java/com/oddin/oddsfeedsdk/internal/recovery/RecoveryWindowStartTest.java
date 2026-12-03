@@ -31,6 +31,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.Nullable;
@@ -983,53 +984,13 @@ class RecoveryWindowStartTest {
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void anAliveStampedAheadJoinedWithOneOnTimeMovesTheFirstRecoveryPastNothing() throws InterruptedException {
-        firstRecoveryOfTwoJoinedAlivesStartsAtTheClientsStart(false);
-    }
-
-    /**
-     * As above, with the producer disabled when the alives come, and the client enabling it after the actor has told
-     * the machine the slot's offsets, before it hands the alives over. The offsets are of the producer's clock, kept
-     * while it is disabled: the first recovery starts at the client's start, not an hour past the producer's clock,
-     * where the latest alive's offset alone would put the window's start.
-     */
-    @Test
-    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-    void theOffsetsOfAlivesJoinedWhileTheProducerWasDisabledHoldTheWindowsStartOnceItIsEnabled()
-            throws InterruptedException {
-        firstRecoveryOfTwoJoinedAlivesStartsAtTheClientsStart(true);
-    }
-
-    /**
-     * The two alives joined in one slot, and the first recovery of prematch after them.
-     *
-     * @param disabled whether the producer is disabled until the actor has told the machine the slot's offsets
-     */
-    private static void firstRecoveryOfTwoJoinedAlivesStartsAtTheClientsStart(boolean disabled)
-            throws InterruptedException {
         var clock = new Harness.Clock();
         var feedClock = FeedClock.following(clock);
         var producers = new Producers(Harness.list(60), clock);
         long start = clock.millis() - Duration.ofMinutes(30).toMillis();
         producers.setProducerRecoveryFromTimestamp(PRE, start);
-        if (disabled) {
-            producers.setProducerState(PRE, false);
-        }
         var requests = new LinkedBlockingQueue<Optional<Instant>>();
-        RecoveryRequests api = new RecoveryRequests() {
-            @Override
-            public void postRecovery(
-                    String producer, long requestId, @Nullable Instant after, Cancellation cancellation) {
-                requests.add(Optional.ofNullable(after));
-            }
-
-            @Override
-            public void postEventOddsRecovery(
-                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
-
-            @Override
-            public void postEventStatefulRecovery(
-                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
-        };
+        RecoveryRequests api = recordingStarts(requests);
         var taken = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var holds = new AtomicBoolean(true);
@@ -1052,13 +1013,6 @@ class RecoveryWindowStartTest {
                             actor.alive(producerId, generatedAt, markAt, received, subscribed);
                             joined.countDown();
                         })) {
-            var enabled = new AtomicBoolean(!disabled);
-            // the client's enabling, between the slot's offsets and the rest of its handling
-            actor.afterOffsets = () -> {
-                if (enabled.compareAndSet(false, true)) {
-                    producers.setProducerState(PRE, true);
-                }
-            };
             actor.beforeHandle = fact -> {
                 if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
                     taken.countDown();
@@ -1095,8 +1049,86 @@ class RecoveryWindowStartTest {
                     .as("the first recovery's start: the client's, before the producer's clock")
                     .contains(Instant.ofEpochMilli(start));
             assertThat(start).isLessThanOrEqualTo(onTime);
-            assertThat(enabled).as("enabled by then").isTrue();
         }
+    }
+
+    /**
+     * The client's start half an hour back, and prematch disabled: its first alive comes on time while it is
+     * disabled, and tells the producer's clock alone. The client enables it, and the next alive, ten seconds later,
+     * is stamped two hours ahead. The offset of the alive of the disabled producer is kept, as it is of the
+     * producer's clock, which runs while the client has it disabled: the first recovery starts at the client's start,
+     * not an hour past the producer's clock, where the latest alive's offset alone would put the window's start.
+     * Through the real alive dispatcher and actor.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theOffsetOfAnAliveOfADisabledProducerHoldsTheWindowsStartOnceItIsEnabled() throws InterruptedException {
+        var clock = new Harness.Clock();
+        var feedClock = FeedClock.following(clock);
+        var producers = new Producers(Harness.list(60), clock);
+        long start = clock.millis() - Duration.ofMinutes(30).toMillis();
+        producers.setProducerRecoveryFromTimestamp(PRE, start);
+        producers.setProducerState(PRE, false);
+        var requests = new LinkedBlockingQueue<Optional<Instant>>();
+        var handed = new Semaphore(0);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+                var actor = new RecoveryActor(
+                        producers,
+                        Harness.settings(),
+                        recordingStarts(requests),
+                        new RecoveryEvents() {},
+                        workers,
+                        feedClock,
+                        new Random(1),
+                        RecoveryActor.CONTROL_CAPACITY,
+                        RecoveryActor.SAMPLE_CAPACITY);
+                var dispatcher = new AliveDispatcher(
+                        FeedDecoder.lenient(FeedDecoder.DEFAULT_MAX_BYTES),
+                        new ClockOffsets(producers),
+                        (producerId, generatedAt, markAt, received, subscribed) -> {
+                            actor.alive(producerId, generatedAt, markAt, received, subscribed);
+                            handed.release();
+                        })) {
+            actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), new OpenTransport());
+            dispatcher.start();
+            actor.start();
+            actor.up();
+            long onTime = clock.millis();
+            dispatcher.accept(delivery(onTime, feedClock.stamp()));
+            // in the actor's queue before the enable's fact
+            assertThat(handed.tryAcquire(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the alive of the disabled producer handed to the actor")
+                    .isTrue();
+            producers.setProducerState(PRE, true);
+            clock.advance(Duration.ofSeconds(10));
+            dispatcher.accept(delivery(clock.millis() + Duration.ofHours(2).toMillis(), feedClock.stamp()));
+
+            Optional<Instant> after = requests.poll(WAIT_SECONDS, TimeUnit.SECONDS);
+            assertThat(after).as("the first recovery within the wait").isNotNull();
+            assertThat(after)
+                    .as("the first recovery's start: the client's, before the producer's clock")
+                    .contains(Instant.ofEpochMilli(start));
+            assertThat(start).isLessThanOrEqualTo(onTime);
+        }
+    }
+
+    /** The REST side of the recoveries: each recovery's start, none for a full snapshot, into {@code starts}. */
+    private static RecoveryRequests recordingStarts(BlockingQueue<Optional<Instant>> starts) {
+        return new RecoveryRequests() {
+            @Override
+            public void postRecovery(
+                    String producer, long requestId, @Nullable Instant after, Cancellation cancellation) {
+                starts.add(Optional.ofNullable(after));
+            }
+
+            @Override
+            public void postEventOddsRecovery(
+                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
+
+            @Override
+            public void postEventStatefulRecovery(
+                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
+        };
     }
 
     /** A subscribed alive of the prematch producer stamped {@code stamp}, received at {@code received}. */

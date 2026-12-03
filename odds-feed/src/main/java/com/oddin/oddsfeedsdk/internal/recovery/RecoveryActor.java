@@ -180,8 +180,6 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Runnable beforeSamplePoll = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
-    /** A test's hook, run in the handling of a slot of alives once their offsets are told, before the rest. */
-    volatile Runnable afterOffsets = () -> {};
     /** A test's hook, run before each take from the event recovery requests. */
     volatile Runnable beforeRequestPoll = () -> {};
     /** A test's hook, run in start() once it has the start, before the thread starts. */
@@ -449,8 +447,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     /**
      * An alive, never dropped but never queued one by one either: it joins its producer's slot, and
      * the slot is queued once until the actor takes it. A flood of alives costs one slot per
-     * producer of the list; one of a producer the list does not have is counted and dropped, and one that comes
-     * while the client has the producer disabled is dropped, as the dispatchers drop its messages.
+     * producer of the list; one of a producer the list does not have is counted and dropped. One that comes while
+     * the client has the producer disabled tells the machine its offset alone, for the stateful recovery window's
+     * start: the producer's clock runs whatever the client's state of it, but the dispatchers drop its messages, and
+     * the alive says nothing of its status.
      */
     @Override
     public void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
@@ -480,26 +480,28 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 return;
             }
             // as it was delivered, before the machine reads the producer's state: an alive that came while the client
-            // had the producer disabled is dropped, as the dispatchers drop its messages, however long it waited in the
-            // alive dispatcher or here, so it takes no place in the slot of those that come after the enable; one that
-            // came before a change counts in its epoch
+            // had the producer disabled tells its offset alone, however long it waited in the alive dispatcher or
+            // here, so it takes no place in the slot of those that come after the enable; one that came before a
+            // change counts in its epoch
             long epoch = producers.enableEpochAt(producerId, stateChanges);
-            if (!producers.enabledIn(producerId, epoch)) {
-                return;
-            }
+            boolean counts = producers.enabledIn(producerId, epoch);
             var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
             var fresh = new boolean[1];
             alives.compute(producerId, (id, slot) -> {
                 AliveSlot joined = slot;
                 if (joined == null) {
                     fresh[0] = true;
-                    joined = new AliveSlot(alive);
-                } else if (!producers.enabledIn(producerId, joined.first().epoch())) {
-                    // the slot's alives came before a disable and an enable since, which the machine ignores: they
-                    // take no place among those after, the first unsubscribed one say, and the fact queued serves
-                    joined = new AliveSlot(alive);
+                    joined = new AliveSlot();
+                } else {
+                    AliveSlot.Seen first = joined.first();
+                    if (first != null && !producers.enabledIn(producerId, first.epoch())) {
+                        // the slot's alives came before a disable and an enable since, which the machine ignores: they
+                        // take no place among those after, the first unsubscribed one say, and the fact queued serves;
+                        // their offsets are kept
+                        joined.forgetStatus();
+                    }
                 }
-                joined.add(alive);
+                joined.add(alive, counts);
                 return joined;
             });
             if (fresh[0]) {
@@ -952,7 +954,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * fact the machine has not handled yet: the slot then waits, and that fact hands it over once handled. So an
      * alive is handled after the changes made before it, whatever place its slot's fact had in the queue: the place
      * of a slot an alive after a disable and an enable started again, which was queued before both, or of one whose
-     * alive came between a change and its post.
+     * alive came between a change and its post. A slot of alives that tell their offsets alone waits for nothing:
+     * the offsets do not depend on the client's state of the producer.
      *
      * @param closing the closing actor has handled every fact left: a slot that waits for a change posted after the
      *     close, which it will not hear of, is handed over as it stands, so an unsubscribed alive in it still takes
@@ -962,7 +965,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         long heard = machine.stateEpoch(producer);
         var taken = new AliveSlot[1];
         alives.computeIfPresent(producer, (id, slot) -> {
-            if (!closing && producers.arrivedAfterUnheardChange(id, slot.first().epoch(), heard)) {
+            AliveSlot.Seen first = slot.first();
+            if (!closing && first != null && producers.arrivedAfterUnheardChange(id, first.epoch(), heard)) {
                 return slot;
             }
             taken[0] = slot;
@@ -975,11 +979,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         // every alive's offset before any of them can ask for a recovery: the window's start is
         // read by the earliest clock they show, not by the latest alive's alone
         for (AliveSlot.Seen alive : slot.all()) {
-            machine.offsetSeen(producer, alive.generatedAt(), alive.received(), alive.epoch());
+            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
         }
-        afterOffsets.run();
         AliveSlot.Seen first = slot.first();
-        machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received(), first.epoch());
+        if (first != null) {
+            machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received(), first.epoch());
+        }
         AliveSlot.Seen lowest = slot.lowest();
         if (lowest != null && !lowest.equals(first)) {
             machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received(), lowest.epoch());
@@ -1206,12 +1211,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * the last subscribed one before the first unsubscribed one, where a gap starts; that first
      * unsubscribed one, which opens the gap; and the latest. And, for the machine's first alive of the
      * producer (see {@link RecoveryMachine#clockSeen}), the first, received earliest, and the one that
-     * shows the producer's clock earliest at its own receipt. And every alive, the newest {@link
-     * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by
-     * (see {@link RecoveryMachine#offsetSeen}). Its alives came while the producer was enabled, in one period
-     * between a disable and the next: an alive after a disable and an enable starts the slot again. Guarded by its
-     * map's compute. Not private for a test: the machine keeps no more offsets either, so the slot's own cap, which
-     * bounds what a flood holds, shows nowhere else.
+     * shows the producer's clock earliest at its own receipt. Those count: they came while the producer was enabled,
+     * in one period between a disable and the next, and an alive after a disable and an enable forgets them. And
+     * every alive, also one that came while the client had the producer disabled, the newest {@link
+     * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by (see
+     * {@link RecoveryMachine#offsetSeen}): the producer's clock runs whatever the client's state of it. Guarded by
+     * its map's compute. Not private for a test: the machine keeps no more offsets either, so the slot's own cap,
+     * which bounds what a flood holds, shows nowhere else.
      */
     static final class AliveSlot {
         record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
@@ -1221,26 +1227,36 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             }
         }
 
-        private final Seen first;
-        private Seen latest;
+        /** The alive that came first of those that count, null while none has, or since they were forgotten. */
+        private @Nullable Seen first;
+
+        private @Nullable Seen latest;
         private @Nullable Seen lastSubscribedBeforeUnsubscribed;
         private @Nullable Seen firstUnsubscribed;
         /** Whether an alive came after the first unsubscribed one. */
         private boolean afterUnsubscribed;
-        /** The alive with the earliest point, the earlier received of two that tie; none without a positive stamp. */
+        /**
+         * The alive that counts with the earliest point, the earlier received of two that tie; none without a positive
+         * stamp.
+         */
         private @Nullable Seen lowest;
         /** Every alive, oldest first, the newest {@link RecoveryMachine#OFFSETS_KEPT} of them. */
         private final ArrayDeque<Seen> all = new ArrayDeque<>();
 
-        AliveSlot(Seen first) {
-            this.first = first;
-            this.latest = first;
-        }
-
-        void add(Seen alive) {
+        /**
+         * An alive joins: for its offset always, and, when it {@code counts}, as an alive of the producer: it came in
+         * an enable epoch the producer was enabled in.
+         */
+        void add(Seen alive, boolean counts) {
             all.addLast(alive);
             if (all.size() > RecoveryMachine.OFFSETS_KEPT) {
                 all.removeFirst();
+            }
+            if (!counts) {
+                return;
+            }
+            if (first == null) {
+                first = alive;
             }
             if (alive.generatedAt() > 0 && (lowest == null || alive.point() < lowest.point())) {
                 lowest = alive;
@@ -1255,37 +1271,51 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             latest = alive;
         }
 
+        /** The alives that count are forgotten; their offsets are kept. */
+        void forgetStatus() {
+            first = null;
+            lowest = null;
+            latest = null;
+            lastSubscribedBeforeUnsubscribed = null;
+            firstUnsubscribed = null;
+            afterUnsubscribed = false;
+        }
+
         /** Every alive, in the order they came, the newest {@link RecoveryMachine#OFFSETS_KEPT} of a flood. */
         Collection<Seen> all() {
             return all;
         }
 
-        /** The alive that came first. */
+        /** The alive that came first of those that count, or null for none. */
+        @Nullable
         Seen first() {
             return first;
         }
 
-        /** The alive that shows the producer's clock earliest at its receipt, or null for none. */
+        /** The alive that counts that shows the producer's clock earliest at its receipt, or null for none. */
         @Nullable
         Seen lowest() {
             return lowest;
         }
 
-        /** What to hand the machine, in the order the alives came. */
+        /** What to hand the machine of the alives that count, in the order they came; none when none counts. */
         List<Seen> inOrder() {
             var seen = new ArrayList<Seen>(3);
             Seen before = lastSubscribedBeforeUnsubscribed;
             Seen unsubscribed = firstUnsubscribed;
+            Seen last = latest;
             if (unsubscribed == null) {
-                seen.add(latest);
+                if (last != null) {
+                    seen.add(last);
+                }
                 return seen;
             }
             if (before != null) {
                 seen.add(before);
             }
             seen.add(unsubscribed);
-            if (afterUnsubscribed) {
-                seen.add(latest);
+            if (afterUnsubscribed && last != null) {
+                seen.add(last);
             }
             return seen;
         }
