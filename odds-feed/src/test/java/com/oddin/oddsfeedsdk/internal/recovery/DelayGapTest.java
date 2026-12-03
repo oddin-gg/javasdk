@@ -1696,6 +1696,47 @@ class DelayGapTest {
     }
 
     /**
+     * The late start kept through the disable joins the enable's gap, the earlier start winning, and the one recovery
+     * the enable asks for covers both: once it completes and the lane is on time, the producer is up and nothing more
+     * is asked.
+     */
+    @Test
+    void theEnablesRecoveryCoversTheLateStartKeptThroughTheDisable() {
+        long from = lateLane();
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(PRE, true);
+        assertThat(keepsLateStart(1)).as("joined with the enable's gap").isFalse();
+        assertThat(feed.machine.delayGap(1, PRE)).isTrue();
+        feed.alive(PRE);
+        Outbox.Call.Snapshot recovery = last();
+        assertThat(recovery.after()).as("from the earlier start").isEqualTo(at(from));
+        int asked = snapshots();
+        feed.complete(recovery, 1);
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        assertThat(snapshots()).as("nothing more asked").isEqualTo(asked);
+        assertThat(down()).isFalse();
+    }
+
+    /** A lane still late after the enable's recovery went out keeps a new late start, asked for once it is on time. */
+    @Test
+    void aLaneStillLateAfterTheEnableKeepsANewLateStart() {
+        lateLane();
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(PRE, true);
+        feed.alive(PRE);
+        Outbox.Call.Snapshot recovery = last();
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, LATE_BY);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.machine.genuinelyLate(1, PRE)).isTrue();
+        feed.complete(recovery, 1);
+        assertThat(down()).as("down for the new late start").isTrue();
+    }
+
+    /**
      * A lane's silence counts from the producer's enable when that is later than its last take: it is not quiet, nor
      * late, for what its session dropped while the client had the producer disabled, neither at the tick nor as the
      * feed begins to close.
