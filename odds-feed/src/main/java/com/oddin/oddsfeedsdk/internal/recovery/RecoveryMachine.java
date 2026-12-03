@@ -450,6 +450,11 @@ final class RecoveryMachine {
         quietLanesAtClose();
     }
 
+    /** Whether the feed has begun to close ({@link #closing}). */
+    boolean closingBegun() {
+        return closing;
+    }
+
     /**
      * Once the feed is closing, each lane that has turned quiet - it took nothing for longer than the maximum
      * inactivity while its producer's alives say it sends - keeps where it was late from, as the tick's look would
