@@ -3418,6 +3418,35 @@ class RecoveryMachineTest {
         assertThat(split.producers.isProducerDown(LIVE)).isFalse();
     }
 
+    /**
+     * The low priority session discards the payload of live's first recovery while the machine remembers it, and
+     * the retry completes; eight more recoveries complete after it, and the machine forgets the first, while the
+     * session is still behind its payload. The session's dispatcher, which has forgotten it too, tells the discard
+     * again: it was told already, and asks for nothing more.
+     */
+    @Test
+    @Timeout(60)
+    void aDiscardToldWhileTheMachineRememberedTheRecoveryAsksForNothingWhenToldAgainOnceItIsForgotten() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        assertThat(split.snapshots(LIVE)).as("asked for again").hasSize(2);
+        split.complete(split.lastSnapshot(LIVE), 1);
+        for (int more = 0; more < 8; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        assertThat(split.snapshots(LIVE)).hasSize(10);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+
+        assertThat(split.snapshots(LIVE)).as("nothing more asked for").hasSize(10);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
     @Test
     void aDiscardOfARequestTheMachineNoLongerRemembersAsksForNothingOnceTheLaneHasPassedWhatTheRecoveriesSent() {
         var split = splitFeed();

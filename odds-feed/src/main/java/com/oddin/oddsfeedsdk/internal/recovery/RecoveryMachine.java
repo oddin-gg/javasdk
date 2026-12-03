@@ -1294,7 +1294,8 @@ final class RecoveryMachine {
      * lane may still hold what a completed recovery sent ({@link Lane#owed}), the request may be one of those, and
      * the lane gets the gap from where its queue may hold them from ({@link #heldFrom}), as for a completed recovery
      * the machine remembers; the cost when it was none of them is one recovery more. Once per request among the
-     * lane's last eight such, so one told again asks for nothing the gap does not ask for. A lane that has passed
+     * lane's last eight such, so one told again asks for nothing the gap does not ask for; a completed recovery whose
+     * discard the lane told while the machine remembered it is among them once it is forgotten. A lane that has passed
      * what every completed recovery sent holds none of their messages any more: the request was none of them.
      */
     private void forgottenDiscarded(Track track, SessionState session, long requestId) {
@@ -2157,7 +2158,11 @@ final class RecoveryMachine {
         long start = recoveryStart(track, active);
         // a snapshot complete a session saw says all the recovery sent is published: see Lane.owed
         boolean marked = !active.seen.isEmpty();
-        remember(track.finished, new Finished(active.requestId, active.seq, start, active.discarded, marked));
+        Finished forgotten =
+                remember(track.finished, new Finished(active.requestId, active.seq, start, active.discarded, marked));
+        if (forgotten != null) {
+            forgetDiscards(track, forgotten);
+        }
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
@@ -2343,10 +2348,25 @@ final class RecoveryMachine {
         }
     }
 
-    private static <T> void remember(ArrayDeque<T> remembered, T one) {
+    /** Remembers {@code one} first, and forgets the oldest beyond {@link #ENDED_REMEMBERED}: that one, or null. */
+    private static <T> @Nullable T remember(ArrayDeque<T> remembered, T one) {
         remembered.addFirst(one);
-        if (remembered.size() > ENDED_REMEMBERED) {
-            remembered.removeLast();
+        return remembered.size() > ENDED_REMEMBERED ? remembered.removeLast() : null;
+    }
+
+    /**
+     * A completed recovery the machine forgets: the sessions whose discard of it was told already, or that lost
+     * their queue back to where it began, keep its request id among their forgotten discards, so the discard told
+     * again once it is forgotten asks for nothing the lane's gap does not already ask for (see {@link
+     * #forgottenDiscarded}), as it asked for nothing while it was remembered.
+     */
+    private void forgetDiscards(Track track, Finished forgotten) {
+        for (int id : forgotten.discarded()) {
+            SessionState session = sessions.get(id);
+            Lane lane = session == null ? null : session.lanes.get(track.id);
+            if (lane != null && !lane.forgottenDiscards.contains(forgotten.requestId())) {
+                remember(lane.forgottenDiscards, forgotten.requestId());
+            }
         }
     }
 
@@ -3556,8 +3576,9 @@ final class RecoveryMachine {
          */
         long markedSeq;
         /**
-         * The request ids of the last discards the machine no longer remembered the request of and acted on, newest
-         * first, at most {@code ENDED_REMEMBERED}: one told again asks for nothing more. See {@link
+         * The request ids of the last discards the machine no longer remembered the request of and acted on, and of
+         * the completed recoveries it forgot after the session's discard of them was told ({@link #forgetDiscards}),
+         * newest first, at most {@code ENDED_REMEMBERED}: one told again asks for nothing more. See {@link
          * #forgottenDiscarded}.
          */
         final ArrayDeque<Long> forgottenDiscards = new ArrayDeque<>();
