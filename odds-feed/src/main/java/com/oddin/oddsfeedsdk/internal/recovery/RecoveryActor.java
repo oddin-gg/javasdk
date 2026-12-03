@@ -205,8 +205,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Duration finishWait = FINISH_WAIT;
     /** A test's hook, run as the machine closes, on the thread that closes it. */
     volatile Runnable beforeMachineClose = () -> {};
-    /** The sample the actor took off its queue as the close came, read at the close; the actor's thread only. */
-    private @Nullable Fact takenAtClose;
+    /**
+     * The sample the actor has taken off its queue and not handled: held while it yields to the essential facts, or
+     * taken as the close came; read at the close ({@link #readSamplesAtClose}), or before its session's closure
+     * ({@link #readSamplesBeforeClosure}). The actor's thread only.
+     */
+    private @Nullable Fact heldSample;
     /** The turns the actor has taken; for the watchdog and a test. */
     private final AtomicLong turns = new AtomicLong();
     /** The facts that failed, one line each in a thousand; the rest are debug. */
@@ -741,8 +745,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 turnedAt = BusySince.now();
                 turns.incrementAndGet();
                 boolean worked = drainEssential();
-                worked |= drainLesser(control, REQUESTS_PER_TURN, beforeRequestPoll);
-                worked |= drainLesser(samples, SAMPLES_PER_TURN, beforeSamplePoll);
+                worked |= drainLesser(control, false, REQUESTS_PER_TURN, beforeRequestPoll);
+                worked |= drainLesser(samples, true, SAMPLES_PER_TURN, beforeSamplePoll);
                 long now = nanos.getAsLong();
                 if (now - nextTick >= 0) {
                     handle(new Fact.Tick());
@@ -906,13 +910,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     }
 
     /**
-     * Reads the samples the actor holds as it closes, not handled - the one it took off the queue as the close came,
-     * then those still queued - for a late one that takes its lane's point back ({@link
-     * RecoveryMachine#sampleAtClose}), and publishes the points.
+     * Reads the samples the actor holds as it closes, not handled - the one it took off the queue, as the close came
+     * or before the essential facts it yields to, then those still queued - for a late one that takes its lane's
+     * point back ({@link RecoveryMachine#sampleAtClose}), and publishes the points.
      */
     private void readSamplesAtClose() {
-        Fact taken = takenAtClose;
-        takenAtClose = null;
+        Fact taken = heldSample;
+        heldSample = null;
         if (taken != null) {
             sampleAtClose(taken);
         }
@@ -921,6 +925,34 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             sampleAtClose(fact);
         }
         publishResumePoints("the samples read at the close", false);
+    }
+
+    /**
+     * Before a session's closure once the feed is closing, while the actor still runs: reads the samples of that
+     * session the actor holds, not handled - the one it took off the queue before the essential facts it yields to,
+     * then those still queued - as {@link #readSamplesAtClose} reads them at the close, and publishes the points. The
+     * closure takes the session's lanes, and with them where a late one would take the point back to. The other
+     * sessions' samples stay queued, to be handled.
+     */
+    private void readSamplesBeforeClosure(int session) {
+        Fact held = heldSample;
+        if (held != null && ofSession(held, session)) {
+            heldSample = null;
+            sampleAtClose(held);
+        }
+        // in the order they were queued; the queue's lock is held only to take them out
+        var queued = new ArrayList<Fact>();
+        samples.removeIf(fact -> ofSession(fact, session) && queued.add(fact));
+        queued.forEach(this::sampleAtClose);
+        publishResumePoints("the samples read before a session's closure", false);
+    }
+
+    private static boolean ofSession(Fact fact, int session) {
+        return switch (fact) {
+            case Fact.Processed message -> message.session() == session;
+            case Fact.SessionAlive alive -> alive.session() == session;
+            default -> false;
+        };
     }
 
     private void sampleAtClose(Fact fact) {
@@ -999,9 +1031,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * fact is taken, not only before: whoever posted the essential fact and then this one put the
      * essential fact in first, so once this one is taken, that one is there to see.
      *
+     * @param sample whether the queue is the samples': one taken is held while the actor yields ({@link #heldSample})
      * @param beforePoll a test's hook, run between the look at the essential queue and the take
      */
-    private boolean drainLesser(Queue<Fact> queue, int most, Runnable beforePoll) {
+    private boolean drainLesser(Queue<Fact> queue, boolean sample, int most, Runnable beforePoll) {
         int taken = 0;
         while (taken < most && !closed && essential.isEmpty()) {
             beforePoll.run();
@@ -1009,17 +1042,26 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             if (fact == null) {
                 break;
             }
+            taken++;
+            if (sample) {
+                // held while the actor yields: its session's closure among the essential facts reads it first
+                heldSample = fact;
+            }
             drainEssential();
+            if (sample) {
+                fact = heldSample;
+                if (fact == null || closed) {
+                    // read at a closure already; or taken as the close came, and read at the close, not handled
+                    continue;
+                }
+                heldSample = null;
+            }
             if (!closed) {
                 handle(fact);
             } else if (fact instanceof Fact.RecoverEvent recover) {
                 // taken from the queue the close drains: answered here instead
                 Replies.complete(recover.reply(), null);
-            } else {
-                // a sample taken as the close came: read at the close, not handled
-                takenAtClose = fact;
             }
-            taken++;
         }
         return taken > 0;
     }
@@ -1049,6 +1091,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 }
                 case Fact.Closed(var session) -> {
                     transports.remove(session);
+                    if (machine.closingBegun()) {
+                        // the feed closes its sessions once it is closing, while the actor still runs: a late
+                        // sample of this one, held or queued, is read before its lanes go
+                        readSamplesBeforeClosure(session);
+                    }
                     machine.sessionClosed(session);
                 }
                 case Fact.Start(var at) -> machine.start(at);
