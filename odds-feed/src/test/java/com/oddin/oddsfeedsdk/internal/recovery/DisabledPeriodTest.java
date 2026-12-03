@@ -13,6 +13,8 @@ import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * What a producer missed while the client had it disabled: at the disable each session remembers where it had got
@@ -882,6 +884,40 @@ class DisabledPeriodTest {
                         "the restart's recovery from %s, the published point %s: nothing after %s skipped",
                         after, point, Instant.ofEpochMilli(droppedFrom))
                 .isTrue();
+    }
+
+    /**
+     * The client's start lies ahead of the producer's clock, which runs ten seconds behind the SDK's, and the
+     * producer is disabled for half a minute before its first alive: that alive places the disable on the producer's
+     * clock, ten seconds before the SDK's time of it, whether the machine handles it after the disable's fact or,
+     * with the actor behind, before it.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(60)
+    void theFirstAliveOfAProducerBehindTheSdksClockPlacesTheDisableOnItsClock(boolean aliveBeforeTheFacts) {
+        long behind = Duration.ofSeconds(10).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        if (aliveBeforeTheFacts) {
+            feed.holdChanges();
+        }
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(30));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.alive(LIVE, feed.now() - behind, feed.feedClock.stamp(), true);
+        if (aliveBeforeTheFacts) {
+            feed.handOverChanges();
+        }
+
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from the disable on the producer's clock")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt - behind));
     }
 
     /**
