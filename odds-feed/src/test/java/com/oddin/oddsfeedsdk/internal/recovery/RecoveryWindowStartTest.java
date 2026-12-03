@@ -874,6 +874,38 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with session 2 taking nothing for half a minute after the clamped recovery completed, while it may
+     * still hold what the recovery sent, and then a message on time, as session 1 does: a queue length limit may have
+     * dropped what the lane held meanwhile, the clamped recovery's messages with it. The delay recovery asks from
+     * where the clamped one asked, still inside the window, not from the window's start and the edge's minute as they
+     * are then, which would skip the first half minute of what the clamped one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aLaneLateWhileItMayHoldARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        for (int i = 0; i < 3; i++) {
+            tenSeconds(split);
+        }
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+
+        split.live(1, PRE, Duration.ZERO);
+        split.live(2, PRE, Duration.ZERO);
+        split.advance(Duration.ofMillis(10));
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the delay recovery").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
