@@ -2083,7 +2083,10 @@ final class RecoveryMachine {
      * their offsets, the last alive's among them, as of this moment: what the safety net's window check
      * counts back from ({@link #beyondWindow}), the counterpart of {@link #windowNow}. An alive late in
      * transit, the last one too, reads the producer's clock early, and the window's start with it, which
-     * would let a reset through whose recovery asks from a later start once that alive no longer counts.
+     * would let a reset through whose recovery asks from a later start once that alive no longer counts. An alive
+     * stamped near the end of time shows a clock that, read forward, is later than a long can say: it is read as
+     * {@link Long#MAX_VALUE}, which puts every checkpoint beyond the window, not as the overflowing sum, which would
+     * put the window's start before the epoch and let a reset through.
      */
     private long latestNow(Track track) {
         var now = clock.stamp();
@@ -2091,7 +2094,7 @@ final class RecoveryMachine {
         for (Measured measured : track.offsets) {
             smallest = Math.min(smallest, measured.offset().at(now));
         }
-        return now.wall() - smallest;
+        return smallest < 0 && now.wall() > Long.MAX_VALUE + smallest ? Long.MAX_VALUE : now.wall() - smallest;
     }
 
     /**
