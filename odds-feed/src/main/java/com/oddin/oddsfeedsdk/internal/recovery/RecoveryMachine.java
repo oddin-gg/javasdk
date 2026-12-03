@@ -153,8 +153,9 @@ final class RecoveryMachine {
     /**
      * How far past the stateful recovery window's start a recovery asks from when its start is clamped or raised to
      * it: an alive delayed in transit makes the earliest clock of the minute ({@link #windowNow}) read early by its
-     * delay, and a start at the window's very edge by that clock would lie before the API's window, and be refused
-     * on every retry while that alive is among those of the minute. The cost is up to a minute at the edge of a gap
+     * delay, and a start at the window's very edge by that clock would lie before the API's window, and be refused.
+     * A reissue after a refusal counts back from the latest clock of the minute instead ({@link #windowClock}), which
+     * an alive delayed in transit reads early only when it is the latest. The cost is up to a minute at the edge of a gap
      * that began before the window. A start inside the window is not moved: see {@link #after(Track, long)}. At most
      * a quarter of the window: see {@link #edge}.
      */
@@ -1552,6 +1553,8 @@ final class RecoveryMachine {
                 } else if (failure == null) {
                     accepted(track, active, mono);
                 } else {
+                    // its start may lie before the API's window by an alive's delay: the reissues read the latest clock
+                    track.refused = true;
                     failed(track, active, mono, "the API did not accept it: " + failure.getMessage());
                 }
                 return;
@@ -1980,13 +1983,14 @@ final class RecoveryMachine {
      * window and capped at the producer's now, but never before the window's start, where a
      * producer ahead of the SDK by more than its window would put it; for none, 0.0.x's initial
      * snapshot interval when set, else 0 for a full snapshot. The window counts back from the
-     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}).
+     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}), for a reissue
+     * after a refusal from the latest ({@link #windowClock}).
      *
      * <p>Only a start before the window's start is clamped, and to the {@link #edge} past it; a start inside the
      * window is asked for as it is, its first margin too: with the clocks in sync all of it can be recovered, and
      * moving it on would lose what lies between for sure. An alive delayed in transit can make such a start lie
-     * before the API's window: the request is refused then, and a reissue asks from the edge once the window's
-     * start has moved past the start, within that delay; a delay longer than the reissues' backoff can spend them.
+     * before the API's window: the request is refused then, and its reissues count the window back from the latest
+     * clock of the minute, by which such a start lies before the window and is clamped to the edge past it.
      * A start the cap moves back is raised again as far as the edge, no further than where it was: a producer ahead
      * of the SDK by more than its window less the edge is asked from the edge.
      *
@@ -2003,7 +2007,7 @@ final class RecoveryMachine {
         if (after == 0 || window <= 0) {
             return capped(track, after);
         }
-        long windowStart = windowNow(track) - window;
+        long windowStart = windowClock(track) - window;
         long edge = windowStart + edge(window);
         if (after < windowStart) {
             // a recovery that asks again for what a session discarded or lost asks from no later than the one it
@@ -2085,9 +2089,23 @@ final class RecoveryMachine {
     }
 
     /**
+     * What a request's stateful recovery window counts back from: the earliest clock of the minute ({@link
+     * #windowNow}), or the latest ({@link #latestNow}) once the API refused a request of the streak. An alive
+     * delayed in transit makes the earliest read early by its delay, and a start inside the window by it can lie
+     * before the API's: asked for as it is again, it would be refused again while that alive is among those of the
+     * minute. By the latest clock, such a start is clamped to the edge past the window's start. A first request
+     * keeps the earliest, so an alive stamped ahead moves its start past nothing the producer sent; a reissue after a
+     * refusal gives that up, and asks from up to that alive's lead later.
+     */
+    private long windowClock(Track track) {
+        return track.refused ? latestNow(track) : windowNow(track);
+    }
+
+    /**
      * The producer's clock now as the latest of the alives of the last minute shows it, by the smallest of
      * their offsets, the last alive's among them, as of this moment: what the safety net's window check
-     * counts back from ({@link #beyondWindow}), the counterpart of {@link #windowNow}. An alive late in
+     * counts back from ({@link #beyondWindow}), and a reissue after a refusal ({@link #windowClock}), the
+     * counterpart of {@link #windowNow}. An alive late in
      * transit, the last one too, reads the producer's clock early, and the window's start with it, which
      * would let a reset through whose recovery asks from a later start once that alive no longer counts. An alive
      * stamped near the end of time shows a clock that, read forward, is later than a long can say: it is read as
@@ -2131,7 +2149,7 @@ final class RecoveryMachine {
      * offset, as of this moment. Two readings of one clock, for what is compared with the producer's
      * own timestamps: a message's age, whether a message was sent before a request, a checkpoint
      * after the producer's clock. Points are placed by {@link #pointNow}, the stateful recovery window's
-     * start of a request by {@link #windowNow}, that of the safety net's check by {@link #latestNow}.
+     * start of a request by {@link #windowClock}, that of the safety net's check by {@link #latestNow}.
      */
     private long producerNow(Track track) {
         var now = clock.stamp();
@@ -2264,6 +2282,7 @@ final class RecoveryMachine {
         }
         // the API took the request, and a snapshot complete came: that says nothing against the next one
         track.failures = 0;
+        track.refused = false;
         track.retryAt = 0;
         track.capSpentAt = 0;
         boolean delivered = !active.tookOut || active.seen.stream().anyMatch(sessions::containsKey);
@@ -2309,6 +2328,7 @@ final class RecoveryMachine {
         if (!hasGaps(track)) {
             // nothing is missing, so nothing is asked for again, and nothing failed in a row
             track.failures = 0;
+            track.refused = false;
             upIfNothingMissing(track);
             return;
         }
@@ -2461,6 +2481,7 @@ final class RecoveryMachine {
 
     private void rearm(Track track) {
         track.failures = 0;
+        track.refused = false;
         track.capSpentAt = 0;
         track.retryAt = 0;
     }
@@ -2895,7 +2916,7 @@ final class RecoveryMachine {
      * minute, a checkpoint is inside only when it is less than a quarter of a minute old.
      *
      * <p>The window counts back from the latest of the producer's clocks the alives of the last minute
-     * show ({@link #latestNow}), not from the earliest, as a request's does: an alive late in transit,
+     * show ({@link #latestNow}), not from the earliest, as a first request's does: an alive late in transit,
      * the last one too, makes a clock read early by its delay, and the window's start with it, until it
      * is a minute old. The recovery after the reset may be asked once that alive no longer counts, from
      * a start later by its delay. So each side errs safe: a request asks for more, the net resets less.
@@ -3571,6 +3592,11 @@ final class RecoveryMachine {
         long offsetFreshAt;
         /** Recoveries failed in a row. */
         int failures;
+        /**
+         * Whether the API refused a request of this streak of failures: its reissues count the window back from the
+         * latest clock of the minute ({@link #windowClock}). A completion, and a streak that ends, clear it.
+         */
+        boolean refused;
 
         long retryAt;
         /** When the cap was spent, 0 while it is not. */

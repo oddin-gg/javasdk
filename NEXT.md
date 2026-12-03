@@ -823,8 +823,8 @@ and REST workers post facts to it; it decides and posts work out.
   a message's age, whether a message was sent before a request, a checkpoint after the
   producer's clock - reads the producer's clock as its last alive shows it, two readings of
   one clock, so nothing on time looks late for a clock that runs ahead. The stateful
-  recovery window counts back from the earliest clock the alives of the last minute show
-  (below). Whether a session has taken what a completed recovery sent (above) is
+  recovery window counts back from the earliest clock the alives of the last minute show,
+  for a reissue after a refusal from the latest (below). Whether a session has taken what a completed recovery sent (above) is
   read on the producer's raw stamps alone, no point and no cap: the session passes the mark
   with the stamp, as written, of a live message or subscribed alive it takes. Whatever the
   producer sent before the completion is stamped no later than its clock then, which each
@@ -884,16 +884,21 @@ and REST workers post facts to it; it decides and posts work out.
   window - asks from one minute past it (`WINDOW_EDGE_MARGIN`), at most a quarter of the
   window (15 seconds of a one minute window): an alive delayed in transit
   makes the earliest clock read early by its delay, and a start at the window's very edge by
-  that clock would lie before the API's window and be refused on every retry while that alive
-  is among those of the minute. The cost is up to that margin at the edge of a gap that began
-  before the window. Only a start before the window's start by the earliest clock is clamped;
-  one inside the window, in its first margin too, is asked for whole, since with the clocks in
-  sync all of it can be recovered and moving it would lose what lies between for sure. The
-  known limit: such a start within an alive's delay of the window's edge lies before the API's
-  window, and the request is refused; the reissues ask from the edge once the window's start by
-  the earliest clock has moved past the start, which takes less than that delay. A delay longer
-  than the reissues' backoff (5, 10 and 20 seconds) can spend them, and the producer then waits
-  for the cool-down. A start the cap at the producer's now moves back is raised again up to the
+  that clock would lie before the API's window and be refused. The cost is up to that margin at
+  the edge of a gap that began before the window. Only a start before the window's start by the
+  earliest clock is clamped; one inside the window, in its first margin too, is asked for whole,
+  since with the clocks in sync all of it can be recovered and moving it would lose what lies
+  between for sure. Such a start within an alive's delay of the window's edge lies before the
+  API's window, and the first request is refused. Once the API refuses a request (whatever the
+  refusal says), every reissue of that recovery counts the window back from the latest clock
+  of the minute instead, with the edge's margin on top: by it such a start lies before the
+  window, and the reissue asks from the edge, inside the API's window. One refusal remains. The
+  first request keeps the earliest clock, so an alive stamped ahead moves its start past nothing
+  the producer sent; a reissue after a refusal gives that up and can ask from up to that alive's
+  lead later. A completion, and a recovery that starts a new streak (after the cool-down, an
+  alive after inactivity, or nothing missing), go back to the earliest clock. What the machine
+  counts the recovery's messages from and the safety net's check are not changed by it. A
+  start the cap at the producer's now moves back is raised again up to the
   edge, no further than where it was. Only the request carries the margin: the machine counts a recovery's messages - a
   lane's gap, what its queue may still hold, the resume point and the safety net's check of
   the window - from the start without it. The safety net's check of whether the recovery
