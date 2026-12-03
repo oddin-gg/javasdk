@@ -878,20 +878,21 @@ and REST workers post facts to it; it decides and posts work out.
   of the minute counted, also those the actor joined in one slot, so one alive stamped ahead
   moves the start past nothing the producer sent. A start clamped or raised to the window's
   start - a gap older than the window, or a producer ahead of the SDK by more than its
-  window - asks from one minute past it (`WINDOW_EDGE_MARGIN`): an alive delayed in transit
+  window - asks from one minute past it (`WINDOW_EDGE_MARGIN`), at most a quarter of the
+  window (15 seconds of a one minute window): an alive delayed in transit
   makes the earliest clock read early by its delay, and a start at the window's very edge by
   that clock would lie before the API's window and be refused on every retry while that alive
-  is among those of the minute. The cost is up to a minute at the edge of a gap that began
+  is among those of the minute. The cost is up to that margin at the edge of a gap that began
   before the window, or in its first minute; a gap inside the window otherwise is asked for
   whole. Only the request carries the margin: the machine counts a recovery's messages - a
   lane's gap, what its queue may still hold, the resume point and the safety net's check of
   the window - from the start without it. The safety net's check of whether the recovery
   after a reset still repeats what the reset drops (at the trigger and at the acceptance)
-  counts the edge's minute on top of its own margin, since that recovery asks from the padded
+  counts the edge's margin on top of its own, since that recovery asks from the padded
   edge: a backlog that begins between the window's start and the edge would be dropped by the
-  reset and skipped by the recovery. That makes the net more cautious, never less; for a
-  window of a minute or two it leaves no checkpoint inside, and the net resets no session of
-  such a producer, which lags instead - and a cold
+  reset and skipped by the recovery. That makes the net more cautious, never less; with a
+  window of a minute only a checkpoint less than a quarter of a minute old is inside - and a
+  cold
   start with no seed requests a full snapshot, or the configured initial snapshot
   interval, counted back from when the gap opened, so asking again does not move it.
   That start is also the session's checkpoint until it processes something, so a later
