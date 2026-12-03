@@ -1648,6 +1648,15 @@ final class RecoveryMachine {
         maybeRequest(track, mono);
     }
 
+    /**
+     * The producer's enable epoch as of the last change of its state the machine has handled, or as it found it
+     * when it was built; 0 for a producer the list does not have.
+     */
+    long stateEpoch(long producerId) {
+        Track track = tracks.get(producerId);
+        return track == null ? 0 : track.stateEpoch;
+    }
+
     /** The client disabled the producer just now: the change of the epoch the producer has now. */
     void producerDisabled(long producerId) {
         producerDisabled(producerId, producers.enableEpoch(producerId), clock.stamp());
