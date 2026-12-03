@@ -820,7 +820,8 @@ class DisabledPeriodTest {
     /**
      * The client's start lies ahead of the producer's clock, and the producer is disabled before its first alive: the
      * published resume point moves no further than the disable while the producer's clock is unknown, and stays
-     * there as the feed closes, so a restart from it skips nothing that was dropped.
+     * there as the feed closes, so a restart from it skips nothing that was dropped. The disable is placed by the
+     * SDK's clock then, which says nothing of the producer's, so the point is a full snapshot.
      */
     @Test
     @Timeout(60)
@@ -830,20 +831,57 @@ class DisabledPeriodTest {
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.clock.advance(Duration.ofSeconds(2));
-        long disabledAt = feed.now();
         feed.producers.setProducerState(LIVE, false);
         for (int second = 1; second <= 30; second++) {
             feed.advance(Duration.ofSeconds(1));
             assertThat(feed.timestampForRecovery(LIVE))
-                    .as("while disabled")
-                    .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+                    .as("while disabled: a full snapshot")
+                    .isNull();
         }
 
         feed.machine.closing();
         feed.close(1);
         assertThat(feed.timestampForRecovery(LIVE))
-                .as("at the close")
-                .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+                .as("at the close: a full snapshot")
+                .isNull();
+    }
+
+    /**
+     * The same with the producer's clock a minute behind the SDK's: what it sends after the disable is stamped up to
+     * a minute before the SDK's time of the disable. The feed closes while the producer is disabled, before its first
+     * alive, and a restart from the point it published, five minutes later, skips nothing that was dropped.
+     */
+    @Test
+    @Timeout(60)
+    void aFeedClosedWhileDisabledBeforeTheFirstAliveOfAProducerBehindTheSdksClockLetsARestartSkipNothingDropped() {
+        long behind = Duration.ofMinutes(1).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        // the producer's clock at the disable: what it sends from here on is dropped
+        long droppedFrom = feed.now() - behind;
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(30));
+        // the actor publishes the points after every fact
+        feed.timestampForRecovery(LIVE);
+        feed.machine.closing();
+        feed.close(1);
+        Instant point = feed.timestampForRecovery(LIVE);
+
+        var restart = new Harness();
+        restart.clock.advance(Duration.ofMinutes(5));
+        restart.producers.setProducerRecoveryFromTimestamp(LIVE, point == null ? 0 : point.toEpochMilli());
+        restart.open(1, MessageInterest.ALL);
+        restart.start();
+        restart.machine.alive(LIVE, restart.now() - behind, restart.feedClock.stamp(), true);
+        Instant after = restart.lastSnapshot(LIVE).after();
+        assertThat(after == null || !after.isAfter(Instant.ofEpochMilli(droppedFrom)))
+                .as(
+                        "the restart's recovery from %s, the published point %s: nothing after %s skipped",
+                        after, point, Instant.ofEpochMilli(droppedFrom))
+                .isTrue();
     }
 
     /**
