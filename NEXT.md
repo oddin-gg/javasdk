@@ -1128,9 +1128,11 @@ and REST workers post facts to it; it decides and posts work out.
     nothing else: it does not say the producer sends, so it makes no lane quiet, neither at the tick
     nor as an alive left at the close. The producer is down for
     `PROCESSING_QUEUE_DELAY_VIOLATION` while any session is late, as in 0.0.x, and `isDelayed()` reads
-    true then; it reads false once every session is on time, though the producer stays down for the
-    recovery below. The flag changes at the cause level only, so the 0.0.x status callback is told what
-    it was.
+    true then. Once every session is on time the flag turns false at the cause level only:
+    `onProducerCauseChange` hears `delayed()` false, though the producer stays down for the recovery
+    below, while `onProducerStatusChange` is not called, so the 0.0.x status callback is told what it
+    was. `getProducerStatus()` gives the status that callback was last told, so its `isDelayed()` stays
+    true until the recovery completes and the producer comes up.
   - The replay excuse. The messages of a recovery's replay queue ahead of what the session takes next,
     so a live message that waited behind a long replay is late for the replay alone. A late delivery is
     excused for the time its session spent on replayed messages inside its wait, and only for that.
