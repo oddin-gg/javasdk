@@ -1170,8 +1170,9 @@ and REST workers post facts to it; it decides and posts work out.
   - The close keeps the late start. As the feed begins to close, a lane that is quiet keeps where it
     was late from, and the same look at quiet lanes follows each essential fact the actor handles from
     then on, published before the next one can close the session. The samples the actor still holds
-    are read, not handled: a late live message or alive of the session's current queue keeps the start
-    of its lane, and nothing moves a point forward. Facts left at the deadline take the point back as
+    are read, not handled, at the close and before each session's closure the feed makes once it is
+    closing: a late live message or alive of the session's current queue keeps the start of its lane,
+    and nothing moves a point forward. Facts left at the deadline take the point back as
     far as handling them would have.
   - Every session fact carries the epoch of the queue it came from, and the machine knows the newest
     queue each session was told bound and the newest told gone. A message or alive of a queue that is

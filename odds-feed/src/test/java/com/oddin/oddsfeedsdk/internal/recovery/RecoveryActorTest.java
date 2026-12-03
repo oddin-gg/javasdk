@@ -2728,6 +2728,78 @@ class RecoveryActorTest {
                 .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
     }
 
+    /**
+     * The feed's own order of the close: it tells the actor it is closing, closes the sessions, then closes the actor.
+     * The actor still runs as it handles the closing and session 1's closure, with a late delivery of session 1 still
+     * queued behind them, or taken off its queue as the actor yields to them, and a completion handled before them has
+     * moved session 1's checkpoint past that delivery. The delivery is read before the closure takes the lane, and
+     * takes the point back to where the lane held from when it took it.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"still queued", "taken as the closure came"})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLateDeliveryOfASessionTheClosingFeedClosesTakesThePointBackBeforeItsLaneGoes(String where)
+            throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = sessionTwosQueueLost(actor, clock, one, two);
+        List<Request> recoveries = List.of(api.next(), api.next());
+
+        clock.advance(Duration.ofSeconds(1));
+        var released = new AtomicBoolean();
+        hold(actor, one, released::get);
+        long now = clock.millis();
+        one.processed(PRE, now - Duration.ofSeconds(25).toMillis(), Stamp.of(now), 0);
+        clock.advance(Duration.ofSeconds(1));
+        for (Request recovery : recoveries) {
+            one.snapshotComplete(producerOf(recovery), recovery.requestId());
+            two.snapshotComplete(producerOf(recovery), recovery.requestId());
+        }
+        // the actor closes once it has handled the closure, at its next look at the requests
+        var closer = new AtomicReference<Thread>();
+        var closing = new CountDownLatch(1);
+        var armed = new AtomicBoolean(true);
+        Runnable close = () -> {
+            if (armed.compareAndSet(true, false)) {
+                closer.set(Thread.ofPlatform().start(actor::close));
+                spinUntil(actor::closeBegun);
+                closing.countDown();
+            }
+        };
+        if (where.equals("still queued")) {
+            actor.closing();
+            one.closed();
+            actor.beforeRequestPoll = close;
+        } else {
+            // the completions are handled first; the closing and the closure come as the delivery is taken
+            var once = new AtomicBoolean(true);
+            actor.beforeSamplePoll = () -> {
+                if (once.compareAndSet(true, false)) {
+                    actor.closing();
+                    one.closed();
+                    actor.beforeRequestPoll = close;
+                }
+            };
+        }
+        try {
+            released.set(true);
+            assertThat(closing.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the close begun")
+                    .isTrue();
+        } finally {
+            armed.set(false);
+            released.set(true);
+        }
+        requireNonNull(closer.get()).join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+
+        assertThat(actor.running()).isFalse();
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("no later than where session 1's lane held from when it took the late delivery")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+    }
+
     /** A producer the list does not have: a session's message of it moves nothing, and marks the actor's turns. */
     private static final long NO_PRODUCER = 99;
 
