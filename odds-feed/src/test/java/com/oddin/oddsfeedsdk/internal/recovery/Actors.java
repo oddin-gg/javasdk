@@ -25,7 +25,7 @@ public final class Actors {
     public static void beforeEachFact(RecoveryActor actor, ObjLongConsumer<String> hook) {
         actor.beforeHandle = fact -> hook.accept(
                 fact.getClass().getSimpleName(),
-                fact instanceof RecoveryActor.Fact.Alives(var producerId) ? producerId : -1);
+                fact instanceof RecoveryActor.Fact.Alives alives ? alives.producerId() : -1);
     }
 
     /**
