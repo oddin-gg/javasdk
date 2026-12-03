@@ -3837,7 +3837,8 @@ class SafetyNetTest {
      * Live's recovery completes while the client has it disabled, and an alive delivered then is handled, and the
      * tick runs, while the client enables it again: once its new state is written and before the count of changes is
      * raised. The tick reads live enabled in the epoch of the enabling, which the alive was not delivered in, and does
-     * not bring it up; the first alive delivered after the enabling does.
+     * not bring it up: the enable tells it down for the disabled time. The first alive delivered after the enabling
+     * asks for the recovery of that time, whose completion brings it up.
      */
     @Test
     @Timeout(60)
@@ -3866,7 +3867,10 @@ class SafetyNetTest {
             ProducerHooks.afterStateWritten(feed.producers, () -> {});
         }
         assertThat(ran[0]).as("the hook ran").isTrue();
-        assertThat(feed.statuses(LIVE)).as("not told up").hasSize(told);
+        assertThat(feed.statuses(LIVE))
+                .as("not told up: down for the disabled time")
+                .hasSize(told + 1);
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE))
                 .as("down at the next tick too")
@@ -3874,10 +3878,15 @@ class SafetyNetTest {
 
         feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
+        Outbox.Call.Snapshot disabledTime = feed.lastSnapshot(LIVE);
+        assertThat(disabledTime.requestId())
+                .as("the recovery of the disabled time, asked after an alive delivered since the enabling")
+                .isNotEqualTo(live.requestId());
+        feed.complete(disabledTime, 1);
         assertThat(feed.producers.isProducerDown(LIVE))
-                .as("up after an alive delivered since the enabling")
+                .as("up once it completes")
                 .isFalse();
-        assertThat(feed.statuses(LIVE)).hasSize(told + 1);
+        assertThat(feed.statuses(LIVE)).hasSize(told + 2);
     }
 
     @Test
