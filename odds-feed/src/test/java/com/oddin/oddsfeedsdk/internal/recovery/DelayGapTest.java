@@ -1695,6 +1695,76 @@ class DelayGapTest {
         assertThat(last().after()).as("from where the lane was late").isEqualTo(at(from));
     }
 
+    /**
+     * A lane's silence counts from the producer's enable when that is later than its last take: it is not quiet, nor
+     * late, for what its session dropped while the client had the producer disabled, neither at the tick nor as the
+     * feed begins to close.
+     */
+    @Test
+    void aLaneIsQuietOnlyOnceTheLimitHasPassedSinceTheEnable() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.producers.setProducerState(PRE, false);
+        quietFor(LATE_BY);
+        feed.producers.setProducerState(PRE, true);
+        feed.alive(PRE);
+        feed.complete(last(), 1);
+        quietFor(Duration.ofSeconds(10));
+        assertThat(feed.machine.delayed(PRE))
+                .as("silent for ten seconds since the enable")
+                .isFalse();
+        assertThat(keepsLateStart(1)).isFalse();
+        feed.machine.closing();
+        assertThat(keepsLateStart(1)).as("as the feed begins to close").isFalse();
+    }
+
+    /**
+     * A quiet lane's silence since the enable is excused for the replay its session took since then: a silence that
+     * was only replay is no genuine lateness, however long the lane was silent before the disable.
+     */
+    @Test
+    void aQuietLaneAfterAnEnableIsExcusedForTheReplayTakenSinceTheEnable() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        long id = eventAccepted(LIVE);
+        feed.producers.setProducerState(PRE, false);
+        quietFor(Duration.ofSeconds(60));
+        feed.producers.setProducerState(PRE, true);
+        feed.alive(PRE);
+        feed.complete(last(), 1);
+        takeReplay(1, LIVE, id, LATE_BY);
+        assertThat(keepsLateStart(1)).as("quiet since the enable").isTrue();
+        assertThat(feed.machine.genuinelyLate(1, PRE))
+                .as("the silence was replay")
+                .isFalse();
+        int before = snapshots();
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        assertThat(snapshots()).as("nothing asked").isEqualTo(before);
+        assertThat(down()).isFalse();
+    }
+
+    /**
+     * An alive left unhandled at the close takes nothing back for a lane silent for less than the limit since the
+     * producer's enable, however long since its last take; once the limit has passed since the enable, it does.
+     */
+    @Test
+    void anAliveLeftAtTheCloseCountsALanesSilenceFromTheEnable() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.producers.setProducerState(PRE, false);
+        feed.clock.advance(LATE_BY);
+        feed.producers.setProducerState(PRE, true);
+        feed.clock.advance(Duration.ofSeconds(1));
+        var backTo = new HashMap<Long, Long>();
+
+        feed.machine.quietStartsWithAlive(PRE, mono(), backTo);
+        assertThat(backTo).as("silent for a second since the enable").isEmpty();
+        feed.clock.advance(MAX_INACTIVITY);
+        feed.machine.quietStartsWithAlive(PRE, mono(), backTo);
+        assertThat(backTo).containsOnlyKeys(PRE);
+    }
+
     // ---- a lost queue
 
     @Test
