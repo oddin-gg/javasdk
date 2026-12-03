@@ -1122,6 +1122,8 @@ class RecoveryMachineTest {
             feed.complete(first, 1);
             // the session has handled something it took since, which moves no checkpoint: nothing it took before the
             // snapshot complete is still on its way to the machine, so a loss starts where the completion moved it
+            // a millisecond after the completion: a take in its millisecond counts as one before it
+            feed.clock.advance(Duration.ofMillis(1));
             long stamp = feed.now() + Duration.ofHours(1).toMillis();
             feed.machine.sessionAlive(1, PRE, stamp, feed.now(), Stamp.of(feed.now()), false);
             String which = aheadAlives + " alives ahead, the request at " + Instant.ofEpochMilli(requestedAt);
@@ -1182,6 +1184,8 @@ class RecoveryMachineTest {
         feed.complete(first, 1);
         // the session has handled something it took since, which moves no checkpoint: nothing it took before the
         // snapshot complete is still on its way to the machine, so a loss starts where the completion moved it
+        // a millisecond after the completion: a take in its millisecond counts as one before it
+        feed.clock.advance(Duration.ofMillis(1));
         long stamp = feed.now() + lead;
         feed.machine.sessionAlive(1, PRE, stamp, stamp, Stamp.of(feed.now()), false);
         assertThat(feed.machine.checkpoint(1, PRE))
@@ -2151,6 +2155,8 @@ class RecoveryMachineTest {
         assertThat(feed.machine.checkpoint(2, PRE)).isEqualTo(-1);
 
         // the closed session's checkpoint no longer holds a recovery back
+        // a millisecond after the completion: a take in its millisecond counts as one before it
+        feed.clock.advance(Duration.ofMillis(1));
         feed.machine.processed(1, PRE, feed.now(), Stamp.of(feed.now()), 0);
         feed.machine.connectionDown();
         feed.machine.connectionUp();
@@ -3109,6 +3115,8 @@ class RecoveryMachineTest {
         feed.bothUp(1, 2);
         // session 1 has handled something it took after its first recoveries' snapshot completes, which moves no
         // checkpoint: a loss starts where they moved it
+        // a millisecond after the completion: a take in its millisecond counts as one before it
+        feed.clock.advance(Duration.ofMillis(1));
         feed.machine.sessionAlive(1, LIVE, feed.now(), Stamp.of(feed.now()), false);
         feed.clock.advance(Duration.ofSeconds(10));
         // session 2 has taken a live message since, session 1 nothing: their checkpoints differ
@@ -3649,6 +3657,8 @@ class RecoveryMachineTest {
         Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
         // session 1 has handled something it took after its snapshot complete, which moves no checkpoint: a loss
         // starts where the completion moved it
+        // a millisecond after the completion: a take in its millisecond counts as one before it
+        split.clock.advance(Duration.ofMillis(1));
         split.machine.sessionAlive(1, LIVE, split.now(), Stamp.of(split.now()), false);
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
@@ -3911,6 +3921,8 @@ class RecoveryMachineTest {
         split.machine.snapshotComplete(1, LIVE, recovery.requestId());
         // and has handled something it took since, which moves no checkpoint: nothing it took before its marker is
         // still on its way to the machine
+        // a millisecond after the completion: a take in its millisecond counts as one before it
+        split.clock.advance(Duration.ofMillis(1));
         split.machine.sessionAlive(1, LIVE, split.now(), Stamp.of(split.now()), false);
         long checkpoint = split.machine.checkpoint(1, LIVE);
         assertThat(Instant.ofEpochMilli(checkpoint))
@@ -3938,6 +3950,8 @@ class RecoveryMachineTest {
         split.complete(next, 1, 3);
         // and has handled something it took since, which moves no checkpoint: nothing it took before its marker is
         // still on its way to the machine
+        // a millisecond after the completion: a take in its millisecond counts as one before it
+        split.clock.advance(Duration.ofMillis(1));
         split.machine.sessionAlive(3, LIVE, split.now(), Stamp.of(split.now()), false);
         long checkpoint = split.machine.checkpoint(3, LIVE);
         assertThat(Instant.ofEpochMilli(checkpoint)).isAfter(recovery.after());
