@@ -482,7 +482,7 @@ final class RecoveryMachine {
      * from when it was taken accounts for a completion handled ahead of it. A replayed message says nothing of the
      * queue's delay.
      */
-    void sampleAtClose(int id, long producerId, long generatedAt, Stamp taken, long epoch, long requestId) {
+    void sampleAtClose(int id, long producerId, long generatedAt, Stamp taken, long queueEpoch, long requestId) {
         SessionState session = sessions.get(id);
         Track track = known(producerId);
         Lane lane = session == null || track == null ? null : session.lanes.get(producerId);
@@ -491,7 +491,7 @@ final class RecoveryMachine {
                 && lane != null
                 && requestId == 0
                 && generatedAt > 0
-                && current(session, epoch)) {
+                && current(session, queueEpoch)) {
             observeLate(session, lane, track, generatedAt, taken, startAt(lane, taken.mono()));
         }
     }
@@ -615,9 +615,9 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             session.pending = null;
             // every queue the session had is gone: the newest the machine was told bound is the last of them
-            session.deadEpoch = Math.max(session.deadEpoch, session.epoch);
+            session.deadQueueEpoch = Math.max(session.deadQueueEpoch, session.queueEpoch);
             for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
-                lose(track(entry.getKey()), session, entry.getValue(), session.epoch);
+                lose(track(entry.getKey()), session, entry.getValue(), session.queueEpoch);
             }
         }
         giveUpEvents(null);
@@ -647,16 +647,16 @@ final class RecoveryMachine {
      * session's producers until {@link #channelReopened} says a new queue is bound: what the feed
      * sends before then reaches no queue, snapshot complete included.
      *
-     * @param epoch the epoch of the queue lost: a delivery of it or of an earlier one is of a queue
+     * @param queueEpoch the epoch of the queue lost: a delivery of it or of an earlier one is of a queue
      *     that is gone, whenever it is handled; one of a later epoch is of the replacement, also when
      *     it is handled before {@link #channelReopened}
      */
-    void channelLost(int id, long epoch) {
+    void channelLost(int id, long queueEpoch) {
         SessionState session = sessions.get(id);
         if (session == null) {
             return;
         }
-        session.deadEpoch = Math.max(session.deadEpoch, epoch);
+        session.deadQueueEpoch = Math.max(session.deadQueueEpoch, queueEpoch);
         session.pending = null;
         session.lost = true;
         long mono = mono();
@@ -667,7 +667,7 @@ final class RecoveryMachine {
                 cancelReset(other, mono, false);
             }
         }
-        queueLost(session, StatusCause.CHANNEL_LOST, mono, 0, epoch);
+        queueLost(session, StatusCause.CHANNEL_LOST, mono, 0, queueEpoch);
     }
 
     /** Whether both sessions receive a producer that is enabled. */
@@ -690,14 +690,14 @@ final class RecoveryMachine {
      * lost, by the transport's reopen, a reconnect or a reset. After a loss, what the session misses
      * is asked for now, or at the next alives.
      *
-     * @param epoch the epoch of the queue bound
+     * @param queueEpoch the epoch of the queue bound
      */
-    void channelReopened(int id, long epoch) {
+    void channelReopened(int id, long queueEpoch) {
         SessionState session = sessions.get(id);
         if (session == null) {
             return;
         }
-        session.epoch = Math.max(session.epoch, epoch);
+        session.queueEpoch = Math.max(session.queueEpoch, queueEpoch);
         if (!session.lost) {
             return;
         }
@@ -727,19 +727,19 @@ final class RecoveryMachine {
      * @param replaced whether the channel was replaced; it was not when the transport could not take
      *     the reset at all, and then nothing was dropped
      * @param ended the epoch of the queue the reset closed
-     * @param epoch the epoch of the queue the session reads now; {@code ended} when nothing was
+     * @param queueEpoch the epoch of the queue the session reads now; {@code ended} when nothing was
      *     replaced
      */
-    void resetDone(int id, long number, boolean replaced, long ended, long epoch) {
+    void resetDone(int id, long number, boolean replaced, long ended, long queueEpoch) {
         SessionState session = sessions.get(id);
         if (session == null || session.underway == 0 || session.underway != number) {
             return;
         }
         session.underway = 0;
-        session.epoch = Math.max(session.epoch, epoch);
+        session.queueEpoch = Math.max(session.queueEpoch, queueEpoch);
         long mono = mono();
         if (replaced) {
-            session.deadEpoch = Math.max(session.deadEpoch, ended);
+            session.deadQueueEpoch = Math.max(session.deadQueueEpoch, ended);
             // only a reset made counts against the cap and the backoff
             resetsWithinCooldown(session, mono);
             session.resets.addLast(mono);
@@ -776,15 +776,15 @@ final class RecoveryMachine {
     }
 
     /**
-     * Whether a delivery of the queue of {@code epoch} is evidence of how the session reads its current queue: it is
-     * of a queue not known to be gone, and while a reset is under way of one later than the newest the machine was
+     * Whether a delivery of the queue of {@code queueEpoch} is evidence of how the session reads its current queue: it
+     * is of a queue not known to be gone, and while a reset is under way of one later than the newest the machine was
      * told bound, the replacement, since the one it knows is the queue being replaced. What a queue that is gone
      * had in flight is handled all the same, for the checkpoint and for the recovery it is heard for, but it says
      * nothing of the queue that took its place: it moves no last take and is no sample. The epoch says which queue
      * a fact is of, in whatever order the facts are handled.
      */
-    private static boolean current(SessionState session, long epoch) {
-        return epoch > session.deadEpoch && (session.underway == 0 || epoch > session.epoch);
+    private static boolean current(SessionState session, long queueEpoch) {
+        return queueEpoch > session.deadQueueEpoch && (session.underway == 0 || queueEpoch > session.queueEpoch);
     }
 
     /**
@@ -1332,8 +1332,8 @@ final class RecoveryMachine {
      * @param taken when the session's dispatcher took it: the wall reading is published and
      *     compared with the producer's clock, the monotonic one orders it against the recovery that
      *     ended and times the safety net's window
-     * @param epoch the epoch of the queue it came from: one of a queue lost or replaced is handled the same, but is
-     *     no evidence of how late the session is now (see {@link #current})
+     * @param queueEpoch the epoch of the queue it came from: one of a queue lost or replaced is handled the same, but
+     *     is no evidence of how late the session is now (see {@link #current})
      * @param requestId the recovery's request id a snapshot message carries, 0 for a live one
      * @param done when its handling ended, the client's callback included, on the monotonic clock: a snapshot
      *     message counts that long as the session's replay time, whatever its producer and its queue (see {@link
@@ -1345,7 +1345,7 @@ final class RecoveryMachine {
             long generatedAt,
             long markAt,
             Stamp taken,
-            long epoch,
+            long queueEpoch,
             long requestId,
             long done) {
         SessionState session = sessions.get(id);
@@ -1359,9 +1359,9 @@ final class RecoveryMachine {
             return;
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, taken.wall()));
-        boolean current = current(session, epoch);
+        boolean current = current(session, queueEpoch);
         if (current) {
-            tookOn(lane, taken, epoch);
+            tookOn(lane, taken, queueEpoch);
         }
         settle(session, taken.mono());
         sampled(track, generatedAt, taken);
@@ -1392,8 +1392,9 @@ final class RecoveryMachine {
     }
 
     /** With no end of its handling known: it took the session no time. */
-    void processed(int id, long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
-        processed(id, producerId, generatedAt, markAt, taken, epoch, requestId, taken.mono());
+    void processed(
+            int id, long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, long requestId) {
+        processed(id, producerId, generatedAt, markAt, taken, queueEpoch, requestId, taken.mono());
     }
 
     /** Of no queue the dispatcher names: taken for the session's current queue (see {@link #NEWEST_QUEUE}). */
@@ -1413,7 +1414,7 @@ final class RecoveryMachine {
      * {@code markAt}, and the epoch read, as {@link #processed} does.
      */
     void sessionAlive(
-            int id, long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
+            int id, long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, boolean subscribed) {
         if (generatedAt <= 0) {
             // not a time: the alive dispatcher logs the same alive on the SDK's own channel
             return;
@@ -1425,9 +1426,9 @@ final class RecoveryMachine {
             return;
         }
         producers.setLastProcessedMessageGenTimestamp(producerId, generatedAt);
-        boolean current = current(session, epoch);
+        boolean current = current(session, queueEpoch);
         if (current) {
-            tookOn(lane, taken, epoch);
+            tookOn(lane, taken, queueEpoch);
         }
         settle(session, taken.mono());
         sampled(track, generatedAt, taken);
@@ -1444,14 +1445,14 @@ final class RecoveryMachine {
     }
 
     /**
-     * The lane took a delivery of its session's current queue, of {@code epoch}: its last take, and the evidence
+     * The lane took a delivery of its session's current queue, of {@code queueEpoch}: its last take, and the evidence
      * of that queue. An epoch the dispatcher did not name ({@link #NEWEST_QUEUE}) is evidence of no queue in
      * particular, so a loss of any queue takes it.
      */
-    private static void tookOn(Lane lane, Stamp taken, long epoch) {
+    private static void tookOn(Lane lane, Stamp taken, long queueEpoch) {
         lane.lastAt = Math.max(lane.lastAt, taken.mono());
-        if (epoch != NEWEST_QUEUE) {
-            lane.evidenceEpoch = Math.max(lane.evidenceEpoch, epoch);
+        if (queueEpoch != NEWEST_QUEUE) {
+            lane.evidenceEpoch = Math.max(lane.evidenceEpoch, queueEpoch);
         }
     }
 
@@ -1594,7 +1595,7 @@ final class RecoveryMachine {
      * one the loss gave up completes nothing; one taken while a reset is under way is ignored whichever queue it
      * came from, as the reset gives up every recovery of the session's producers once done.
      */
-    void snapshotComplete(int id, long producerId, long requestId, long epoch) {
+    void snapshotComplete(int id, long producerId, long requestId, long queueEpoch) {
         snapshotComplete(id, producerId, requestId);
     }
 
@@ -3836,7 +3837,7 @@ final class RecoveryMachine {
             // passes the mark of a recovery the old queue held: what the session takes from now on may be the new
             // queue's. Where a late lane was late from goes into the gap: the queue with its backlog is going
             long held = lossStart(session, lane);
-            if (lane.evidenceEpoch <= session.epoch) {
+            if (lane.evidenceEpoch <= session.queueEpoch) {
                 forgetLateness(lane);
             }
             if (gap != null) {
@@ -4730,13 +4731,13 @@ final class RecoveryMachine {
         /** Whether its channel was lost and no new one is bound yet. */
         boolean lost;
         /**
-         * The epoch of the newest queue the machine was told bound, 0 for none; {@link #deadEpoch} that of the newest
-         * it was told gone. A delivery is evidence of the current queue by its epoch against them: see {@link
-         * RecoveryMachine#current}.
+         * The epoch of the newest queue the machine was told bound, 0 for none; {@link #deadQueueEpoch} that of the
+         * newest it was told gone. A delivery is evidence of the current queue by its epoch against them: see {@link
+         * RecoveryMachine#current}. Not a producer's enable epoch, which {@link Track#stateEpoch} follows.
          */
-        long epoch;
+        long queueEpoch;
 
-        long deadEpoch;
+        long deadQueueEpoch;
         /** The producer whose messages were too old, and how old, for the reset underway. */
         long underwayProducer;
 
