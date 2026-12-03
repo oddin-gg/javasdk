@@ -279,15 +279,20 @@ dropped the oldest messages of its queue, if the operator set a queue length lim
 [checklist](#onboarding-checklist) item on the broker's queue length limit), and nothing tells the
 session. So the SDK asks for a recovery from where the session was late from, and **the producer stays
 down until that recovery completes**; it is then up again, reason `RETURNED_FROM_INACTIVITY`. The usual
-rule holds: down means messages may be missing, up means they have been recovered. Two things are new for
-a client that watched 0.0.x:
+rule holds: down means messages may be missing, up means they have been recovered. Three things are new
+for a client that watched 0.0.x:
 
 - The producer comes up later than the delay itself, by the time the recovery takes, and
   `getTimestampForRecovery()` goes back to where the session was late from while it is late
   ([resuming](#resuming-after-a-restart)).
 - At most one such recovery is asked for per producer in three times the maximum inactivity (a minute by
   default), whatever became of the last, so a listener that keeps slowing down and recovering costs one
-  recovery in that time, not one per spell.
+  recovery in that time, not one per spell. It goes to every session that receives the producer, so it
+  also waits until none of them is late: one recovery then covers them all.
+- `ProducerStatus.isDelayed()` turns false at the cause level only: `onProducerCauseChange` hears
+  `delayed()` false once every session is on time, while the producer is still down for the recovery.
+  `onProducerStatusChange` is not called for it, as in 0.0.x, and `getProducerStatus()` gives the status
+  that callback was last told, so it reads delayed until the recovery completes.
 
 The time a session spends on the messages of a recovery's own replay does not count as delay, up to a
 second for each replayed message, measured to the end of your callback: a recovery's snapshot, which your
