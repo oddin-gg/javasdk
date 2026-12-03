@@ -478,6 +478,105 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * A window of a minute, producers on time, and the SDK's wall clock steps back by fifty seconds after the session
+     * took a message: the cap at the SDK's clock lies fifty seconds before the producer's clock, five seconds before
+     * the edge (the window's start and fifteen seconds), and the checkpoint lies after the edge, inside the window by
+     * the producer's clock. The cap moves the start back, and it is raised again as far as the edge, no further.
+     */
+    @Test
+    @Timeout(60)
+    void aStartTheCapMovesBackIsRaisedAsFarAsTheEdge() {
+        var stepped = new Harness(Harness.settings(), true, 1);
+        long producerClock = lostQueueAfterAStepBack(stepped, Duration.ZERO, Duration.ofSeconds(-50));
+        long windowStart = producerClock - Duration.ofMinutes(1).toMillis();
+        long checkpoint = stepped.machine.checkpoint(1, PRE);
+        long edge = windowStart + 15_000;
+        assertThat(checkpoint).as("the checkpoint, after the edge").isGreaterThan(edge);
+        assertThat(stepped.now()).as("the cap, before the edge").isLessThan(edge);
+
+        assertThat(stepped.lastSnapshot(PRE).after())
+                .as("the cap's start raised as far as the edge")
+                .isEqualTo(Instant.ofEpochMilli(edge));
+    }
+
+    /**
+     * As above, with a message forty-seven seconds before the step: the checkpoint lies between the cap, three seconds
+     * before it, and the edge, two seconds after it. The cap moves the start back, and the raise brings it to where it
+     * was, not to the edge.
+     */
+    @Test
+    @Timeout(60)
+    void aStartTheCapMovesBackIsRaisedNoFurtherThanWhereItWas() {
+        var stepped = new Harness(Harness.settings(), true, 1);
+        long producerClock = lostQueueAfterAStepBack(stepped, Duration.ofSeconds(47), Duration.ofSeconds(-50));
+        long windowStart = producerClock - Duration.ofMinutes(1).toMillis();
+        long checkpoint = stepped.machine.checkpoint(1, PRE);
+        assertThat(checkpoint).as("the checkpoint, after the cap").isGreaterThan(stepped.now());
+        assertThat(checkpoint).as("the checkpoint, before the edge").isLessThan(windowStart + 15_000);
+        assertThat(checkpoint).as("the checkpoint, inside the window").isGreaterThanOrEqualTo(windowStart);
+
+        assertThat(stepped.lastSnapshot(PRE).after())
+                .as("where the start was")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    /**
+     * The session's queue is lost with its checkpoint, and found again exactly an hour on: the checkpoint is the
+     * window's start itself, inside the window, so the recovery asks from it as it is, not from the edge's minute past
+     * it.
+     */
+    @Test
+    @Timeout(60)
+    void aGapBeginningAtTheWindowsStartIsAskedForWhole() {
+        var lost = new Harness(Harness.settings(), false, 60);
+        lost.open(1, MessageInterest.ALL);
+        lost.start();
+        lost.bothUp(1);
+        lost.live(1, PRE, Duration.ZERO);
+        long checkpoint = lost.machine.checkpoint(1, PRE);
+        lost.machine.channelLost(1);
+        for (int i = 0; i < 360; i++) {
+            tenSeconds(lost);
+        }
+        assertThat(lost.now() - Duration.ofHours(1).toMillis())
+                .as("the window's start")
+                .isEqualTo(checkpoint);
+
+        lost.machine.channelReopened(1);
+
+        assertThat(lost.lastSnapshot(PRE).after())
+                .as("where the gap began, the window's start")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    /**
+     * A queue of session 1 lost after a message and then {@code quiet} more of alives alone, with the SDK's wall clock stepped by
+     * {@code step} while it is: the recovery asked for once it is back. Returns the producer's clock then.
+     */
+    private static long lostQueueAfterAStepBack(Harness stepped, Duration quiet, Duration step) {
+        stepped.open(1, MessageInterest.ALL);
+        stepped.start();
+        stepped.bothUp(1);
+        for (int i = 0; i < 3; i++) {
+            tenSeconds(stepped);
+        }
+        stepped.live(1, PRE, Duration.ZERO);
+        long remaining = quiet.toMillis();
+        while (remaining > 0) {
+            long by = Math.min(remaining, 10_000);
+            stepped.advance(Duration.ofMillis(by));
+            stepped.alive(PRE);
+            stepped.alive(LIVE);
+            remaining -= by;
+        }
+        long producerClock = stepped.now();
+        stepped.stepWall(step);
+        stepped.machine.channelLost(1);
+        stepped.machine.channelReopened(1);
+        return producerClock;
+    }
+
+    /**
      * The producer is steadily sixty minutes and ten seconds ahead of the SDK, the window an hour, and one alive was
      * thirty seconds in transit: the window's start by the earliest clock lies before the SDK's clock, the edge's
      * minute past it after. The recovery asks from the window's start and the edge's minute, after the SDK's clock,
