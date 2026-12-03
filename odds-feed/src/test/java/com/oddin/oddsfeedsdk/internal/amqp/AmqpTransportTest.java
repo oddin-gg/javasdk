@@ -6,12 +6,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.oddin.oddsfeed.fakes.FakeFeed;
+import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeed.fakes.TestTls;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
 import com.oddin.oddsfeedsdk.internal.SdkVersion;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
+import com.oddin.oddsfeedsdk.internal.clock.Stamp;
+import com.oddin.oddsfeedsdk.internal.dispatch.AliveDispatcher;
+import com.oddin.oddsfeedsdk.internal.dispatch.ClockOffsets;
+import com.oddin.oddsfeedsdk.internal.producer.Producers;
+import com.oddin.oddsfeedsdk.internal.recovery.AliveFacts;
+import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducers;
 import com.rabbitmq.client.Connection;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -28,6 +37,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -717,6 +727,76 @@ class AmqpTransportTest {
             Thread.sleep(100);
         }
         assertThat(feed().openConnections()).isEmpty();
+    }
+
+    /**
+     * The broker delivers an alive while the client has its producer disabled, and the client enables the producer
+     * after the alive channel read the delivery's receipt and before it read the body and handed it over. Through
+     * the real alive channel and alive dispatcher: the alive is told with the producers' state changes as it was
+     * received, so it counts in the epoch the producer was disabled in, not in the one the enabling began.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveCountsInTheEnableEpochItWasReceivedInWhenItsProducerIsEnabledBeforeItsBodyIsRead() throws Exception {
+        var list = new RAProducers();
+        var prematch = new RAProducer();
+        prematch.setId(1);
+        prematch.setName("pre");
+        prematch.setDescription("pre feed");
+        prematch.setApiUrl("https://api.example.invalid/v1/pre");
+        prematch.setActive(true);
+        prematch.setScope("prematch");
+        prematch.setStatefulRecoveryWindowInMinutes(60);
+        list.getProducer().add(prematch);
+        var producers = new Producers(list);
+        producers.setProducerState(1, false);
+        long disabled = producers.stateChanges();
+
+        var told = new LinkedBlockingQueue<Long>();
+        AliveFacts actor = new AliveFacts() {
+            @Override
+            public void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+                throw new AssertionError("told without the state changes");
+            }
+
+            @Override
+            public void alive(
+                    long producerId,
+                    long generatedAt,
+                    long markAt,
+                    Stamp received,
+                    boolean subscribed,
+                    long stateChanges) {
+                told.add(stateChanges);
+            }
+        };
+        try (var alives = new AliveDispatcher(
+                FeedDecoder.lenient(FeedDecoder.DEFAULT_MAX_BYTES),
+                new ClockOffsets(producers),
+                actor,
+                producers::stateChanges)) {
+            alives.start();
+            var transport = new AmqpTransport(settings(10, 1 << 20), FakeFeed.EXCHANGE, events, alives);
+            open.add(transport);
+            transport.addSession(allKeys());
+            var enabled = new AtomicBoolean();
+            alive(transport).afterReceipt = () -> {
+                if (enabled.compareAndSet(false, true)) {
+                    producers.setProducerState(1, true);
+                }
+            };
+            transport.open();
+
+            assertThat(feed().publish(FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis())))
+                    .isTrue();
+            Long changes = told.poll(WAIT.toSeconds(), TimeUnit.SECONDS);
+            assertThat(changes).as("the alive told within the wait").isNotNull();
+            assertThat(enabled).as("enabled between the receipt and the body").isTrue();
+            assertThat(changes).as("the state changes as it was received").isEqualTo(disabled);
+            assertThat(producers.enableEpochAt(1, requireNonNull(changes)))
+                    .as("the epoch it counts in: before the enabling")
+                    .isLessThan(producers.enableEpoch(1));
+        }
     }
 
     @Test

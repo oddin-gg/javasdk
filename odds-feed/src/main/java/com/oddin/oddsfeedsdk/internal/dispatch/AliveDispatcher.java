@@ -3,6 +3,7 @@ package com.oddin.oddsfeedsdk.internal.dispatch;
 import static java.util.Objects.requireNonNull;
 
 import com.oddin.oddsfeedsdk.internal.Joins;
+import com.oddin.oddsfeedsdk.internal.amqp.AtReceipt;
 import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.recovery.AliveFacts;
@@ -17,7 +18,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
-import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,7 +42,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Safe for concurrent use.
  */
-public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseable {
+public final class AliveDispatcher implements AtReceipt, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(AliveDispatcher.class);
 
@@ -96,8 +96,9 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
      * @param offsets where each producer's clock offset is kept, for the session dispatchers
      * @param actor the recovery actor
      * @param stateChanges the producers' {@link com.oddin.oddsfeedsdk.internal.producer.Producers#stateChanges},
-     *     read as each alive is delivered: one delivered while the client had its producer disabled counts in the
-     *     enable epoch it was delivered in, however long it waits here
+     *     read as each alive is received, where the broker's delivery arrives and before its body is read ({@link
+     *     #atReceipt}): one delivered while the client had its producer disabled counts in the enable epoch it was
+     *     delivered in, however long its body takes to read and it waits here
      */
     public AliveDispatcher(FeedDecoder decoder, ClockOffsets offsets, AliveFacts actor, LongSupplier stateChanges) {
         this.decoder = decoder;
@@ -111,14 +112,22 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
         thread.start();
     }
 
-    /** An alive from the transport's consumer thread: queued, never waited for; dropped when there is no room. */
+    /** The producers' state changes as an alive is received: the enable epoch of its producer it counts in. */
     @Override
-    public void accept(RawDelivery alive) {
+    public long atReceipt() {
+        return stateChanges.getAsLong();
+    }
+
+    /**
+     * An alive from the transport's consumer thread, with the producers' state changes as it was received: queued,
+     * never waited for; dropped when there is no room.
+     */
+    @Override
+    public void accept(RawDelivery alive, long changes) {
         if (closed) {
             return;
         }
-        // as it is delivered: the producer's enable epoch it counts in is the one it has now
-        var entry = new Queued(alive, stateChanges.getAsLong());
+        var entry = new Queued(alive, changes);
         long length = length(alive);
         int queued = size.incrementAndGet();
         long held = bytes.addAndGet(length);
