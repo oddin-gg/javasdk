@@ -1117,7 +1117,10 @@ and REST workers post facts to it; it decides and posts work out.
   them once the session is on time again.
   - A session is late on a producer, per lane, when a live message or an alive it takes is older than
     the maximum inactivity by the producer's clock, or when it takes nothing for longer than that while
-    the producer's alives say it sends (a quiet lane). The producer is down for
+    the producer's alives say it sends (a quiet lane). The silence counts from the lane's last take, or
+    from the producer's last enable when that is later, at the tick, at the close and for an alive left
+    at the close, and the replay excuse below takes out the replay since then: a session is not late
+    for what it dropped while the client had the producer disabled. The producer is down for
     `PROCESSING_QUEUE_DELAY_VIOLATION` while any session is late, as in 0.0.x, and `isDelayed()` reads
     true then; it reads false once every session is on time, though the producer stays down for the
     recovery below. The flag changes at the cause level only, so the 0.0.x status callback is told what
@@ -1151,8 +1154,12 @@ and REST workers post facts to it; it decides and posts work out.
   - The late start lowers the producer's resume point, so a restart from `getTimestampForRecovery()`
     recovers what the limit may have dropped. A lost queue, a lost connection and the safety net's
     reset start their gaps from it, and forget the lane's lateness with the queue. The net's window
-    check reads where the reset's own drop starts, not the late start. A genuine late start the net's
-    gap took is given back if the reset is not made.
+    check reads where the reset's own drop starts, not the late start, with its reserve and the window
+    edge's minute. A genuine late start the net's gap took is given back if the reset is not made.
+  - A late start survives a disable of the producer. At the enable a genuine one joins the gap the
+    enable opens, whose start is no later, so the one recovery the enable asks for covers both and
+    counts as the interval's delay recovery. A lane still late after the enable shows it again and
+    keeps a new late start; one that is not genuine stays, and is dropped once the lane is on time.
   - The close keeps the late start. As the feed begins to close, a lane that is quiet keeps where it
     was late from, and the same look at quiet lanes follows each essential fact the actor handles from
     then on, published before the next one can close the session. The samples the actor still holds
@@ -1166,7 +1173,7 @@ and REST workers post facts to it; it decides and posts work out.
     net for the queue that replaced it.
   - A lane whose clock offset has lapsed is not on time again and asks nothing, since its ages cannot
     be judged; a feed that is closing opens no gap. A late start before the producer's stateful
-    recovery window is clamped to it when asked for, as any gap.
+    recovery window is clamped to it when asked for, a minute past the window's start, as any gap.
   - Known limits. (1) A session steadily behind by less than the maximum inactivity is not late, so
     what the broker drops from it (about 12 s behind at 200 messages a second in and 150 out under
     `drop-head`) is not detected; the delay gap covers spells over the limit. (2) A replay larger
