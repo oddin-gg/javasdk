@@ -436,7 +436,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         if (!lifecycle.compareAndSet(Lifecycle.NEW, Lifecycle.STARTED)) {
             return;
         }
-        postEssential(new Fact.Start());
+        // read before the transport opens, so before anything it delivers: what a producer disabled by then
+        // sends is dropped after this, however late the actor handles the start
+        postEssential(new Fact.Start(clock.stamp()));
         beforeThreadStart.run();
         thread.start();
     }
@@ -878,7 +880,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     transports.remove(session);
                     machine.sessionClosed(session);
                 }
-                case Fact.Start() -> machine.start();
+                case Fact.Start(var at) -> machine.start(at);
                 case Fact.Alives(var producer) -> {
                     AliveSlot slot = alives.remove(producer);
                     if (slot != null) {
@@ -1346,7 +1348,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
         record Closed(int session) implements Fact {}
 
-        record Start() implements Fact {}
+        /** The feed started, at {@code at} by the SDK's clock, read before its transport opened. */
+        record Start(Stamp at) implements Fact {}
 
         /** A producer's alive slot has something in it. */
         record Alives(long producerId) implements Fact {}
