@@ -516,6 +516,30 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with session 2's queue lost ten seconds after the clamped recovery was asked for, while it is still
+     * in flight and may have sent session 2 part of what it holds, and its completion on session 1's marker ten
+     * seconds after that, when the recovery that asks again is sent.
+     */
+    @Test
+    @Timeout(60)
+    void aQueueLostWhileARecoveryClampedToTheWindowIsInFlightAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        tenSeconds(split);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        tenSeconds(split);
+
+        split.complete(clamped, 1);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery in flight asked, not from the edge twenty seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
