@@ -765,6 +765,35 @@ class DisabledPeriodTest {
     }
 
     /**
+     * The client's start lies ahead of the producer's clock, and the producer is disabled before its first alive: the
+     * published resume point moves no further than the disable while the producer's clock is unknown, and stays
+     * there as the feed closes, so a restart from it skips nothing that was dropped.
+     */
+    @Test
+    @Timeout(60)
+    void aStartAheadOfTheProducersClockMovesNoResumePointPastADisableBeforeTheFirstAlive() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.producers.setProducerState(LIVE, false);
+        for (int second = 1; second <= 30; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            assertThat(feed.timestampForRecovery(LIVE))
+                    .as("while disabled")
+                    .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+        }
+
+        feed.machine.closing();
+        feed.close(1);
+        assertThat(feed.timestampForRecovery(LIVE))
+                .as("at the close")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /**
      * The client enabled the producer, and the actor handled that a quarter of a minute later: the producer's silence
      * counts from the enable the client made, not from when the actor handled it.
      */
