@@ -684,9 +684,10 @@ class RecoveryWindowStartTest {
 
     /**
      * A high priority session 1 and a low priority session 2, which sees no snapshot complete, and a window of an
-     * hour. Session 1's queue is lost with its checkpoint an hour and a half old, and the recovery of prematch, clamped
-     * to the window, asks from the window's start and the edge's minute; session 2 took a message just before, so the
-     * recovery's messages may reach it. Returns that recovery, asked for and not completed.
+     * hour. Session 1's queue is lost with its checkpoint an hour and a half old, after it handled an alive it took
+     * just then, and the recovery of prematch, clamped to the window, asks from the window's start and the edge's
+     * minute; session 2 took a message just before, so the recovery's messages may reach it. Returns that recovery,
+     * asked for and not completed.
      */
     private static Outbox.Call.Snapshot clampedRecoveryLowPriorityMayHold(Harness split) {
         split.open(1, MessageInterest.HI_PRIORITY_ONLY);
@@ -699,6 +700,9 @@ class RecoveryWindowStartTest {
             split.alive(LIVE);
         }
         split.live(2, PRE, Duration.ZERO);
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        split.machine.sessionAlive(1, PRE, split.now(), Stamp.of(split.now()), false);
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
         var clamped = split.lastSnapshot(PRE);
