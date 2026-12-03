@@ -86,6 +86,61 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * A window of a minute and producers on time: the edge's margin is a quarter of the window, fifteen seconds, not
+     * the whole minute. The session's queue is lost with its checkpoint ten seconds old, and the recovery asks from
+     * there, not from the producer's now, where a margin of a minute would put the window's start.
+     */
+    @Test
+    @Timeout(60)
+    void aGapTenSecondsOldInAWindowOfAMinuteIsAskedForWhole() {
+        var shortWindow = new Harness(Harness.settings(), false, 1);
+        shortWindow.open(1, MessageInterest.ALL);
+        shortWindow.start();
+        shortWindow.bothUp(1);
+        long checkpoint = shortWindow.machine.checkpoint(1, PRE);
+        shortWindow.advance(Duration.ofSeconds(10));
+        shortWindow.alive(PRE);
+        shortWindow.alive(LIVE);
+        assertThat(shortWindow.now() - checkpoint)
+                .as("how old the checkpoint is")
+                .isEqualTo(10_000);
+
+        int before = shortWindow.snapshots(PRE).size();
+        shortWindow.machine.channelLost(1);
+        shortWindow.machine.channelReopened(1);
+
+        assertThat(shortWindow.snapshots(PRE)).as("a recovery after the loss").hasSize(before + 1);
+        assertThat(shortWindow.lastSnapshot(PRE).after())
+                .as("the recovery's start, where the gap began")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    /**
+     * A window of four minutes: a quarter of it is the edge's whole minute. The first recovery's gap is ten minutes
+     * old, from the initial snapshot interval, and it asks from a minute past the window's start.
+     */
+    @Test
+    @Timeout(60)
+    void aWindowOfFourMinutesHasAnEdgeOfAMinute() {
+        var fourMinutes = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(10)), false, 4);
+        fourMinutes.open(1, MessageInterest.ALL);
+        fourMinutes.start();
+        fourMinutes.alive(PRE);
+
+        assertThat(fourMinutes.lastSnapshot(PRE).after())
+                .as("the window's start and a minute")
+                .isEqualTo(Instant.ofEpochMilli(fourMinutes.now()
+                        - Duration.ofMinutes(4).toMillis()
+                        + Duration.ofMinutes(1).toMillis()));
+        assertThat(RecoveryMachine.edge(Duration.ofMinutes(1).toMillis()))
+                .as("of a minute's window")
+                .isEqualTo(15_000);
+        assertThat(RecoveryMachine.edge(Duration.ofMinutes(5).toMillis()))
+                .as("of five minutes'")
+                .isEqualTo(60_000);
+    }
+
+    /**
      * The producer is on time, and its alive stamped two hours ahead comes while the session's queue
      * is lost. The recovery asks from where the session's gap began, not from an hour past the
      * producer's clock, where the window would start if that alive alone told the clock.

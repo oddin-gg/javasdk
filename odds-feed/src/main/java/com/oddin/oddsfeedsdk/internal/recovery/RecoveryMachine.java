@@ -154,7 +154,7 @@ final class RecoveryMachine {
      * it: an alive delayed in transit makes the earliest clock of the minute ({@link #windowNow}) read early by its
      * delay, and a start at the window's very edge by that clock would lie before the API's window, and be refused
      * on every retry while that alive is among those of the minute. The cost is up to a minute at the edge of a gap
-     * that began before the window, or in its first minute.
+     * that began before the window, or in its first minute. At most a quarter of the window: see {@link #edge}.
      */
     static final Duration WINDOW_EDGE_MARGIN = Duration.ofMinutes(1);
 
@@ -1873,7 +1873,7 @@ final class RecoveryMachine {
         long gapStart = oldestGap(track);
         long after = after(track, gapStart);
         // where the machine counts its messages from: the start without the window edge's margin
-        long netAfter = Math.min(after, after(track, gapStart, 0));
+        long netAfter = Math.min(after, after(track, gapStart, 0, windowNow(track)));
         long requestId = ids.next(this::inFlight);
         var active = new Active(
                 requestId,
@@ -1946,32 +1946,48 @@ final class RecoveryMachine {
      * producer ahead of the SDK by more than its window would put it; for none, 0.0.x's initial
      * snapshot interval when set, else 0 for a full snapshot. The window counts back from the
      * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}), and
-     * its start is taken {@link #WINDOW_EDGE_MARGIN} past where it is.
+     * its start is taken the {@link #edge} past where it is.
      */
     private long after(Track track, long oldestGap) {
-        return after(track, oldestGap, WINDOW_EDGE_MARGIN.toMillis());
+        return after(track, oldestGap, edge(window(track)), windowNow(track));
     }
 
     /**
-     * As above, with the window's start moved on by {@code margin}, in millis, instead of the edge's margin: none
-     * for {@link Active#netAfter}, the safety net's own and the edge's for {@link #beyondWindow}.
+     * As above, with the window's start moved on by {@code margin}, in millis, instead of the edge's margin, and
+     * the window counted back from {@code now}, the producer's clock: no margin for {@link Active#netAfter}, the
+     * safety net's own and the edge's for {@link #beyondWindow}.
      */
-    private long after(Track track, long oldestGap, long margin) {
+    private long after(Track track, long oldestGap, long margin, long now) {
         long after = oldestGap;
-        int window = track.producer.getStatefulRecoveryWindowInMinutes();
+        long window = window(track);
         if (after == 0 || window <= 0) {
             return capped(track, after);
         }
-        // the window counts back from now by the producer's clock, as the gaps' starts are; by the earliest the
-        // alives of the minute show, so one stamped ahead moves the start past nothing the producer sent
+        // the window counts back from now by the producer's clock, as the gaps' starts are; for a request by the
+        // earliest the alives of the minute show, so one stamped ahead moves the start past nothing the producer sent
         // the margin is in it before anything is decided: a gap that begins between the window's start and the margin
         // is clamped, and a producer ahead is raised once the start with the margin lies past the SDK's clock
-        long windowStart = windowNow(track) - Duration.ofMinutes(window).toMillis() + margin;
+        long windowStart = now - window + margin;
         // a producer's clock ahead of the SDK's by more than its window, as every alive of the minute shows it: the
         // cap at the SDK's clock would ask from before the window, which the API refuses; the window's start is all
         // there is to ask for, as for any gap older than the window. Only the start asked for lies ahead of the SDK's
         // clock then.
         return Math.max(capped(track, Math.max(after, windowStart)), windowStart);
+    }
+
+    /** The producer's stateful recovery window, in millis; 0 or less for none. */
+    private static long window(Track track) {
+        return Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
+                .toMillis();
+    }
+
+    /**
+     * How far past the window's start a recovery clamped or raised to it asks from, in millis: the {@link
+     * #WINDOW_EDGE_MARGIN}, but at most a quarter of the {@code window}, so that a short window keeps most of
+     * itself: a gap that began ten seconds back in a window of a minute is asked for whole.
+     */
+    static long edge(long window) {
+        return Math.min(WINDOW_EDGE_MARGIN.toMillis(), Math.max(0, window) / 4);
     }
 
     /**
@@ -2755,11 +2771,10 @@ final class RecoveryMachine {
      * <p>A checkpoint within {@link #WINDOW_MARGIN} of the window's start counts as beyond it, the
      * margin at most half the window. It is for the time from the acceptance of the recoveries to the
      * recovery asked into the new queue, which is clamped later, when the window has moved on; it is
-     * a margin for that time, not a proof that the checkpoint stays inside. The {@link
-     * #WINDOW_EDGE_MARGIN} comes on top: a recovery clamped to the window asks from that far past its
-     * start, so a backlog that begins between the two would be dropped by the reset and skipped by the
-     * recovery. A window of a minute or two leaves no checkpoint inside then, and the net resets no
-     * session of such a producer: it lags instead.
+     * a margin for that time, not a proof that the checkpoint stays inside. The {@link #edge} comes on
+     * top: a recovery clamped to the window asks from that far past its start, so a backlog that begins
+     * between the two would be dropped by the reset and skipped by the recovery. With a window of a
+     * minute, a checkpoint is inside only when it is less than a quarter of a minute old.
      *
      * <p>The checkpoint is where what the queue may still hold begins, as {@link #heldFrom} says: a
      * completed recovery the session has not been seen to take, the reset drops too, and the
@@ -2768,10 +2783,10 @@ final class RecoveryMachine {
      */
     private boolean beyondWindow(Track track, Lane lane) {
         long checkpoint = heldFrom(lane);
-        long window = Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
-                .toMillis();
-        long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis()) + WINDOW_EDGE_MARGIN.toMillis();
-        return checkpoint != 0 && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin);
+        long window = window(track);
+        long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis()) + edge(window);
+        return checkpoint != 0
+                && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin, windowNow(track));
     }
 
     /**
@@ -3564,7 +3579,7 @@ final class RecoveryMachine {
         /** What it asks from: epoch millis, 0 for a full snapshot. */
         final long after;
         /**
-         * {@link #after} without {@link #WINDOW_EDGE_MARGIN}, which only the request carries: where the machine
+         * {@link #after} without the {@link #edge}, which only the request carries: where the machine
          * counts the recovery's messages from - a lane's gap and what its queue may hold, and so the safety net's
          * check of the window - as strictly as before the margin.
          */

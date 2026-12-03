@@ -965,11 +965,11 @@ class SafetyNetTest {
     }
 
     /**
-     * A one minute window, so a margin of half a minute, and producers on time; messages stale by more than ten
-     * seconds count. Session 1's backlog starts twenty seconds back when the net acts, where the producers' first
-     * recoveries left its checkpoints, inside the window and its margin. But the recoveries after the reset ask from
-     * the window's start and the edge's minute, past where the backlog starts: the reset would drop what they skip,
-     * so the net does not reset, and the session lags.
+     * A one minute window, so a margin of half a minute and an edge of a quarter, and producers on time; messages
+     * stale by more than ten seconds count. Session 1's backlog starts twenty seconds back when the net acts, where
+     * the producers' first recoveries left its checkpoints, inside the window and its margin. But the recoveries after
+     * the reset ask from the window's start and the edge, past where the backlog starts: the reset would drop what
+     * they skip, so the net does not reset, and the session lags.
      */
     @Test
     @Timeout(60)
@@ -1001,15 +1001,16 @@ class SafetyNetTest {
     }
 
     /**
-     * A two minute window, so a margin of a minute, and producers on time; messages stale by more than ten seconds
-     * count. Prematch's messages are stale and the net acts for them; live's backlog in session 1 starts 59.9
-     * seconds back, inside the window and its margin, but before the window's start and the edge's minute, where the
-     * recoveries after the reset ask live from. The net does not reset, and the session lags.
+     * A three minute window, so a margin of a minute and a half and an edge of three quarters of a minute, and
+     * producers on time; messages stale by more than ten seconds count. Prematch's messages are stale and the net
+     * acts for them; prematch's checkpoint, twenty seconds back, is inside the window and both margins. Live's backlog
+     * in session 1 starts 59.9 seconds back, inside the window and its margin, but before the window's start and the
+     * edge, where the recoveries after the reset ask live from. The net does not reset, and the session lags.
      */
     @Test
     @Timeout(60)
     void aSiblingsBacklogBetweenTheWindowsStartAndTheEdgesMarginIsNotReset() {
-        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 2);
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 3);
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -1035,6 +1036,9 @@ class SafetyNetTest {
         assertThat(feed.machine.checkpoint(1, LIVE))
                 .as("live's backlog's start")
                 .isEqualTo(backlog);
+        assertThat(feed.now() - feed.machine.checkpoint(1, PRE))
+                .as("how old prematch's checkpoint is, inside the window and both margins")
+                .isEqualTo(20_000);
     }
 
     /** The design's numbers, with live messages stale once they are older than {@code limit} for that long. */
