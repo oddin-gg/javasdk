@@ -19,6 +19,7 @@ import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** What each failure counts as when reconnecting. */
@@ -92,6 +93,31 @@ class FailureTest {
                 .isEqualTo(
                         "vhost '/x<access token>' and '/x<access token>' and '/x<access token>' for user '<access token>'");
         assertThat(Failure.redact("a%2fb %ZZ%2", "/")).as("the rest as it is").isEqualTo("a<access token>b %ZZ%2");
+    }
+
+    /**
+     * A literal token that overlaps an escape of the text, or follows a {@code %} with letters a hex digit can be, is
+     * found as it is: only the hex digits of the token's own escapes are compared in any case, and what is replaced is
+     * the text's own span.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "'vhost /x%2fsecret', fsecret, 'vhost /x%2<access token>'",
+        "'x%abcdef', abcdef, 'x%<access token>'",
+        "'x%ABcdef', ABcdef, 'x%<access token>'",
+        "'x%2fsecret', 2fsecret, 'x%<access token>'",
+        "'a%2f b', 2f, 'a%<access token> b'",
+        "'100%ab%2Fab', ab, '100%<access token>%2F<access token>'",
+        "'%2f%2fx and /x', /x, '%2f<access token> and <access token>'"
+    })
+    void aLiteralTokenThatOverlapsAnEscapeOfTheTextIsTakenOut(String text, String token, String redacted) {
+        assertThat(Failure.redact(text, token)).isEqualTo(redacted).doesNotContain(token);
+        assertThat(Failure.clean(text, token, "fallback"))
+                .as("the text holds it")
+                .isEqualTo("fallback");
+        assertThat(Failure.clean(redacted, token, "fallback"))
+                .as("the redacted text does not")
+                .isEqualTo(redacted);
     }
 
     /**
