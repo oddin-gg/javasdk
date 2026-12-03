@@ -141,6 +141,36 @@ class ProducersTest {
         assertThat(producers.enableEpoch(2L)).isGreaterThan(before);
     }
 
+    /**
+     * Between the write of a producer's new state and the raise of the count of changes, a reader sees the producer
+     * enabled only with the epoch of its enabling, and what arrives then counts in no epoch the enabling makes.
+     */
+    @Test
+    @Timeout(60)
+    void aProducersStateIsWrittenWithItsEpochAndTheCountOfChangesIsRaisedAfter() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        producers.setProducerState(1L, false);
+        long disabled = producers.enableEpoch(1L);
+        var during = new long[] {-1, -1};
+        producers.afterStateWritten = () -> {
+            during[0] = producers.isProducerEnabled(1L) ? producers.enableEpoch(1L) : -1;
+            during[1] = producers.enableEpochAt(1L, producers.stateChanges());
+        };
+        producers.setProducerState(1L, true);
+        producers.afterStateWritten = () -> {};
+
+        long enabled = producers.enableEpoch(1L);
+        assertThat(enabled).isGreaterThan(disabled);
+        assertThat(during[0]).as("seen enabled in the enabling's epoch").isEqualTo(enabled);
+        assertThat(during[1])
+                .as("arrived during the change: in none of its epochs")
+                .isLessThan(enabled);
+        assertThat(producers.enableEpochAt(1L, producers.stateChanges()))
+                .as("arrived after it")
+                .isEqualTo(enabled);
+    }
+
     @ParameterizedTest
     @ValueSource(
             strings = {

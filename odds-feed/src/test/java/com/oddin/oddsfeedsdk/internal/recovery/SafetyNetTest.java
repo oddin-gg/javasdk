@@ -6,6 +6,7 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
+import com.oddin.oddsfeedsdk.internal.producer.ProducerHooks;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import java.time.Duration;
 import java.time.Instant;
@@ -3701,6 +3702,53 @@ class SafetyNetTest {
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
         assertThat(feed.statuses(LIVE)).hasSize(told + 1);
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
+    /**
+     * Live's recovery completes while the client has it disabled, and an alive delivered then is handled, and the
+     * tick runs, while the client enables it again: once its new state is written and before the count of changes is
+     * raised. The tick reads live enabled in the epoch of the enabling, which the alive was not delivered in, and does
+     * not bring it up; the first alive delivered after the enabling does.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveDeliveredWhileDisabledAndHandledAsTheProducerIsEnabledBringsItNotUp() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        feed.accept(live);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.snapshotComplete(1, LIVE, live.requestId());
+        // delivered now, while live is disabled
+        long delivered = feed.producers.stateChanges();
+        long stamp = feed.now();
+        Stamp received = feed.feedClock.stamp();
+        int told = feed.statuses(LIVE).size();
+        boolean[] ran = {false};
+        ProducerHooks.afterStateWritten(feed.producers, () -> {
+            ran[0] = true;
+            feed.machine.alive(LIVE, stamp, stamp, received, true, feed.producers.enableEpochAt(LIVE, delivered));
+            feed.advance(Duration.ofSeconds(1));
+        });
+        try {
+            feed.producers.setProducerState(LIVE, true);
+        } finally {
+            ProducerHooks.afterStateWritten(feed.producers, () -> {});
+        }
+        assertThat(ran[0]).as("the hook ran").isTrue();
+        assertThat(feed.statuses(LIVE)).as("not told up").hasSize(told);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("down at the next tick too")
+                .isTrue();
+
+        feed.alive(LIVE);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("up after an alive delivered since the enabling")
+                .isFalse();
+        assertThat(feed.statuses(LIVE)).hasSize(told + 1);
     }
 
     @Test
