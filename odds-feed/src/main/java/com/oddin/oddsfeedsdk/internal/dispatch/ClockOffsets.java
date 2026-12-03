@@ -137,6 +137,23 @@ public final class ClockOffsets {
     }
 
     /**
+     * As {@link #age}, but by the largest of the producer's offsets kept, the newest one older than the window
+     * among them, each as of that reading: the youngest the message reads by any of them. One alive with a wrong
+     * stamp makes the latest offset wrong, but not those of the alives on time before it.
+     */
+    long youngestAge(long producerId, long generatedAt, Stamp taken) {
+        var offsets = kept.get(producerId);
+        if (offsets == null) {
+            return taken.wall() - generatedAt;
+        }
+        long largest = Long.MIN_VALUE;
+        for (Measured measured : offsets) {
+            largest = Math.max(largest, measured.offset().at(taken));
+        }
+        return taken.wall() - generatedAt - largest;
+    }
+
+    /**
      * The stamp the recovery takes a mark from, for a message of the producer: its timestamp, as it
      * is, unless it is more than a second ahead of the producer's now at receipt - the SDK's wall
      * clock then, less the producer's offset, as of the reading - and then that now. A component

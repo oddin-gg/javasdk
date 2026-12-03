@@ -234,6 +234,38 @@ class AliveDispatcherTest {
         assertThat(dispatcher.unreadable()).as("the one at the epoch").isEqualTo(1);
     }
 
+    /**
+     * The producer is on time, the SDK's wall clock steps two days forward, and after the producer's next alive, a
+     * time, comes one stamped at the SDK's clock. The latest offset then reads the producer's clock two days ahead,
+     * but the alives on time after it are a time all the same, by the offsets of the minute before it.
+     */
+    @Test
+    @Timeout(60)
+    void oneAliveStampedAtTheSdksClockAfterItsStepLeavesTheAlivesOnTimeATime() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 3 * day), 3 * day, mono));
+        assertThat(next()).startsWith("2 " + 3 * day + " ");
+
+        long stamp = 3 * day + 10_000;
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + 2 * day, mono + 10_000));
+        assertThat(next()).as("the alive after the step").startsWith("2 " + stamp + " ");
+        long wrong = stamp + 10_000 + 2 * day;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), wrong), wrong, mono + 20_000));
+        assertThat(next()).as("the one stamped at the SDK's clock").startsWith("2 " + wrong + " ");
+        for (long step = 3; step <= 5; step++) {
+            long onTime = 3 * day + step * 10_000;
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), onTime),
+                    onTime + 2 * day,
+                    mono + step * 10_000));
+            assertThat(next()).as("the alive on time after it").startsWith("2 " + onTime + " ");
+        }
+        assertThat(dispatcher.unreadable()).isZero();
+    }
+
     @Test
     void anActorThatThrowsDoesNotEndTheDispatcher() throws InterruptedException {
         var throwing = new AliveDispatcher(
