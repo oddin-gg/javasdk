@@ -3577,11 +3577,12 @@ final class RecoveryMachine {
      * gaps of the disabled time. That holds also when the client disabled and enabled it again and the machine has
      * handled neither: the producer reads enabled then, but its epoch is ahead of the one the machine heard. A
      * recovery asked meanwhile would cover none of the disabled time, and one more would follow it; a producer told
-     * up meanwhile would go down again at the enable. The epoch is read before the state: a change between the two
-     * readings leaves the state of a later epoch, which the machine counts as disabled or reads disabled.
+     * up meanwhile would go down again at the enable. The epoch and the state are read together, in one reading: a
+     * disable and an enable between two separate readings would leave the epoch the machine heard and the state
+     * enabled. The view of the state is read before it, so a change after that view is in the one reading.
      */
     private boolean enabledAsHeard(Track track) {
-        return track.stateEpoch == producers.enableEpoch(track.id) && enabled(track) && !track.disabled;
+        return enabled(track) && producers.enabledStillIn(track.id, track.stateEpoch) && !track.disabled;
     }
 
     private int receivers(Track track) {
