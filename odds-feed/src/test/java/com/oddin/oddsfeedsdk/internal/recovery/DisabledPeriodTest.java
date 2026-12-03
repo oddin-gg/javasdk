@@ -983,28 +983,40 @@ class DisabledPeriodTest {
     }
 
     /**
-     * An alive of the live producer that came before a disable and an enable, both handled before the actor hands its
-     * slot over: the machine ignores it as an alive, but its offset is kept for the window's start, as one of the
-     * epoch the producer has is: the producer's clock runs whatever the client's state of it.
+     * An unsubscribed alive of the live producer that came before a disable and an enable, both handled before the
+     * actor hands its slot over, with a recovery the producer accepted in flight: its offset is kept for the window's
+     * start, as the producer's clock runs whatever the client's state of it, but the machine ignores it as an alive,
+     * so it gives up no recovery and tells no one the producer is unsubscribed.
      */
     @Test
     @Timeout(60)
-    void anAliveFromBeforeADisableAndAnEnableKeepsItsOffsetForTheWindowsStart() {
+    void anAliveFromBeforeADisableAndAnEnableKeepsItsOffsetButIsNoAlive() {
         upWithACheckpoint();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        feed.accept(inFlight);
+        feed.clock.advance(Duration.ofSeconds(1));
         long before = feed.producers.enableEpoch(LIVE);
         long generated = feed.now();
         Stamp received = feed.feedClock.stamp();
+        feed.clock.advance(Duration.ofSeconds(1));
         feed.producers.setProducerState(LIVE, false);
         feed.producers.setProducerState(LIVE, true);
         int kept = feed.machine.offsetsKept(LIVE);
 
-        feed.machine.offsetSeen(LIVE, generated, received, before);
-        assertThat(feed.machine.offsetsKept(LIVE)).as("from before the disable").isEqualTo(kept + 1);
+        feed.machine.offsetSeen(LIVE, generated, received);
+        feed.machine.alive(LIVE, generated, generated, received, false, before);
 
-        feed.machine.offsetSeen(LIVE, generated, received, feed.producers.enableEpoch(LIVE));
         assertThat(feed.machine.offsetsKept(LIVE))
-                .as("in the epoch the producer has")
-                .isEqualTo(kept + 2);
+                .as("its offset kept: the producer's clock")
+                .isEqualTo(kept + 1);
+        assertThat(feed.machine.inFlightRecovery(LIVE))
+                .as("no alive: the recovery is not given up")
+                .isEqualTo(inFlight.requestId());
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.UNSUBSCRIBED);
     }
 
     /**

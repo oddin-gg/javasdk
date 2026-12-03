@@ -960,7 +960,7 @@ final class RecoveryMachine {
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
         long epoch = producers.enableEpoch(producerId);
-        offsetSeen(producerId, generatedAt, received, epoch);
+        offsetSeen(producerId, generatedAt, received);
         alive(producerId, generatedAt, markAt, received, subscribed, epoch);
     }
 
@@ -970,13 +970,12 @@ final class RecoveryMachine {
      * {@link #alive}, which gets only the few it needs: one on time joined with a later one stamped ahead holds the
      * window's start at the producer's clock before a recovery can be asked for, as it would have alone. One without a
      * positive stamp is ignored, as {@link #alive} ignores it; one of a producer the list does not have is counted
-     * there. One of a disabled producer is kept, which {@link #alive} ignores: the offsets are of the producer's
-     * clock, which runs while the client has it disabled, and one alive stamped ahead after the enabling, alone, would
-     * move the window's start past the producer's clock.
-     *
-     * @param epoch as for {@link #alive}: kept in any
+     * there. One of a disabled producer is kept, which {@link #alive} ignores, also one that came in an enable epoch
+     * the producer was disabled in: the offsets are of the producer's clock, which runs while the client has it
+     * disabled, and one alive stamped ahead after the enabling, alone, would move the window's start past the
+     * producer's clock.
      */
-    void offsetSeen(long producerId, long generatedAt, Stamp received, long epoch) {
+    void offsetSeen(long producerId, long generatedAt, Stamp received) {
         Track track = tracks.get(producerId);
         if (track == null || generatedAt <= 0) {
             return;
@@ -996,7 +995,10 @@ final class RecoveryMachine {
      * own, not at the receipt of the later one it does hand over. Only lowered, so the earliest wins. The
      * earliest receipt told is the first alive's, which a later alive places again until the producer has a
      * recovery in flight or completed. One {@link #alive} would ignore is ignored here too, also for the enable epoch
-     * it came in; after the first alive it changes nothing.
+     * it came in; after the first alive it changes nothing. Unlike its offset ({@link #offsetSeen}), an alive of the
+     * disabled time caps nothing: a disable before the first alive is placed by the SDK's clock until an alive that
+     * counts places it on the producer's ({@link #publishedPoint}), and a start capped meanwhile at the clock of an
+     * alive that came after the disable would let the published point pass what the sessions dropped since.
      *
      * @param markAt as for {@link #alive}
      * @param epoch as for {@link #alive}
