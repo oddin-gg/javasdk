@@ -2144,7 +2144,8 @@ class DelayGapTest {
      * start before it: what the queue's limit may have dropped from there is gone, or was delivered, whether the reset
      * is made or not. A lane late since inside the margin of a 60-minute window's edge, or since before the edge, its
      * checkpoint well inside, falls behind: the net resets it, and the recovery after the reset starts at the late
-     * start, clamped to the window and then a minute past its start ({@link RecoveryMachine#WINDOW_EDGE_MARGIN}).
+     * start, clamped to the window and then the window edge's margin past its start, a minute in a window this long
+     * ({@link RecoveryMachine#edge}).
      */
     @ParameterizedTest
     @ValueSource(ints = {52, 63})
@@ -2177,8 +2178,35 @@ class DelayGapTest {
         assertThat(feed.resets).containsExactly(1);
         feed.resetDone();
         long windowStart = feed.now() - Duration.ofMinutes(60).toMillis();
-        long clamped = windowStart + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis();
+        long clamped = windowStart + RecoveryMachine.edge(Duration.ofMinutes(60).toMillis());
         assertThat(last().after()).isEqualTo(at(Math.max(from, clamped)));
+    }
+
+    /**
+     * A late start older than a producer's short stateful recovery window is asked from the window edge's margin past
+     * the window's start, as any gap: a quarter of a two-minute window, not a minute, which would leave half of it.
+     */
+    @Test
+    void aLateStartBeforeAShortWindowIsAskedFromAQuarterOfTheWindowPastItsStart() {
+        var up = new Harness(Harness.settings(), false, 2);
+        up.open(1, MessageInterest.ALL);
+        up.start();
+        up.bothUp(1);
+        long from = lateLane(up);
+        lateFor(Duration.ofMinutes(3));
+        int before = snapshots();
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+
+        assertThat(snapshots()).as("one recovery once on time").isEqualTo(before + 1);
+        long window = Duration.ofMinutes(2).toMillis();
+        assertThat(feed.now() - window)
+                .as("the late start lies before the window")
+                .isGreaterThan(from);
+        assertThat(RecoveryMachine.edge(window)).as("a quarter of the window").isEqualTo(30_000);
+        assertThat(last().after())
+                .as("clamped to the window, the edge's margin past its start")
+                .isEqualTo(at(feed.now() - window + RecoveryMachine.edge(window)));
     }
 
     /** One second: producer 1's message {@code agedBy} old, producer 2's on time, and the alives every ten. */
