@@ -163,19 +163,16 @@ final class Harness {
         this.machine = new RecoveryMachine(
                 producers, settings, outbox, recorded, feedClock, counters, recoveryStatuses, new Random(42));
         // as the actor hands the changes over, but at once: the client's call is the fact
-        producers.listen(this::changed);
+        producers.listen((id, enabled) -> heard(id, enabled, this::changed));
     }
 
     /**
-     * A change of a producer's enabled state, as the actor hands it to the machine, with the epoch it raised and the
-     * moment it was made.
+     * A change of a producer's enabled state, as the actor hands it to the machine: the moment it was made, read
+     * before it is, and, once it is, the epoch it raised.
      */
-    private void changed(long id, boolean enabled) {
-        changed(change(id, enabled));
-    }
-
-    private Change change(long id, boolean enabled) {
-        return new Change(id, enabled, producers.enableEpoch(id), feedClock.stamp());
+    private Runnable heard(long id, boolean enabled, Consumer<Change> to) {
+        Stamp at = feedClock.stamp();
+        return () -> to.accept(new Change(id, enabled, producers.enableEpoch(id), at));
     }
 
     private void changed(Change change) {
@@ -197,12 +194,12 @@ final class Harness {
      * first.
      */
     void holdChanges() {
-        producers.listen((id, enabled) -> held.add(change(id, enabled)));
+        producers.listen((id, enabled) -> heard(id, enabled, held::add));
     }
 
     /** The changes held tells the machine, in the order they were made, and the next ones at once again. */
     void handOverChanges() {
-        producers.listen(this::changed);
+        producers.listen((id, enabled) -> heard(id, enabled, this::changed));
         for (Change change : held) {
             changed(change);
         }
