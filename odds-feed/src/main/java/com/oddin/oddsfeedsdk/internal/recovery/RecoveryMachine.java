@@ -1998,7 +1998,8 @@ final class RecoveryMachine {
     /**
      * The client enabled the producer again: whatever it sent while it was disabled was dropped, also when the
      * period was too short for a message or a tick, so every session that remembered a disabled start has a gap
-     * from there, joined with the one it has. The producer is down for them, and a recovery from the earliest is
+     * from there, joined with the one it has, and with a genuine late start the lane kept through the disable
+     * ({@link #lateIntoEnableGap}). The producer is down for them, and a recovery from the earliest is
      * asked for through the usual path, with its limits, backoff and the window's clamp; it is up once a recovery
      * that covers them completes. Down with {@link StatusCause#ENABLED_AGAIN}, unless a gap of a stronger cause is
      * open, which keeps its own: a safety net reset's, as {@link #downWhileResetting} puts it, or the producer's
@@ -2033,6 +2034,9 @@ final class RecoveryMachine {
                     lane.gap = gap;
                     lane.disabledFrom = NOT_DISABLED;
                     lane.disabledAsked = Starts.NONE;
+                    if (lane.lateSet && lane.genuine) {
+                        lateIntoEnableGap(lane);
+                    }
                 }
             }
         }
@@ -2060,6 +2064,22 @@ final class RecoveryMachine {
     long stateEpoch(long producerId) {
         Track track = tracks.get(producerId);
         return track == null ? 0 : track.stateEpoch;
+    }
+
+    /**
+     * A genuine late start the lane kept through the disable joins the enable's gap, which starts no later, as its
+     * disabled start took it in ({@link #lostFrom}): the one recovery the enable asks for covers both, and counts as
+     * a delay recovery for the interval. A lane still late after the enable shows it again, and keeps a new late
+     * start; one that is not genuine stays, and is dropped once the lane is on time, as any.
+     */
+    private void lateIntoEnableGap(Lane lane) {
+        Gap gap = requireNonNull(lane.gap);
+        gap.from = Math.min(gap.from, gapStart(lane.lateFrom));
+        gap.lateFrom = gap.fromLate ? Math.min(gap.lateFrom, lane.lateFrom) : lane.lateFrom;
+        gap.fromLate = true;
+        lane.lateSet = false;
+        lane.lateFrom = 0;
+        lane.genuine = false;
     }
 
     /** The client disabled the producer just now: the change of the epoch the producer has now. */
