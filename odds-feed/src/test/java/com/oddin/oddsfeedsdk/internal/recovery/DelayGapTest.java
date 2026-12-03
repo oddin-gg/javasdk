@@ -964,6 +964,92 @@ class DelayGapTest {
         assertThat(down()).isFalse();
     }
 
+    /** Two sessions of these interests, both producers up, and both sessions' lanes of producer 1 found late. */
+    private void bothLate(MessageInterest first, MessageInterest second) {
+        feed.open(1, first);
+        feed.open(2, second);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.live(1, PRE, LATE_BY);
+        feed.live(2, PRE, LATE_BY);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(keepsLateStart(1)).as("session 1 late").isTrue();
+        assertThat(keepsLateStart(2)).as("session 2 late").isTrue();
+    }
+
+    /**
+     * Session {@code onTime} on time and session {@code late} still late, a message each a second for half a
+     * minute, the alives every ten: nothing is asked meanwhile.
+     */
+    private void oneCaughtUpWhileTheOtherIsLate(int onTime, int late) {
+        int before = snapshots();
+        for (int second = 0; second < 30; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            alivesOnTheTenth();
+            feed.live(onTime, PRE, Duration.ofSeconds(1));
+            feed.live(late, PRE, LATE_BY);
+            feed.machine.tick();
+            assertThat(snapshots())
+                    .as("nothing asked while session %d is late, second %d", late, second)
+                    .isEqualTo(before);
+        }
+        assertThat(feed.machine.delayGapOnly(onTime, PRE))
+                .as("the gap of the session on time waits")
+                .isTrue();
+        assertThat(keepsLateStart(late)).as("the late session keeps its start").isTrue();
+        assertThat(down()).isTrue();
+        assertThat(cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+    }
+
+    /** Both sessions on time: one recovery from the earlier late start, which both await. */
+    private void bothOnTimeAndRecovered(long from) {
+        int before = snapshots();
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.live(2, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        assertThat(snapshots()).as("one recovery once both are on time").isEqualTo(before + 1);
+        Outbox.Call.Snapshot recovery = last();
+        assertThat(recovery.after()).as("from the earlier late start").isEqualTo(at(from));
+        assertThat(keepsLateStart(1) || keepsLateStart(2))
+                .as("both starts covered")
+                .isFalse();
+        feed.complete(recovery, 2);
+        assertThat(feed.machine.inFlightRecovery(PRE))
+                .as("awaits session 1 too")
+                .isEqualTo(recovery.requestId());
+        feed.complete(recovery, 1);
+        assertThat(down()).isFalse();
+        assertThat(snapshots()).as("nothing more asked").isEqualTo(before + 1);
+    }
+
+    /**
+     * Two sessions late; session 1 catches up while session 2 is still late. The delay recovery goes to both, and
+     * would land behind session 2's backlog, whose snapshot complete the queue's limit could drop with it: it waits
+     * until session 2 is on time too, and then one recovery covers both late starts.
+     */
+    @Test
+    void aSessionOnTimeWaitsWhileAnotherIsStillLateAndOneRecoveryCoversBoth() {
+        bothLate(MessageInterest.ALL, MessageInterest.ALL);
+        long from = Math.min(lateFrom(1), lateFrom(2));
+        oneCaughtUpWhileTheOtherIsLate(1, 2);
+        bothOnTimeAndRecovered(from);
+    }
+
+    /**
+     * The same for a prematch session paired with a session of specified matches, which receive the prematch producer
+     * both and both await its recovery: the session of specified matches catches up first, and nothing goes out while
+     * the prematch one is still late.
+     */
+    @Test
+    void aSpecifiedMatchesSessionOnTimeWaitsForThePrematchSessionStillLate() {
+        bothLate(MessageInterest.PREMATCH_ONLY, MessageInterest.SPECIFIED_MATCHES_ONLY);
+        long from = Math.min(lateFrom(1), lateFrom(2));
+        oneCaughtUpWhileTheOtherIsLate(2, 1);
+        bothOnTimeAndRecovered(from);
+    }
+
     /**
      * A gap that only a lane's lateness opened, and nothing has asked for, goes back into the late start whenever the
      * lane is seen late, though the message that shows it was queued behind a replay: the recovery in flight
