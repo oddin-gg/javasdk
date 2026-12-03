@@ -1826,7 +1826,11 @@ class DelayGapTest {
         assertThat(down()).isFalse();
     }
 
-    /** A lane still late after the enable's recovery went out keeps a new late start, asked for once it is on time. */
+    /**
+     * A lane still late after the enable's recovery went out keeps a new late start, asked for once it is on time. The
+     * enable's recovery counted as the interval's delay recovery: on time inside the interval, the lane waits, down,
+     * and its one recovery goes out from the new start once the interval is over.
+     */
     @Test
     void aLaneStillLateAfterTheEnableKeepsANewLateStart() {
         lateLane();
@@ -1835,12 +1839,31 @@ class DelayGapTest {
         feed.producers.setProducerState(PRE, true);
         feed.alive(PRE);
         Outbox.Call.Snapshot recovery = last();
+        long until = feed.machine.delayNotBefore(PRE);
+        assertThat(until).as("the enable's recovery counts toward the interval").isGreaterThan(mono());
         feed.clock.advance(Duration.ofSeconds(1));
         feed.live(1, PRE, LATE_BY);
         feed.advance(Duration.ofMillis(10));
         assertThat(feed.machine.genuinelyLate(1, PRE)).isTrue();
+        long from = lateFrom(1);
         feed.complete(recovery, 1);
         assertThat(down()).as("down for the new late start").isTrue();
+
+        int before = snapshots();
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        assertThat(mono()).as("on time inside the interval").isLessThan(until);
+        while (mono() < until) {
+            assertThat(snapshots()).as("nothing asked inside the interval").isEqualTo(before);
+            assertThat(keepsLateStart(1)).isTrue();
+            assertThat(down()).isTrue();
+            quietFor(Duration.ofSeconds(1), 1);
+            feed.live(1, PRE, Duration.ofSeconds(1));
+        }
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(snapshots()).as("asked once the interval is over").isEqualTo(before + 1);
+        assertThat(last().after()).as("from the new late start").isEqualTo(at(from));
     }
 
     /**
