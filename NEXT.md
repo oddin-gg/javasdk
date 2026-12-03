@@ -1148,7 +1148,9 @@ and REST workers post facts to it; it decides and posts work out.
     earliest: where its queue held from before the first late delivery, the checkpoint at that take,
     with the completions handled since undone (up to eight completions' checkpoints are kept while the
     session settles nothing). A session that takes no `snapshot_complete` starts as far back as a
-    completed recovery's replay it may still hold, as its lost-queue start already does.
+    completed recovery's replay it may still hold, as its lost-queue start already does, and keeps
+    where each such recovery asked from: the late start's recovery asks from no later than the
+    earliest of them still inside the window, as a lost queue's does.
   - When a sample shows the lane on time again, a gap from the late start is opened and recovered
     like any other, and the producer stays down, with the cause it had, until that recovery completes;
     it is then up with `RETURNED_FROM_INACTIVITY`, cause `RECOVERY_COMPLETED`. A lane that is late
