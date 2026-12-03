@@ -207,6 +207,28 @@ class AliveDispatcherTest {
     }
 
     /**
+     * The producer's first alive is stamped a millisecond after the epoch: with no offset of the producer yet, the
+     * SDK's clock alone decides, and it is no time. The alive on time after it reaches the actor, and a message is
+     * marked by its offset alone, near the SDK's clock.
+     */
+    @Test
+    @Timeout(60)
+    void aFirstAliveStampedMoreThanADayBehindTheSdksClockIsNoTime() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), 3 * day));
+        long onTime = 3 * day + 5_000;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), onTime), onTime + 2_500));
+
+        assertThat(next()).as("the alive on time, the first the actor has").startsWith("2 " + onTime + " ");
+        assertThat(dispatcher.unreadable()).as("the one after the epoch").isEqualTo(1);
+        long now = onTime + 10_000;
+        assertThat(offsets.mark(2, now - 2_500, new Stamp(now, now + MONO_SHIFT)))
+                .as("a message on time, by the offset of the alive on time")
+                .isEqualTo(now - 2_500);
+    }
+
+    /**
      * The producer is on time, and the SDK's wall clock steps two days forward: the producer's next alive is two days
      * behind the SDK's clock, but on time by the producer's clock as its last alive showed it, corrected for the
      * step. It is a time, not a bad value. One stamped a millisecond after the epoch still is not.
