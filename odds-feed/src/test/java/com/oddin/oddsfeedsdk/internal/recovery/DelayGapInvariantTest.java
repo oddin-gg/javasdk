@@ -44,7 +44,10 @@ import org.junit.jupiter.params.provider.MethodSource;
  * refusals, answers that never come, snapshot completes that never come, timeouts, event recoveries, lost channels,
  * lost connections, the safety net's resets made and not made, producers disabled and enabled (for long, or between
  * two ticks), unsubscribed alives, ticks, and a shutdown at any step or a calm end, in which every consumer is fast but
- * for its replayed messages, the API answers, and no queue drops anything. A recovery's replay grows with the time it
+ * for its replayed messages, the API answers, and no queue drops anything. A third of the alives on the alive channel
+ * reach the machine at the end of their second, as the alive dispatcher and the actor hand them over: each counts in
+ * the enable epoch its producer had as it was delivered, and one delivered while the producer was disabled, or before
+ * a disable and an enable, is dropped. A recovery's replay grows with the time it
  * covers, so that what queues behind it can be late for the replay alone. A quarter of the seeds run a high-priority session beside a low-priority one, which takes no
  * snapshot completes; the others two sessions that receive everything. The machine runs as the actor runs it, with no
  * actor thread; what the test reads of its state it reads by reflection.
@@ -314,6 +317,12 @@ class DelayGapInvariantTest {
 
     private record LaneSnap(boolean lateSet, long lateFrom, boolean genuine) {}
 
+    /**
+     * An alive on the alive channel the alive dispatcher holds: its stamp, its receipt, and the producers' state
+     * changes as it was delivered.
+     */
+    private record HeldAlive(long producer, long gen, Stamp received, long stateChanges) {}
+
     /** One run of the world. */
     static final class World {
         private final Run run;
@@ -344,6 +353,8 @@ class DelayGapInvariantTest {
         private final long[] disabledTo = {Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE};
         /** The producers disabled this second and enabled again before its tick. */
         private final boolean[] blink = new boolean[3];
+        /** The alives on the alive channel delivered this second and handed to the machine at its end. */
+        private final List<HeldAlive> heldAlives = new ArrayList<>();
 
         private int connDownAt;
         private final Map<Integer, Integer> reopenAt = new HashMap<>();
@@ -482,6 +493,7 @@ class DelayGapInvariantTest {
                         consume(s);
                     }
                     endBlinks();
+                    handOverAlives();
                     handleSamples(rnd.nextInt(samples.size() + 1));
                     shutdown();
                     flush();
@@ -532,6 +544,7 @@ class DelayGapInvariantTest {
                 consume(s);
             }
             endBlinks();
+            handOverAlives();
             // the actor handles the samples queued before it looks at the clock, most of the time
             if (rnd.nextInt(8) == 0 && !samples.isEmpty()) {
                 handleSamples(rnd.nextInt(samples.size()));
@@ -875,7 +888,12 @@ class DelayGapInvariantTest {
             for (long p : PRODUCERS) {
                 long gen = producerClock(p);
                 if (second % 10 == 0 && connDownAt == 0) {
-                    call(() -> aliveOf(p, true));
+                    if (rnd.nextInt(3) == 0) {
+                        // the alive dispatcher holds it: the actor gets it at the end of the second
+                        heldAlives.add(new HeldAlive(p, gen, h.feedClock.stamp(), h.producers.stateChanges()));
+                    } else {
+                        call(() -> aliveOf(p, true));
+                    }
                     for (Sess s : sessions) {
                         enqueue(s, Kind.ALIVE, p, gen, 0);
                     }
@@ -890,6 +908,28 @@ class DelayGapInvariantTest {
                     }
                 }
             }
+        }
+
+        /**
+         * The alives the alive dispatcher held hand over, as the actor hands them to the machine: each in the enable
+         * epoch its producer had as it was delivered, dropped when the producer was disabled then, or was disabled and
+         * enabled since, as by a blink of this second.
+         */
+        private void handOverAlives() {
+            for (HeldAlive alive : heldAlives) {
+                long p = alive.producer();
+                long epoch = h.producers.enableEpochAt(p, alive.stateChanges());
+                if (!h.producers.enabledIn(p, epoch)) {
+                    note("an alive of " + p + " delivered in a disabled enable epoch: dropped");
+                    continue;
+                }
+                call(() -> {
+                    m.offsetSeen(p, alive.gen(), alive.received(), epoch);
+                    m.clockSeen(p, alive.gen(), alive.gen(), alive.received(), epoch);
+                    m.alive(p, alive.gen(), alive.gen(), alive.received(), true, epoch);
+                });
+            }
+            heldAlives.clear();
         }
 
         /** An alive of the producer on the alive channel, stamped by its clock. */
