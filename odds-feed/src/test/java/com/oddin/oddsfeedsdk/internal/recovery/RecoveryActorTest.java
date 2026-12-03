@@ -1021,6 +1021,31 @@ class RecoveryActorTest {
         assertThat(slot.first()).as("the first, kept apart").isEqualTo(first);
     }
 
+    /**
+     * An alive delivered while the client had the producer disabled joins its slot for its offset alone: the offsets
+     * have it, but it is not among what the slot hands the machine as alives, nor what the closing actor reads to
+     * find a lane that turned quiet, so it is no evidence that a session is late; nor does it place the producer's
+     * clock before the first alive.
+     */
+    @Test
+    void anAliveOfADisabledEpochIsInTheSlotForItsOffsetAlone() {
+        var disabled = new RecoveryActor.AliveSlot.Seen(1, 1, Stamp.of(1), true, 1);
+        var enabled = new RecoveryActor.AliveSlot.Seen(2, 2, Stamp.of(2), false, 2);
+        var slot = new RecoveryActor.AliveSlot(1);
+
+        slot.add(disabled, false);
+        assertThat(slot.all()).as("its offset").containsExactly(disabled);
+        assertThat(slot.inOrder()).as("no alive").isEmpty();
+        assertThat(slot.first()).isNull();
+        assertThat(slot.lowest()).isNull();
+
+        slot.add(enabled, true);
+        assertThat(slot.all()).containsExactly(disabled, enabled);
+        assertThat(slot.inOrder()).as("the alive that counts alone").containsExactly(enabled);
+        assertThat(slot.first()).isEqualTo(enabled);
+        assertThat(slot.lowest()).isEqualTo(enabled);
+    }
+
     /** A subscribed alive of the producer stamped {@code stamp}, as the broker delivers it at {@code received}. */
     private static RawDelivery aliveDelivery(long producer, long stamp, Stamp received) {
         byte[] body = FeedMessages.stampedAt(FeedMessages.alive((int) producer, true), stamp)
