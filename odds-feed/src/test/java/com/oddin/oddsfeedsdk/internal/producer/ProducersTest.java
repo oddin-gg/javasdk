@@ -22,6 +22,7 @@ import java.time.Instant;
 import java.time.InstantSource;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -171,6 +172,46 @@ class ProducersTest {
         assertThat(producers.enableEpochAt(1L, producers.stateChanges()))
                 .as("arrived after it")
                 .isEqualTo(enabled);
+    }
+
+    /**
+     * A producer's state, its enable epoch and the one before are one write: between that write and the raise of the
+     * count of changes, the producer is no longer enabled in the epoch before, was enabled in it, and the listener,
+     * told of the change before it was made, has not heard it made yet. What arrives then counts in the epoch before,
+     * as enabled.
+     */
+    @Test
+    @Timeout(60)
+    void aProducersStateAndItsEpochsAreOneWriteMadeAfterTheListenerIsTold() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        long enabled = producers.enableEpoch(1L);
+        List<String> heard = new CopyOnWriteArrayList<>();
+        producers.listen((id, change) -> {
+            heard.add("changing");
+            return () -> heard.add("made");
+        });
+        var during = new ArrayList<String>();
+        producers.afterStateWritten = () -> {
+            during.add("heard " + heard);
+            during.add("still enabled in the epoch before " + producers.enabledStillIn(1L, enabled));
+            during.add("enabled in the epoch before " + producers.enabledIn(1L, enabled));
+            during.add("arrived now, enabled "
+                    + producers.enabledIn(1L, producers.enableEpochAt(1L, producers.stateChanges())));
+        };
+        producers.setProducerState(1L, false);
+        producers.afterStateWritten = () -> {};
+
+        assertThat(during)
+                .containsExactly(
+                        "heard [changing]",
+                        "still enabled in the epoch before false",
+                        "enabled in the epoch before true",
+                        "arrived now, enabled true");
+        assertThat(heard).containsExactly("changing", "made");
+        assertThat(producers.enabledIn(1L, producers.enableEpochAt(1L, producers.stateChanges())))
+                .as("arrived after the change")
+                .isFalse();
     }
 
     /**
