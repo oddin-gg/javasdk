@@ -1002,6 +1002,42 @@ class SafetyNetTest {
     }
 
     /**
+     * As above, with an alive of prematch stamped at the end of time among those of the minute, twenty seconds old
+     * when the net acts, and live's checkpoint inside the window and both margins. Prematch's clock read forward by
+     * that alive's offset is later than a long can say: the net reads it as late as can be, and does not reset, where
+     * the overflowing sum would put the window's start before the epoch and let the reset through.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveStampedAtTheEndOfTimeLetsTheNetResetNoBacklogBeyondTheWindow() {
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 1);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long backlog = feed.now();
+        feed.machine.offsetSeen(PRE, Long.MAX_VALUE, feed.feedClock.stamp());
+        quiet(feed, 9);
+        feed.live(1, LIVE, Duration.ZERO);
+        int before = feed.calls.size();
+        long seconds = stale(
+                feed,
+                1,
+                Duration.ofSeconds(20),
+                Duration.ofMinutes(1),
+                () -> feed.calls.size() > before || feed.machine.lagging(1));
+        assertThat(feed.calls).as("nothing is asked for").hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.lagging(1)).isTrue();
+        assertThat(seconds)
+                .as("seconds to the net's decision: the stale window and one")
+                .isEqualTo(11);
+        assertThat(feed.now() - backlog).as("how old the backlog is").isEqualTo(20_000);
+        assertThat(feed.now() - feed.machine.checkpoint(1, LIVE))
+                .as("how old live's checkpoint is, inside the window and both margins")
+                .isEqualTo(11_000);
+    }
+
+    /**
      * A three minute window, so a margin of a minute and a half and an edge of three quarters of a minute, and
      * producers on time; messages stale by more than ten seconds count. Prematch's messages are stale and the net
      * acts for them; prematch's checkpoint, twenty seconds back, is inside the window and both margins. Live's backlog
