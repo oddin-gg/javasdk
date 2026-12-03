@@ -229,6 +229,63 @@ class AliveDispatcherTest {
     }
 
     /**
+     * The SDK's clock is 25 hours ahead of the producer's from the start, so no offset of the producer shows it: its
+     * alives are more than a day behind the SDK's clock. Three in a row, ten seconds apart by their stamps and by
+     * their receipts, are its clock: the first two are counted as unreadable, the third reaches the actor, and the
+     * next one is a time by the offset the third showed.
+     */
+    @Test
+    @Timeout(60)
+    void alivesInARowMoreThanADayBehindThatMoveOnWithTheTimeAreTheProducersClock() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long ahead = Duration.ofHours(25).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        for (int i = 0; i < 3; i++) {
+            long stamp = 3 * day + i * 10_000L;
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + ahead, mono + i * 10_000L));
+        }
+
+        assertThat(next()).as("the third in a row").startsWith("2 " + (3 * day + 20_000) + " ");
+        assertThat(dispatcher.unreadable()).as("the first two").isEqualTo(2);
+        long stamp = 3 * day + 30_000;
+        dispatcher.accept(alive(
+                FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + ahead + 2_500, mono + 32_500));
+        assertThat(next()).as("the next, by the offset").startsWith("2 " + stamp + " ");
+        assertThat(dispatcher.unreadable()).isEqualTo(2);
+    }
+
+    /**
+     * Alives more than a day behind that do not move on with the time are no clock: three stamped a millisecond
+     * after the epoch ten seconds apart, then two an hour apart by their stamps and ten seconds by their receipts.
+     * The alive on time after them is the first the actor has.
+     */
+    @Test
+    @Timeout(60)
+    void alivesMoreThanADayBehindThatDoNotMoveOnWithTheTimeAreNoClock() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        for (int i = 0; i < 3; i++) {
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), 3 * day + i * 10_000L, mono + i * 10_000L));
+        }
+        for (int i = 3; i < 5; i++) {
+            long jumping = day + (i - 3) * Duration.ofHours(1).toMillis();
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), jumping),
+                    3 * day + i * 10_000L,
+                    mono + i * 10_000L));
+        }
+        long onTime = 3 * day + 50_000;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), onTime), onTime, mono + 50_000));
+
+        assertThat(next()).as("the alive on time, the first the actor has").startsWith("2 " + onTime + " ");
+        assertThat(dispatcher.unreadable()).as("the five before it").isEqualTo(5);
+    }
+
+    /**
      * The producer is on time, and the SDK's wall clock steps two days forward: the producer's next alive is two days
      * behind the SDK's clock, but on time by the producer's clock as its last alive showed it, corrected for the
      * step. It is a time, not a bad value. One stamped a millisecond after the epoch still is not.

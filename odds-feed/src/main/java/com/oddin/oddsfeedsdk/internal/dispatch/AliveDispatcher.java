@@ -12,6 +12,8 @@ import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import com.oddin.oddsfeedsdk.mq.entities.UnparsedMessage;
 import com.oddin.oddsfeedsdk.schema.feed.v1.OFAlive;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
@@ -36,9 +38,9 @@ import org.slf4j.LoggerFactory;
  * actor a beat, not a wrong state: a producer that stays unsubscribed says so in every alive until a
  * recovery is asked for, and one whose alives stop for longer than the maximum inactivity is taken
  * down, never kept up. An alive that does not decode, one without a positive timestamp or stamped
- * more than a day behind the SDK's clock and the producer's clock as its alives showed it, or a
- * message on the channel that is no alive, is counted and logged, and reaches neither the offsets
- * nor the actor.
+ * more than a day behind the SDK's clock and the producer's clock as its alives showed it - but for
+ * a few in a row that move on with the time, a clock that far behind - or a message on the channel
+ * that is no alive, is counted and logged, and reaches neither the offsets nor the actor.
  *
  * <p>Safe for concurrent use.
  */
@@ -53,6 +55,15 @@ public final class AliveDispatcher implements AtReceipt, AutoCloseable {
      * stamped and still be a time: a day. Beyond both, it is a bad value, not a clock, as one stamped at the epoch is.
      */
     private static final long FAR_BEHIND = Duration.ofDays(1).toMillis();
+    /** How many alives of a producer in a row, each {@link #FAR_BEHIND}, make a clock all the same: see {@link #run}. */
+    private static final int RUN = 3;
+    /**
+     * How far the time between two stamps of a run may differ from the time between their receipts: the jitter of two
+     * deliveries.
+     */
+    private static final long RUN_JITTER = Duration.ofSeconds(5).toMillis();
+    /** The most producers a run is followed for at once, so a flood of what is no alive does not fill the heap. */
+    private static final int RUNS = 64;
     /** How long close() waits for the thread to end. */
     private static final Duration CLOSE_WAIT = Duration.ofSeconds(5);
     /** The most alives queued: many minutes of every producer's alives, so a thread that far behind is wedged. */
@@ -81,8 +92,20 @@ public final class AliveDispatcher implements AtReceipt, AutoCloseable {
     /** A test's hook, run in a hand-off just before the alive is queued. */
     volatile Runnable beforeQueued = () -> {};
 
+    /**
+     * Each producer's last alive {@link #FAR_BEHIND}, while those before it in a row were too: see {@link #run}. The
+     * thread's alone.
+     */
+    private final Map<Long, Run> runs = new HashMap<>();
+
     /** An alive queued, with the producers' state changes as it was delivered. */
     private record Queued(RawDelivery delivery, long stateChanges) {}
+
+    /**
+     * The last of {@code length} alives in a row {@link #FAR_BEHIND} that move on with the time, stamped {@code
+     * generatedAt} and received at {@code mono}, on the monotonic clock.
+     */
+    private record Run(long generatedAt, long mono, int length) {}
 
     /**
      * For a test whose producers' states do not change: each alive counts in the enable epoch its producer has when
@@ -277,17 +300,44 @@ public final class AliveDispatcher implements AtReceipt, AutoCloseable {
             // the offsets of the minute corrected for a step of the SDK's clock since: a step forward by more than a
             // day leaves the alives of producers on time a time, also after one alive stamped at the SDK's clock,
             // which alone would read them two days behind. Before the producer's first alive the age is the SDK's
-            // clock's
-            unreadable(
-                    delivery,
-                    new IllegalArgumentException("stamped " + alive.getTimestamp()
-                            + ", more than a day behind the SDK's clock and the producer's"));
-            return;
+            // clock's. Unless a run of them moves on with the time
+            if (!run(alive.getProduct(), alive.getTimestamp(), received)) {
+                unreadable(
+                        delivery,
+                        new IllegalArgumentException("stamped " + alive.getTimestamp()
+                                + ", more than a day behind the SDK's clock and the producer's"));
+                return;
+            }
+        } else {
+            runs.remove((long) alive.getProduct());
         }
         // before the offset it shows is kept: an alive does not vouch for its own stamp
         long mark = offsets.markAlive(alive.getProduct(), alive.getTimestamp(), received);
         offsets.alive(alive.getProduct(), alive.getTimestamp(), received);
         actor.alive(alive.getProduct(), alive.getTimestamp(), mark, received, alive.getSubscribed() == 1, changes);
+    }
+
+    /**
+     * Whether an alive {@link #FAR_BEHIND} is the producer's clock all the same: the latest of {@value #RUN} of its
+     * alives in a row, each stamped later than the one before by the time between their receipts, within {@link
+     * #RUN_JITTER}. A bad value stays put or jumps; a clock moves on with the time. So a producer whose clock is
+     * more than a day behind the SDK's from the start, which no offset of its alives shows, is not refused for good:
+     * from the third alive of the run on, its alives are a time, and once one is, its offset makes those after it
+     * one too. A stamp far behind on its own, or a few that do not move on with the time, never reach the offsets.
+     * A clock that runs more than a day behind is taken as the producer's, as it was before the cutoff.
+     */
+    private boolean run(long producerId, long generatedAt, Stamp received) {
+        Run before = runs.get(producerId);
+        int length = before != null
+                        && generatedAt > before.generatedAt()
+                        && Math.abs(generatedAt - before.generatedAt() - (received.mono() - before.mono()))
+                                <= RUN_JITTER
+                ? before.length() + 1
+                : 1;
+        if (before != null || runs.size() < RUNS) {
+            runs.put(producerId, new Run(generatedAt, received.mono(), length));
+        }
+        return length >= RUN;
     }
 
     private void unreadable(RawDelivery delivery, Throwable why) {
