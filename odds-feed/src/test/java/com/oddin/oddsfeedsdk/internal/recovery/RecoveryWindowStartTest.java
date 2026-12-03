@@ -300,8 +300,11 @@ class RecoveryWindowStartTest {
                     .as("up once it completes")
                     .isFalse();
 
-            // the late alive is still among those of the minute
+            // the late alive is still among those of the minute. Session 1 has handled an alive it took a moment after
+            // the completion, which moves no checkpoint: the loss starts where the completion moved it
             long checkpoint = feed.machine.checkpoint(1, PRE);
+            feed.advance(Duration.ofMillis(10));
+            feed.machine.sessionAlive(1, PRE, feed.now(), Stamp.of(feed.now()), false);
             int before = feed.snapshots(PRE).size();
             feed.machine.channelLost(1);
             feed.advance(Duration.ofSeconds(10));
