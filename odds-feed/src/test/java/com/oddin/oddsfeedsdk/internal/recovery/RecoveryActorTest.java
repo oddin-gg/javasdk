@@ -457,6 +457,75 @@ class RecoveryActorTest {
     }
 
     /**
+     * The client's thread is held at its reading of the clock for a disable, half a minute, while a session's
+     * dispatcher takes a live message of the producer, and drops it if the producer reads disabled. The clock is read
+     * before the disable is made, so whatever the session drops comes after that reading. With the client's start an
+     * hour ahead of the producer's clock and no alive before the disable, the disable is what places the first
+     * recovery's start, asked at the first alive after the enable: it skips nothing the session dropped.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aClientHeldAtItsReadingOfTheClockForADisableLetsTheRecoverySkipNothingDropped() throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var reading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var held = new AtomicReference<@Nullable Thread>();
+        var clock = FeedClock.following(() -> {
+            if (held.compareAndSet(Thread.currentThread(), null)) {
+                reading.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return wall.instant();
+        });
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() + Duration.ofHours(1).toMillis());
+        var actor = actor(clock);
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        var dropped = new ArrayList<Long>();
+        Thread client = Thread.ofPlatform().unstarted(() -> producers.setProducerState(PRE, false));
+        held.set(client);
+        client.start();
+        try {
+            assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the client at its reading of the clock")
+                    .isTrue();
+            takeOrDrop(session, clock, dropped);
+            wall.advance(Duration.ofSeconds(30));
+        } finally {
+            release.countDown();
+        }
+        assertThat(client.join(Duration.ofSeconds(WAIT_SECONDS)))
+                .as("the disable made")
+                .isTrue();
+        takeOrDrop(session, clock, dropped);
+        wall.advance(Duration.ofSeconds(1));
+        producers.setProducerState(PRE, true);
+        wall.advance(Duration.ofSeconds(1));
+
+        Stamp now = clock.stamp();
+        actor.alive(PRE, now.wall(), now, true);
+        assertThat(api.next().after())
+                .as("from no later than the first message dropped, at %s", dropped)
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(dropped.getFirst()));
+    }
+
+    /** A live message of producer 1 stamped now, which the session takes, or drops while the producer is disabled. */
+    private void takeOrDrop(SessionFacts session, FeedClock clock, List<Long> dropped) {
+        Stamp now = clock.stamp();
+        if (producers.isProducerEnabled(PRE)) {
+            session.processed(PRE, now.wall(), now.wall(), now, 0);
+        } else {
+            dropped.add(now.wall());
+        }
+    }
+
+    /**
      * A client's start 59 s ahead, and the first alive of a producer half a minute behind the SDK's
      * clock: the first recovery starts at the producer's clock as that alive shows it at its receipt.
      * Handled alone at once; joined in one slot with the second, ten seconds later, while the actor
