@@ -50,15 +50,15 @@ public final class Producers implements ProducerManager {
      */
     private final AtomicLong stateChanges = new AtomicLong();
     /**
-     * Held by {@link #setProducerState} from its change until the listener has heard of it, so the epochs are drawn
-     * in the order the changes are written and the listener hears the changes of a producer in the order they were
-     * made.
+     * Held by {@link #setProducerState} from before its change until the listener has heard of it, so the epochs
+     * are drawn in the order the changes are written and the listener hears the changes of a producer in the order
+     * they were made.
      */
     private final ReentrantLock stateChangeLock = new ReentrantLock();
     /** A test's hook, run once a change of a producer's state is written, before {@link #stateChanges} is raised. */
     volatile Runnable afterStateWritten = () -> {};
     /** Who hears of each change of a producer's enabled state: the recovery, once it runs. */
-    private volatile StateListener stateListener = (id, enabled) -> {};
+    private volatile StateListener stateListener = (id, enabled) -> () -> {};
 
     private final InstantSource clock;
     /** Held by a recovery start's check and write, and by {@link #opened}, so none lands after it. */
@@ -198,14 +198,14 @@ public final class Producers implements ProducerManager {
     }
 
     /**
-     * Enables or disables the producer. A change is told to the {@link #listen listener} once it is
-     * made, in the order the changes were made, also when two threads change one producer at once; a
-     * call that changes nothing tells nothing.
+     * Enables or disables the producer. A change is told to the {@link #listen listener} as it is about
+     * to be made, before anyone can read it, and once it is made, in the order the changes were made, also
+     * when two threads change one producer at once; a call that changes nothing tells nothing.
      *
-     * <p>The producer's state and its new enable epoch are one write: a reader never sees the producer enabled in the
-     * epoch of its disabling, nor the other way round. The count of changes is raised after that write, so a reading
-     * of it taken before the write, or during it, is lower than the new epoch: what arrived then counts in none of the
-     * epochs the change makes ({@link #enableEpochAt}).
+     * <p>The producer's state and its new enable epoch, with the one before it, are one write: a reader never sees
+     * the producer enabled in the epoch of its disabling, nor the other way round. The count of changes is raised
+     * after that write, so a reading of it taken before the write, or during it, is lower than the new epoch: what
+     * arrived then counts in none of the epochs the change makes ({@link #enableEpochAt}).
      */
     @Override
     public void setProducerState(long id, boolean enabled) {
@@ -217,11 +217,15 @@ public final class Producers implements ProducerManager {
         try {
             // only this changes the enabled state, under the lock, so the state read here is the one changed
             if (state.get().enabled() != enabled) {
+                // before the change: what the listener reads now, the clock say, comes before any message a
+                // dispatcher drops for it
+                Runnable made = stateListener.changing(id, enabled);
+                // the changes are made one at a time, so the count is the next and the epoch before is the one it has
                 long epoch = stateChanges.get() + 1;
                 state.updateAndGet(current -> current.withEnabled(enabled, epoch));
                 afterStateWritten.run();
                 stateChanges.set(epoch);
-                stateListener.changed(id, enabled);
+                made.run();
             }
         } finally {
             stateChangeLock.unlock();
@@ -230,10 +234,11 @@ public final class Producers implements ProducerManager {
 
     /**
      * Who hears of each change of a producer's enabled state from now on, in place of whoever did: the
-     * recovery actor, which only queues it. It is called on the client's thread that made the change,
-     * under a lock that orders the changes, so it must neither block nor call back into this; the
-     * {@link #enableEpoch} it reads there is the change's. A change is heard by the listener before or after
-     * this, never by both nor by neither.
+     * recovery actor, which only queues it. It is called on the client's thread that makes the change,
+     * under a lock that orders the changes, so it must neither block nor call back into this: first as the
+     * change is about to be made, when nothing reads it yet, and then, through what that call returned, once it
+     * is made; the {@link #enableEpoch} it reads then is the change's. A change is heard by the listener before
+     * or after this, never by both nor by neither.
      */
     public void listen(StateListener listener) {
         stateChangeLock.lock();
@@ -299,12 +304,12 @@ public final class Producers implements ProducerManager {
      * a producer the list does not have.
      */
     public boolean enabledStillIn(long id, long epoch) {
-        AtomicReference<Epoch> epochs = enableEpochs.get(id);
-        if (epochs == null) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
             return false;
         }
-        Epoch now = epochs.get();
-        return now.epoch() == epoch && now.enabled();
+        ProducerState now = state.get();
+        return now.enableEpoch() == epoch && now.enabled();
     }
 
     /**
@@ -448,8 +453,12 @@ public final class Producers implements ProducerManager {
     /** Hears of a change of a producer's enabled state: see {@link #listen}. */
     @FunctionalInterface
     public interface StateListener {
-        /** The producer was enabled, or disabled, just now. */
-        void changed(long producerId, boolean enabled);
+        /**
+         * The producer is about to be enabled, or disabled: no dispatcher reads the change yet.
+         *
+         * @return what hears of it once it is made, with the producer's enable epoch raised
+         */
+        Runnable changing(long producerId, boolean enabled);
     }
 
     private record Told(boolean down, boolean delayed, ProducerStatusReason reason, long at) {}

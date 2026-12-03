@@ -106,6 +106,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     private static final int ENDED_MESSAGE_MAX = 200;
 
     private final RecoveryMachine machine;
+    /** The feed's: what the start and the client's changes are stamped by. */
+    private final FeedClock clock;
+
     private final RecoveryCounters counters;
     /** The event recoveries' statuses: the machine writes them, on the actor's thread. */
     private final EventRecoveryStatuses statuses;
@@ -331,6 +334,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             int sampleCapacity,
             int issuedKept) {
         this.counters = new RecoveryCounters();
+        this.clock = clock;
         this.issuedKept = issuedKept;
         this.nodeId = settings.nodeId();
         this.producers = producers;
@@ -342,11 +346,14 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         this.tickNanos = Math.max(1, settings.tick().toNanos());
         this.statuses = new EventRecoveryStatuses(clock, counters);
         this.thread = Thread.ofPlatform().daemon().name("oddsfeed-recovery").unstarted(this::run);
-        // the client's thread posts each change, in the order it was made, with its epoch and the moment it was made;
-        // before the machine reads the epochs it starts from, so a change is either in them or posted, and the facts
-        // wait for the thread
-        producers.listen((producerId, enabled) -> postEssential(
-                new Fact.StateChanged(producerId, enabled, producers.enableEpoch(producerId), clock.stamp())));
+        // the client's thread posts each change, in the order it was made, with its epoch and the moment it was made,
+        // read before the change is, so before any message a dispatcher drops for it; registered before the machine
+        // reads the epochs it starts from, so a change is either in them or posted, and the facts wait for the thread
+        producers.listen((producerId, enabled) -> {
+            Stamp at = clock.stamp();
+            return () ->
+                    postEssential(new Fact.StateChanged(producerId, enabled, producers.enableEpoch(producerId), at));
+        });
         this.machine = new RecoveryMachine(
                 producers, settings, new Work(), new Guarded(events), clock, counters, statuses, random);
     }

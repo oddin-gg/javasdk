@@ -223,7 +223,7 @@ class ProducersTest {
         api.respond(PRODUCERS_PATH, 200, fixture());
         Producers producers = new Producers(client.fetchProducers());
         List<String> heard = new CopyOnWriteArrayList<>();
-        producers.listen((id, enabled) -> heard.add(id + (enabled ? " enabled" : " disabled")));
+        producers.listen((id, enabled) -> () -> heard.add(id + (enabled ? " enabled" : " disabled")));
 
         producers.setProducerState(1L, true);
         producers.setProducerState(1L, false);
@@ -231,6 +231,25 @@ class ProducersTest {
         producers.setProducerState(99L, false);
         producers.setProducerState(1L, true);
         assertThat(heard).containsExactly("1 disabled", "1 enabled");
+    }
+
+    /**
+     * The listener is told of a change before anyone can read it, so what it reads then, the clock say, comes before
+     * anything a dispatcher drops for the change, and hears of it once it is made, with the epoch it raised.
+     */
+    @Test
+    void theListenerIsToldOfAChangeBeforeItCanBeReadAndHearsItOnceMade() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        List<String> heard = new CopyOnWriteArrayList<>();
+        producers.listen((id, enabled) -> {
+            heard.add("changing, enabled " + producers.isProducerEnabled(id) + ", epoch " + producers.enableEpoch(id));
+            return () -> heard.add(
+                    "made, enabled " + producers.isProducerEnabled(id) + ", epoch " + producers.enableEpoch(id));
+        });
+
+        producers.setProducerState(1L, false);
+        assertThat(heard).containsExactly("changing, enabled true, epoch 0", "made, enabled false, epoch 1");
     }
 
     /**
@@ -246,7 +265,7 @@ class ProducersTest {
         List<Boolean> heard = new CopyOnWriteArrayList<>();
         var inListener = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        producers.listen((id, enabled) -> {
+        producers.listen((id, enabled) -> () -> {
             if (!enabled) {
                 inListener.countDown();
                 try {
