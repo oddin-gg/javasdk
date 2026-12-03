@@ -11,6 +11,8 @@ import org.jspecify.annotations.Nullable;
  *
  * @param available whether the API lists it as active
  * @param enabled whether the client takes its messages; at first, whether it is available
+ * @param enableEpoch raised each time the producer is enabled or disabled, in the same write: see {@link
+ *     Producers#enableEpoch}
  * @param down whether the feed has it down; every producer starts down, as in 0.0.x
  * @param resumePoint where a recovery would have to start for the sessions to miss nothing, epoch
  *     millis by the producer's clock, 0 for a full snapshot, {@link #NO_RESUME_POINT} until the
@@ -26,6 +28,7 @@ record ProducerState(
         Set<ProducerScope> scopes,
         int statefulRecoveryWindowInMinutes,
         boolean enabled,
+        long enableEpoch,
         boolean down,
         long lastMessageTimestamp,
         long lastProcessedMessageGenTimestamp,
@@ -40,7 +43,7 @@ record ProducerState(
         scopes = Set.copyOf(scopes);
     }
 
-    ProducerState withEnabled(boolean value) {
+    ProducerState withEnabled(boolean value, long epoch) {
         return new ProducerState(
                 id,
                 name,
@@ -50,6 +53,7 @@ record ProducerState(
                 scopes,
                 statefulRecoveryWindowInMinutes,
                 value,
+                epoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -68,6 +72,7 @@ record ProducerState(
                 scopes,
                 statefulRecoveryWindowInMinutes,
                 enabled,
+                enableEpoch,
                 value,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -86,6 +91,7 @@ record ProducerState(
                 scopes,
                 statefulRecoveryWindowInMinutes,
                 enabled,
+                enableEpoch,
                 down,
                 value,
                 lastProcessedMessageGenTimestamp,
@@ -104,6 +110,7 @@ record ProducerState(
                 scopes,
                 statefulRecoveryWindowInMinutes,
                 enabled,
+                enableEpoch,
                 down,
                 lastMessageTimestamp,
                 value,
@@ -122,6 +129,7 @@ record ProducerState(
                 scopes,
                 statefulRecoveryWindowInMinutes,
                 enabled,
+                enableEpoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -140,6 +148,7 @@ record ProducerState(
                 scopes,
                 statefulRecoveryWindowInMinutes,
                 enabled,
+                enableEpoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -158,6 +167,7 @@ record ProducerState(
                 scopes,
                 statefulRecoveryWindowInMinutes,
                 enabled,
+                enableEpoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
