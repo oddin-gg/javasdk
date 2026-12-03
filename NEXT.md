@@ -894,8 +894,12 @@ and REST workers post facts to it; it decides and posts work out.
   counts the edge's margin on top of its own, since that recovery asks from the padded
   edge: a backlog that begins between the window's start and the edge would be dropped by the
   reset and skipped by the recovery. That makes the net more cautious, never less; with a
-  window of a minute only a checkpoint less than a quarter of a minute old is inside - and a
-  cold
+  window of a minute only a checkpoint less than a quarter of a minute old is inside. The
+  check counts the window back from the latest producer clock the alives of the last minute
+  show, the request's clamp from the earliest: an alive late in transit, the last one too,
+  reads early by its delay until it is a minute old, and the recovery after the reset may be
+  asked once it no longer counts. So each side errs safe: the clamp asks for more, the net
+  resets less - and a cold
   start with no seed requests a full snapshot, or the configured initial snapshot
   interval, counted back from when the gap opened, so asking again does not move it.
   That start is also the session's checkpoint until it processes something, so a later
