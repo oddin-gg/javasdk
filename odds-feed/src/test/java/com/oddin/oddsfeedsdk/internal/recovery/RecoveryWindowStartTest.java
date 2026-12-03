@@ -898,6 +898,10 @@ class RecoveryWindowStartTest {
         var older = split.lastSnapshot(PRE);
         split.complete(older, 1);
         split.complete(split.lastSnapshot(LIVE), 1);
+        // session 1 has handled an alive it took a moment after the completions, which moves no checkpoint: the second
+        // loss starts where they moved it, not where its queue held from at its last take
+        split.advance(Duration.ofMillis(10));
+        split.machine.sessionAlive(1, PRE, split.now(), Stamp.of(split.now()), false);
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
         var newer = split.lastSnapshot(PRE);
