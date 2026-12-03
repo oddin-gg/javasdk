@@ -109,6 +109,9 @@ class RecoveryWindowStartTest {
                 .isEqualTo(10_000);
 
         int before = shortWindow.snapshots(PRE).size();
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        shortWindow.machine.sessionAlive(1, PRE, shortWindow.now(), Stamp.of(shortWindow.now()), false);
         shortWindow.machine.channelLost(1);
         shortWindow.machine.channelReopened(1);
 
