@@ -17,7 +17,9 @@ import java.util.ArrayList;
 import java.util.List;
 import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** What each failure counts as when reconnecting. */
@@ -82,6 +84,40 @@ class FailureTest {
                 .contains("refused for user '<access token>'");
         assertThat(Failure.redacted(refused, "secret-token").getMessage()).doesNotContain("secret-token");
         assertThat(Failure.redacted(refused, "secret-token").getStackTrace()).isEqualTo(refused.getStackTrace());
+    }
+
+    /** A percent-encoded token is taken out with the hex digits of its escapes in any case, mixed too. */
+    @Test
+    void anEncodedTokenIsTakenOutWhateverTheCaseOfItsHexDigits() {
+        assertThat(Failure.redact("vhost '/x%2f%3F' and '/x%2F%3f' and '/x%2f%3f' for user '/?'", "/?"))
+                .isEqualTo(
+                        "vhost '/x<access token>' and '/x<access token>' and '/x<access token>' for user '<access token>'");
+        assertThat(Failure.redact("a%2fb %ZZ%2", "/")).as("the rest as it is").isEqualTo("a<access token>b %ZZ%2");
+    }
+
+    /**
+     * A literal token that overlaps an escape of the text, or follows a {@code %} with letters a hex digit can be, is
+     * found as it is: only the hex digits of the token's own escapes are compared in any case, and what is replaced is
+     * the text's own span.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "'vhost /x%2fsecret', fsecret, 'vhost /x%2<access token>'",
+        "'x%abcdef', abcdef, 'x%<access token>'",
+        "'x%ABcdef', ABcdef, 'x%<access token>'",
+        "'x%2fsecret', 2fsecret, 'x%<access token>'",
+        "'a%2f b', 2f, 'a%<access token> b'",
+        "'100%ab%2Fab', ab, '100%<access token>%2F<access token>'",
+        "'%2f%2fx and /x', /x, '%2f<access token> and <access token>'"
+    })
+    void aLiteralTokenThatOverlapsAnEscapeOfTheTextIsTakenOut(String text, String token, String redacted) {
+        assertThat(Failure.redact(text, token)).isEqualTo(redacted).doesNotContain(token);
+        assertThat(Failure.clean(text, token, "fallback"))
+                .as("the text holds it")
+                .isEqualTo("fallback");
+        assertThat(Failure.clean(redacted, token, "fallback"))
+                .as("the redacted text does not")
+                .isEqualTo(redacted);
     }
 
     /**
@@ -237,6 +273,54 @@ class FailureTest {
                         .tls())
                 .as("the client's own trust")
                 .isSameAs(own);
+    }
+
+    /**
+     * A token short enough to be a piece of the SDK's own words - a letter, a word of the exception's class name, of
+     * the broker's reply or of what the token is redacted to - is not in the text around the redacted reason either.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"c", "o", "-", "java", "IOException", "403", "access", "<access token>"})
+    void aShortTokenIsNotInTheTextAroundTheRedactedReason(String token) {
+        for (Throwable failure : List.of(
+                new IOException("refused for user " + token),
+                closed(AMQP.ACCESS_REFUSED, "ACCESS_REFUSED - refused for user '" + token + "'"))) {
+            String described = Failure.describe(failure, token);
+            String message = String.valueOf(Failure.redacted(failure, token).getMessage());
+            for (String text : List.of(described, message)) {
+                assertThat(text).as("told of " + failure).isNotEmpty();
+                assertThat(TokenForms.in(text, token)).as(text).isEmpty();
+            }
+        }
+        assertThat(Failure.clean("the broker refused the login: x", "o", "the broker refused the login"))
+                .as("every text offered holds it: the neutral one")
+                .isEqualTo("-");
+        assertThat(Failure.clean("a-b", "-", "c-d")).isEqualTo("?");
+        assertThat(Failure.clean("refused: 403", "secret", "refused")).isEqualTo("refused: 403");
+    }
+
+    /**
+     * Text the SDK adds around a redacted reason, the broker's host say, that holds the token only percent-encoded or
+     * escaped, not as it is, is not told either: the check looks for every form the redaction takes out.
+     */
+    @Test
+    @Timeout(60)
+    void aTextAroundTheReasonThatHoldsTheTokenOnlyEncodedIsNotTold() {
+        String fallback = "Failed to open the feed";
+        for (String[] held : List.of(
+                new String[] {"/", "Failed to open the feed: the broker mq%2Fone:5671 refused"},
+                new String[] {"/", "Failed to open the feed: the broker mq%2fone:5671 refused"},
+                new String[] {"/?", "Failed to open the feed: the virtual host /x%2f%3F refused"},
+                new String[] {"/?", "Failed to open the feed: the virtual host /x%2F%3f refused"},
+                new String[] {"a b", "Failed to open the feed: the broker mq-a+b:5671 refused"},
+                new String[] {"it's", "Failed to open the feed: the broker said it\\'s 'down'"})) {
+            String token = held[0];
+            String text = held[1];
+            assertThat(text).as("the token as it is").doesNotContain(token);
+            assertThat(Failure.clean(text, token, fallback))
+                    .as("told of " + text + " with the token " + token)
+                    .isEqualTo(fallback);
+        }
     }
 
     private static ShutdownSignalException closed(int code, String text) {

@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.InstantSource;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -131,9 +132,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * with them under {@link #ISSUED_KEPT}. A snapshot complete of any other is one no recovery of
      * this feed awaits, and is dropped as it is posted. The ids in flight are a recovery per
      * producer and at most 128 event recoveries each, never forgotten, so the set stays within the
-     * cap unless more than that are in flight. Written by the actor's thread only, read by any.
+     * cap unless more than that are in flight. Each with whether it was an event recovery: a discard
+     * of one the machine no longer remembers is then still told apart from a recovery of the producer.
+     * Written by the actor's thread only, read by any.
      */
-    private final Set<Long> issued = ConcurrentHashMap.newKeySet();
+    private final Map<Long, Boolean> issued = new ConcurrentHashMap<>();
     /** The same ids, oldest first, for taking the oldest ended one out; the actor's thread only. */
     private final ArrayDeque<Long> issuedOrder = new ArrayDeque<>();
     /**
@@ -171,6 +174,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Runnable beforeSamplePoll = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
+    /** A test's hook, run in the handling of a slot of alives once their offsets are told, before the rest. */
+    volatile Runnable afterOffsets = () -> {};
     /** A test's hook, run before each take from the event recovery requests. */
     volatile Runnable beforeRequestPoll = () -> {};
     /** A test's hook, run in start() once it has the start, before the thread starts. */
@@ -364,7 +369,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 // essential facts are never dropped, so a flood of them is stopped here: one of a
                 // request this feed never asked for completes nothing, and one queued already is
                 // all the actor needs of it
-                if (!issued.contains(requestId)) {
+                if (!issued.containsKey(requestId)) {
                     strayComplete(requestId, counters.unknownCompletions.incrementAndGet());
                     return;
                 }
@@ -378,10 +383,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             public void recoveryDiscarded(long producerId, long requestId) {
                 // never dropped, as the completion it belongs to: a recovery counted as delivered is wrong. One of
                 // a request this feed never asked for marks nothing, and the completion counts that
-                if (!issued.contains(requestId)) {
+                Boolean event = issued.get(requestId);
+                if (event == null) {
                     return;
                 }
-                var discarded = new Fact.RecoveryDiscarded(id, producerId, requestId);
+                var discarded = new Fact.RecoveryDiscarded(id, producerId, requestId, event);
                 if (discardsQueued.add(discarded) && !postEssential(discarded)) {
                     discardsQueued.remove(discarded);
                 }
@@ -428,6 +434,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      */
     @Override
     public void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+        alive(producerId, generatedAt, markAt, received, subscribed, producers.stateChanges());
+    }
+
+    /** As above, for an alive delivered when the producers' state changes were {@code stateChanges}. */
+    @Override
+    public void alive(
+            long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long stateChanges) {
         // one essential post, counted from its look at the close until its slot and fact are in:
         // the closing actor waits for it, or takes the points back without it
         posting.incrementAndGet();
@@ -446,7 +459,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 }
                 return;
             }
-            var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed);
+            // as it was delivered, before the machine reads the producer's state: an alive that came while the client
+            // had the producer disabled does not count as one read since it was enabled again, however long it waited
+            // in the alive dispatcher or here
+            long epoch = producers.enableEpochAt(producerId, stateChanges);
+            var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
             var fresh = new boolean[1];
             alives.compute(producerId, (id, slot) -> {
                 AliveSlot joined = slot;
@@ -842,6 +859,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 case Fact.Alives(var producer) -> {
                     AliveSlot slot = alives.remove(producer);
                     if (slot != null) {
+                        // every alive's offset before any of them can ask for a recovery: the window's start is
+                        // read by the earliest clock they show, not by the latest alive's alone
+                        for (AliveSlot.Seen alive : slot.all()) {
+                            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
+                        }
+                        afterOffsets.run();
                         AliveSlot.Seen first = slot.first();
                         machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received());
                         AliveSlot.Seen lowest = slot.lowest();
@@ -854,7 +877,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                                     alive.generatedAt(),
                                     alive.markAt(),
                                     alive.received(),
-                                    alive.subscribed());
+                                    alive.subscribed(),
+                                    alive.epoch());
                         }
                     }
                 }
@@ -866,9 +890,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     completesQueued.remove(fact);
                     machine.snapshotComplete(session, producer, requestId);
                 }
-                case Fact.RecoveryDiscarded(var session, var producer, var requestId) -> {
+                case Fact.RecoveryDiscarded(var session, var producer, var requestId, var event) -> {
                     discardsQueued.remove(fact);
-                    machine.recoveryDiscarded(session, producer, requestId);
+                    machine.recoveryDiscarded(session, producer, requestId, event);
                 }
                 case Fact.ChannelLost(var session) -> machine.channelLost(session);
                 case Fact.ChannelReopened(var session) -> machine.channelReopened(session);
@@ -992,7 +1016,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         @Override
         public void request(Call call) {
             // remembered before it goes out, so its snapshot complete, which can only come after, is known
-            if (issued.add(call.requestId())) {
+            if (issued.putIfAbsent(call.requestId(), call instanceof Outbox.Call.Event) == null) {
                 issuedOrder.addLast(call.requestId());
                 if (issuedOrder.size() > issuedKept) {
                     evictOldestEnded();
@@ -1119,10 +1143,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * the last subscribed one before the first unsubscribed one, where a gap starts; that first
      * unsubscribed one, which opens the gap; and the latest. And, for the machine's first alive of the
      * producer (see {@link RecoveryMachine#clockSeen}), the first, received earliest, and the one that
-     * shows the producer's clock earliest at its own receipt. Guarded by its map's compute.
+     * shows the producer's clock earliest at its own receipt. And every alive, the newest {@link
+     * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by
+     * (see {@link RecoveryMachine#offsetSeen}). Guarded by its map's compute. Not private for a test: the machine
+     * keeps no more offsets either, so the slot's own cap, which bounds what a flood holds, shows nowhere else.
      */
-    private static final class AliveSlot {
-        record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed) {
+    static final class AliveSlot {
+        record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
             /** The producer's clock as this alive shows it at its receipt, as the machine places a point. */
             long point() {
                 return Math.min(markAt, received.wall());
@@ -1137,6 +1164,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         private boolean afterUnsubscribed;
         /** The alive with the earliest point, the earlier received of two that tie; none without a positive stamp. */
         private @Nullable Seen lowest;
+        /** Every alive, oldest first, the newest {@link RecoveryMachine#OFFSETS_KEPT} of them. */
+        private final ArrayDeque<Seen> all = new ArrayDeque<>();
 
         AliveSlot(Seen first) {
             this.first = first;
@@ -1144,6 +1173,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         }
 
         void add(Seen alive) {
+            all.addLast(alive);
+            if (all.size() > RecoveryMachine.OFFSETS_KEPT) {
+                all.removeFirst();
+            }
             if (alive.generatedAt() > 0 && (lowest == null || alive.point() < lowest.point())) {
                 lowest = alive;
             }
@@ -1155,6 +1188,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 firstUnsubscribed = alive;
             }
             latest = alive;
+        }
+
+        /** Every alive, in the order they came, the newest {@link RecoveryMachine#OFFSETS_KEPT} of a flood. */
+        Collection<Seen> all() {
+            return all;
         }
 
         /** The alive that came first. */
@@ -1288,7 +1326,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
         record SnapshotComplete(int session, long producerId, long requestId) implements Fact {}
 
-        record RecoveryDiscarded(int session, long producerId, long requestId) implements Fact {}
+        /**
+         * A session discarded what the request sent.
+         *
+         * @param eventRecovery whether the request was an event recovery, as the actor asked for it
+         */
+        record RecoveryDiscarded(int session, long producerId, long requestId, boolean eventRecovery) implements Fact {}
 
         record ChannelLost(int session) implements Fact {}
 

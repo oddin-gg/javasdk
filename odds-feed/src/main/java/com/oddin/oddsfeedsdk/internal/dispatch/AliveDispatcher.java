@@ -3,6 +3,7 @@ package com.oddin.oddsfeedsdk.internal.dispatch;
 import static java.util.Objects.requireNonNull;
 
 import com.oddin.oddsfeedsdk.internal.Joins;
+import com.oddin.oddsfeedsdk.internal.amqp.AtReceipt;
 import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.recovery.AliveFacts;
@@ -11,13 +12,15 @@ import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import com.oddin.oddsfeedsdk.mq.entities.UnparsedMessage;
 import com.oddin.oddsfeedsdk.schema.feed.v1.OFAlive;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
-import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,18 +37,33 @@ import org.slf4j.LoggerFactory;
  * alive, would otherwise fill the heap. An alive with no room is dropped and counted. That costs the
  * actor a beat, not a wrong state: a producer that stays unsubscribed says so in every alive until a
  * recovery is asked for, and one whose alives stop for longer than the maximum inactivity is taken
- * down, never kept up. An alive that does not decode, one without a positive timestamp, or a
- * message on the channel that is no alive, is counted and logged, and reaches neither the offsets
- * nor the actor.
+ * down, never kept up. An alive that does not decode, one without a positive timestamp or stamped
+ * more than a day behind the SDK's clock and the producer's clock as its alives showed it - but for
+ * a few in a row that move on with the time, a clock that far behind - or a message on the channel
+ * that is no alive, is counted and logged, and reaches neither the offsets nor the actor.
  *
  * <p>Safe for concurrent use.
  */
-public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseable {
+public final class AliveDispatcher implements AtReceipt, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(AliveDispatcher.class);
 
     /** How long the thread waits for an alive before it looks again, should a wake-up be missed. */
     private static final long IDLE_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /**
+     * How far behind the SDK's clock, and behind the producer's clock as its last alive showed it, an alive may be
+     * stamped and still be a time: a day. Beyond both, it is a bad value, not a clock, as one stamped at the epoch is.
+     */
+    private static final long FAR_BEHIND = Duration.ofDays(1).toMillis();
+    /** How many alives of a producer in a row, each {@link #FAR_BEHIND}, make a clock all the same: see {@link #run}. */
+    private static final int RUN = 3;
+    /**
+     * How far the time between two stamps of a run may differ from the time between their receipts: the jitter of two
+     * deliveries.
+     */
+    private static final long RUN_JITTER = Duration.ofSeconds(5).toMillis();
+    /** The most producers a run is followed for at once, so a flood of what is no alive does not fill the heap. */
+    private static final int RUNS = 64;
     /** How long close() waits for the thread to end. */
     private static final Duration CLOSE_WAIT = Duration.ofSeconds(5);
     /** The most alives queued: many minutes of every producer's alives, so a thread that far behind is wedged. */
@@ -59,7 +77,8 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
     private final FeedDecoder decoder;
     private final ClockOffsets offsets;
     private final AliveFacts actor;
-    private final Queue<RawDelivery> alives = new ConcurrentLinkedQueue<>();
+    private final LongSupplier stateChanges;
+    private final Queue<Queued> alives = new ConcurrentLinkedQueue<>();
     /** How many alives are queued. */
     private final AtomicInteger size = new AtomicInteger();
     /** The bytes of the bodies of the alives queued. */
@@ -74,13 +93,41 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
     volatile Runnable beforeQueued = () -> {};
 
     /**
-     * @param offsets where each producer's clock offset is kept, for the session dispatchers
-     * @param actor the recovery actor
+     * Each producer's last alive {@link #FAR_BEHIND}, while those before it in a row were too: see {@link #run}. The
+     * thread's alone.
+     */
+    private final Map<Long, Run> runs = new HashMap<>();
+
+    /** An alive queued, with the producers' state changes as it was delivered. */
+    private record Queued(RawDelivery delivery, long stateChanges) {}
+
+    /**
+     * The last of {@code length} alives in a row {@link #FAR_BEHIND} that move on with the time, stamped {@code
+     * generatedAt} and received at {@code mono}, on the monotonic clock.
+     */
+    private record Run(long generatedAt, long mono, int length) {}
+
+    /**
+     * For a test whose producers' states do not change: each alive counts in the enable epoch its producer has when
+     * the actor gets it.
      */
     public AliveDispatcher(FeedDecoder decoder, ClockOffsets offsets, AliveFacts actor) {
+        this(decoder, offsets, actor, () -> Long.MAX_VALUE);
+    }
+
+    /**
+     * @param offsets where each producer's clock offset is kept, for the session dispatchers
+     * @param actor the recovery actor
+     * @param stateChanges the producers' {@link com.oddin.oddsfeedsdk.internal.producer.Producers#stateChanges},
+     *     read as each alive is received, where the broker's delivery arrives and before its body is read ({@link
+     *     #atReceipt}): one delivered while the client had its producer disabled counts in the enable epoch it was
+     *     delivered in, however long its body takes to read and it waits here
+     */
+    public AliveDispatcher(FeedDecoder decoder, ClockOffsets offsets, AliveFacts actor, LongSupplier stateChanges) {
         this.decoder = decoder;
         this.offsets = offsets;
         this.actor = actor;
+        this.stateChanges = stateChanges;
         this.thread = Thread.ofPlatform().daemon().name("oddsfeed-alives").unstarted(this::run);
     }
 
@@ -88,12 +135,22 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
         thread.start();
     }
 
-    /** An alive from the transport's consumer thread: queued, never waited for; dropped when there is no room. */
+    /** The producers' state changes as an alive is received: the enable epoch of its producer it counts in. */
     @Override
-    public void accept(RawDelivery alive) {
+    public long atReceipt() {
+        return stateChanges.getAsLong();
+    }
+
+    /**
+     * An alive from the transport's consumer thread, with the producers' state changes as it was received: queued,
+     * never waited for; dropped when there is no room.
+     */
+    @Override
+    public void accept(RawDelivery alive, long changes) {
         if (closed) {
             return;
         }
+        var entry = new Queued(alive, changes);
         long length = length(alive);
         int queued = size.incrementAndGet();
         long held = bytes.addAndGet(length);
@@ -107,8 +164,8 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
             return;
         }
         beforeQueued.run();
-        alives.add(alive);
-        if (closed && alives.remove(alive)) {
+        alives.add(entry);
+        if (closed && alives.remove(entry)) {
             // the close came between the look and the add, and its drain may be over
             release(length);
             return;
@@ -169,17 +226,17 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
 
     private void run() {
         while (!closed) {
-            RawDelivery alive = alives.poll();
+            Queued alive = alives.poll();
             if (alive == null) {
                 LockSupport.parkNanos(this, IDLE_NANOS);
                 continue;
             }
-            release(length(alive));
+            release(length(alive.delivery()));
             try {
-                handle(alive);
+                handle(alive.delivery(), alive.stateChanges());
             } catch (RuntimeException | Error e) {
                 // one bad alive must not end the liveness of every producer
-                unreadable(alive, e);
+                unreadable(alive.delivery(), e);
             }
             handled.incrementAndGet();
         }
@@ -187,9 +244,9 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
 
     /** Drops the alives still queued, and gives back their room, so the queue reads empty once closed. */
     private void dropQueued() {
-        RawDelivery alive = alives.poll();
+        Queued alive = alives.poll();
         while (alive != null) {
-            release(length(alive));
+            release(length(alive.delivery()));
             alive = alives.poll();
         }
     }
@@ -205,7 +262,7 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
         return body == null ? 0 : body.length;
     }
 
-    private void handle(RawDelivery delivery) {
+    private void handle(RawDelivery delivery, long changes) {
         byte[] body = delivery.body();
         if (body == null) {
             unreadable(
@@ -236,10 +293,51 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
             return;
         }
         var received = new Stamp(delivery.receivedAt().toEpochMilli(), delivery.receivedMono());
+        if (received.wall() - alive.getTimestamp() > FAR_BEHIND
+                && offsets.youngestAge(alive.getProduct(), alive.getTimestamp(), received) > FAR_BEHIND) {
+            // a bad value, not a clock: as the most cautious offset of the minute it would put every mark of the
+            // minute, and the resume point with them, that far back. Against the producer's clock as well, by each of
+            // the offsets of the minute corrected for a step of the SDK's clock since: a step forward by more than a
+            // day leaves the alives of producers on time a time, also after one alive stamped at the SDK's clock,
+            // which alone would read them two days behind. Before the producer's first alive the age is the SDK's
+            // clock's. Unless a run of them moves on with the time
+            if (!run(alive.getProduct(), alive.getTimestamp(), received)) {
+                unreadable(
+                        delivery,
+                        new IllegalArgumentException("stamped " + alive.getTimestamp()
+                                + ", more than a day behind the SDK's clock and the producer's"));
+                return;
+            }
+        } else {
+            runs.remove((long) alive.getProduct());
+        }
         // before the offset it shows is kept: an alive does not vouch for its own stamp
         long mark = offsets.markAlive(alive.getProduct(), alive.getTimestamp(), received);
         offsets.alive(alive.getProduct(), alive.getTimestamp(), received);
-        actor.alive(alive.getProduct(), alive.getTimestamp(), mark, received, alive.getSubscribed() == 1);
+        actor.alive(alive.getProduct(), alive.getTimestamp(), mark, received, alive.getSubscribed() == 1, changes);
+    }
+
+    /**
+     * Whether an alive {@link #FAR_BEHIND} is the producer's clock all the same: the latest of {@value #RUN} of its
+     * alives in a row, each stamped later than the one before by the time between their receipts, within {@link
+     * #RUN_JITTER}. A bad value stays put or jumps; a clock moves on with the time. So a producer whose clock is
+     * more than a day behind the SDK's from the start, which no offset of its alives shows, is not refused for good:
+     * from the third alive of the run on, its alives are a time, and once one is, its offset makes those after it
+     * one too. A stamp far behind on its own, or a few that do not move on with the time, never reach the offsets.
+     * A clock that runs more than a day behind is taken as the producer's, as it was before the cutoff.
+     */
+    private boolean run(long producerId, long generatedAt, Stamp received) {
+        Run before = runs.get(producerId);
+        int length = before != null
+                        && generatedAt > before.generatedAt()
+                        && Math.abs(generatedAt - before.generatedAt() - (received.mono() - before.mono()))
+                                <= RUN_JITTER
+                ? before.length() + 1
+                : 1;
+        if (before != null || runs.size() < RUNS) {
+            runs.put(producerId, new Run(generatedAt, received.mono(), length));
+        }
+        return length >= RUN;
     }
 
     private void unreadable(RawDelivery delivery, Throwable why) {

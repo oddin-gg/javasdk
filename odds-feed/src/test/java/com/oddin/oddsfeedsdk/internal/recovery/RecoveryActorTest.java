@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
 import ch.qos.logback.classic.Level;
+import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeedsdk.LogCapture;
 import com.oddin.oddsfeedsdk.api.entities.Producer;
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
@@ -18,13 +19,17 @@ import com.oddin.oddsfeedsdk.internal.amqp.SessionQueue;
 import com.oddin.oddsfeedsdk.internal.amqp.SessionTransport;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
+import com.oddin.oddsfeedsdk.internal.dispatch.AliveDispatcher;
+import com.oddin.oddsfeedsdk.internal.dispatch.ClockOffsets;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
 import com.oddin.oddsfeedsdk.internal.rest.Cancellation;
 import com.oddin.oddsfeedsdk.internal.rest.RecoveryRequests;
+import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducers;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
@@ -42,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,6 +56,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.stream.LongStream;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -298,6 +305,370 @@ class RecoveryActorTest {
         assertThat(request.after())
                 .as("the first recovery's start, the first alive " + how)
                 .isEqualTo(Instant.ofEpochMilli(first.wall() - behind));
+    }
+
+    /**
+     * The client's start 59 s ahead; three alives joined in one slot while the actor is busy with the slot's fact:
+     * the first on time, the second ten seconds later stamped half a minute behind, the third on time again. The
+     * slot's earliest showing of the producer's clock is its second alive's, which the machine is told of besides
+     * the first and the latest it is handed: the first recovery starts there.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theFirstRecoveryStartsAtTheEarliestClockOfTheSlotWhenThatAliveIsInItsMiddle() throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var clock = FeedClock.following(wall);
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() + Duration.ofSeconds(59).toMillis());
+        var actor = actor(clock);
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var holds = new AtomicBoolean(true);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        actor.up();
+        long behind = Duration.ofSeconds(30).toMillis();
+        Stamp second;
+        try {
+            Stamp first = clock.stamp();
+            actor.alive(PRE, first.wall(), first, true);
+            // the actor has taken the slot's fact and holds it, the slot still open to join
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the slot's fact taken")
+                    .isTrue();
+            wall.advance(Duration.ofSeconds(10));
+            second = clock.stamp();
+            actor.alive(PRE, second.wall() - behind, second, true);
+            wall.advance(Duration.ofSeconds(10));
+            Stamp third = clock.stamp();
+            actor.alive(PRE, third.wall(), third, true);
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(api.next().after())
+                .as("the first recovery's start: the second alive's clock")
+                .isEqualTo(Instant.ofEpochMilli(second.wall() - behind));
+    }
+
+    /**
+     * An alive that came while the client had the producer disabled, which the actor handles only once the client
+     * has enabled it again, is no alive read since the enabling: the producer, whose first recovery completed while
+     * it was disabled, stays down at the ticks after it, and comes up after the next alive.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveThatCameWhileTheProducerWasDisabledBringsNothingUpWhenItIsHandledAfterTheEnabling()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var holding = new AtomicBoolean();
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var released = new AtomicBoolean();
+        var ticksAfter = new CountDownLatch(3);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Alives && holding.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else if (fact instanceof RecoveryActor.Fact.Tick && released.get()) {
+                ticksAfter.countDown();
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        // the marker was taken while the producer was enabled; the actor completes the recovery once it is disabled
+        producers.setProducerState(PRE, false);
+        session.snapshotComplete(PRE, first.requestId());
+
+        holding.set(true);
+        try {
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), true);
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the alive's fact taken")
+                    .isTrue();
+            producers.setProducerState(PRE, true);
+            released.set(true);
+        } finally {
+            release.countDown();
+        }
+        assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("ticks after the alive was handled")
+                .isTrue();
+        assertThat(statuses).as("nothing told up").noneMatch(change -> change.producerId() == PRE && !change.down());
+        assertThat(producers.isProducerDown(PRE)).isTrue();
+
+        statuses.clear();
+        now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(up.down()).isFalse();
+        assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
+    /**
+     * An alive the broker delivered while the client had the producer disabled, which the alive dispatcher decodes
+     * and hands to the actor only once the client has enabled the producer again, is no alive read since the
+     * enabling: the producer, whose first recovery completed while it was disabled, stays down at the ticks after
+     * it, and comes up after the next alive.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveDeliveredWhileTheProducerWasDisabledBringsNothingUpWhenItIsDecodedAfterTheEnabling()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var completeTaken = new AtomicBoolean();
+        var completeHandled = new CountDownLatch(1);
+        var handedOver = new AtomicBoolean();
+        var slotTaken = new CountDownLatch(1);
+        var ticksAfter = new CountDownLatch(3);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.SnapshotComplete) {
+                completeTaken.set(true);
+            } else if (fact instanceof RecoveryActor.Fact.Tick && completeTaken.get()) {
+                // the actor's one thread took the tick after the snapshot complete: that is handled
+                completeHandled.countDown();
+            }
+            if (fact instanceof RecoveryActor.Fact.Alives && handedOver.get()) {
+                slotTaken.countDown();
+            } else if (fact instanceof RecoveryActor.Fact.Tick && slotTaken.getCount() == 0) {
+                ticksAfter.countDown();
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        // the marker was taken while the producer was enabled; the actor completes the recovery once it is disabled
+        producers.setProducerState(PRE, false);
+        session.snapshotComplete(PRE, first.requestId());
+        assertThat(completeHandled.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the snapshot complete handled")
+                .isTrue();
+
+        try (var dispatcher = new AliveDispatcher(
+                FeedDecoder.lenient(FeedDecoder.DEFAULT_MAX_BYTES),
+                new ClockOffsets(producers),
+                new AliveFacts() {
+                    @Override
+                    public void alive(
+                            long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+                        throw new AssertionError("the dispatcher hands over what it read at the delivery");
+                    }
+
+                    @Override
+                    public void alive(
+                            long producerId,
+                            long generatedAt,
+                            long markAt,
+                            Stamp received,
+                            boolean subscribed,
+                            long changes) {
+                        handedOver.set(true);
+                        actor.alive(producerId, generatedAt, markAt, received, subscribed, changes);
+                    }
+                },
+                producers::stateChanges)) {
+            // delivered while the producer is disabled; the dispatcher's thread, not started yet, decodes it later
+            now = System.currentTimeMillis();
+            dispatcher.accept(aliveDelivery(PRE, now, Stamp.of(now)));
+            producers.setProducerState(PRE, true);
+            dispatcher.start();
+            assertThat(slotTaken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the alive's slot taken")
+                    .isTrue();
+            assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("ticks after the alive was handled")
+                    .isTrue();
+        }
+        assertThat(statuses).as("nothing told up").noneMatch(change -> change.producerId() == PRE && !change.down());
+        assertThat(producers.isProducerDown(PRE)).isTrue();
+
+        statuses.clear();
+        now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(up.down()).isFalse();
+        assertThat(up.cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
+    /**
+     * A low priority session, which takes no snapshot completes and is still behind the payload of the producer's
+     * first recovery, discards the payload of an event recovery that completed on the high priority marker, while
+     * the client has the producer disabled: as when it discards that of an event recovery in flight, nothing is
+     * asked for, and the producer is not put down for it, once the client enables it again either.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLowPrioritySessionsDiscardOfACompletedEventRecoveryAsksForNothing() throws Exception {
+        RecoveryActor actor = actor(settings());
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        SessionFacts low =
+                actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
+        var discardTaken = new AtomicBoolean();
+        var ticksAfter = new CountDownLatch(3);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.RecoveryDiscarded) {
+                discardTaken.set(true);
+            } else if (fact instanceof RecoveryActor.Fact.Tick && discardTaken.get()) {
+                ticksAfter.countDown();
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        high.snapshotComplete(PRE, first.requestId());
+        awaitUp(PRE);
+        long eventId = endedEventRecovery(actor, high);
+        long requested = actor.counters().requested();
+        statuses.clear();
+
+        producers.setProducerState(PRE, false);
+        low.recoveryDiscarded(PRE, eventId);
+        assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("ticks after the discard was handled")
+                .isTrue();
+        var enabledTicks = new CountDownLatch(3);
+        Actors.beforeTick(actor, enabledTicks::countDown);
+        producers.setProducerState(PRE, true);
+        assertThat(enabledTicks.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("ticks after the enabling")
+                .isTrue();
+
+        assertThat(actor.counters().requested()).as("no recovery asked for").isEqualTo(requested);
+        assertThat(statuses)
+                .as("the producer not put down")
+                .noneMatch(change -> change.producerId() == PRE && change.down());
+    }
+
+    /**
+     * A low priority session, which takes no snapshot completes, is still behind the payload of the producer's first
+     * recovery when eight more have completed after it, and the machine has forgotten the first. Its dispatcher
+     * discards that payload: the actor asked for it as a recovery of the producer, not of an event, so the producer
+     * goes down for it, and a recovery is asked for again from where the first began.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLowPrioritySessionsDiscardOfAForgottenRecoveryOfTheProducerAsksForItAgain() throws Exception {
+        RecoveryActor actor = actor(withInactivity(Harness.settings().maxInactivity(), Duration.ofHours(1)));
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        SessionFacts low =
+                actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        assertThat(first.after()).as("the first recovery's start").isNotNull();
+        high.snapshotComplete(PRE, first.requestId());
+        for (int more = 0; more < 8; more++) {
+            high.channelLost();
+            high.channelReopened();
+            Request again = api.next();
+            assertThat(again.path()).isEqualTo("recovery");
+            high.snapshotComplete(PRE, again.requestId());
+        }
+        long requested = actor.counters().requested();
+        assertThat(requested).as("the first and eight more").isEqualTo(9);
+
+        // a discard of a request this feed never asked for, on the same lane, which still owes the first's payload:
+        // the machine would ask for it again as for a forgotten one, so the actor marks nothing with it. An alive of
+        // the other session posted after an essential fact, as a discard and a completion are, shows when the actor
+        // has had it: the samples wait for the essential facts, and are not joined as the alives of the channel are
+        var discards = new CopyOnWriteArrayList<RecoveryActor.Fact.RecoveryDiscarded>();
+        var alivesHandled = new Semaphore(0);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.RecoveryDiscarded discard) {
+                discards.add(discard);
+            } else if (fact instanceof RecoveryActor.Fact.SessionAlive) {
+                alivesHandled.release();
+            }
+        };
+        long beforeDiscard = System.currentTimeMillis();
+        high.alive(PRE, beforeDiscard, Stamp.of(beforeDiscard), true);
+        assertThat(alivesHandled.tryAcquire(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the alive after the last completion handled")
+                .isTrue();
+        assertThat(producers.isProducerDown(PRE)).as("the producer up").isFalse();
+        low.recoveryDiscarded(PRE, first.requestId() + 1_000_000);
+        long afterDiscard = System.currentTimeMillis();
+        high.alive(PRE, afterDiscard, Stamp.of(afterDiscard), true);
+        assertThat(alivesHandled.tryAcquire(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the alive after the discard handled")
+                .isTrue();
+        assertThat(actor.counters().requested()).as("nothing asked for").isEqualTo(requested);
+        assertThat(producers.isProducerDown(PRE)).as("the producer still up").isFalse();
+        assertThat(discards).as("no discard handled").isEmpty();
+
+        low.recoveryDiscarded(PRE, first.requestId());
+
+        Request retry = api.next();
+        assertThat(retry.path()).isEqualTo("recovery");
+        assertThat(retry.producer()).isEqualTo("pre");
+        assertThat(retry.after()).as("from where the first began").isEqualTo(first.after());
+        assertThat(actor.counters().requested()).isEqualTo(requested + 1);
+        assertThat(statuses)
+                .as("the producer down for the discard")
+                .anyMatch(change -> change.producerId() == PRE
+                        && change.down()
+                        && change.cause() == StatusCause.RECOVERY_DISCARDED);
+    }
+
+    /**
+     * Seventy alives of a producer joined in one slot while the actor is busy: the slot keeps the newest sixty-four
+     * for their offsets, as the machine keeps no more, and the first apart. The machine's own cap hides the slot's
+     * from anything the machine does, so the slot is looked at directly: it bounds what a flood holds.
+     */
+    @Test
+    void anAliveSlotKeepsTheNewestSixtyFourAlivesOfAFlood() {
+        var first = new RecoveryActor.AliveSlot.Seen(1, 1, Stamp.of(1), true, 0);
+        var slot = new RecoveryActor.AliveSlot(first);
+        slot.add(first);
+        for (long stamp = 2; stamp <= 70; stamp++) {
+            slot.add(new RecoveryActor.AliveSlot.Seen(stamp, stamp, Stamp.of(stamp), true, 0));
+        }
+        assertThat(slot.all())
+                .as("the newest sixty-four, oldest first")
+                .extracting(RecoveryActor.AliveSlot.Seen::generatedAt)
+                .containsExactlyElementsOf(LongStream.rangeClosed(7, 70).boxed().toList());
+        assertThat(slot.first()).as("the first, kept apart").isEqualTo(first);
+    }
+
+    /** A subscribed alive of the producer stamped {@code stamp}, as the broker delivers it at {@code received}. */
+    private static RawDelivery aliveDelivery(long producer, long stamp, Stamp received) {
+        byte[] body = FeedMessages.stampedAt(FeedMessages.alive((int) producer, true), stamp)
+                .getBytes(StandardCharsets.UTF_8);
+        return new RawDelivery(
+                body,
+                body.length,
+                "-.-.-.alive.-.-.-.-",
+                0,
+                0,
+                Instant.ofEpochMilli(received.wall()),
+                received.mono(),
+                null);
     }
 
     /** Until the wall clock is past {@code epochMillis}. */

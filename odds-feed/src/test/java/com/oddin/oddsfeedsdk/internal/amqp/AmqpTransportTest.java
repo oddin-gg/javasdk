@@ -6,12 +6,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.oddin.oddsfeed.fakes.FakeFeed;
+import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeed.fakes.TestTls;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
 import com.oddin.oddsfeedsdk.internal.SdkVersion;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
+import com.oddin.oddsfeedsdk.internal.clock.Stamp;
+import com.oddin.oddsfeedsdk.internal.dispatch.AliveDispatcher;
+import com.oddin.oddsfeedsdk.internal.dispatch.ClockOffsets;
+import com.oddin.oddsfeedsdk.internal.producer.Producers;
+import com.oddin.oddsfeedsdk.internal.recovery.AliveFacts;
+import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducers;
 import com.rabbitmq.client.Connection;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -28,6 +37,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,6 +52,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -50,6 +61,9 @@ class AmqpTransportTest {
 
     private static final String ODDS_CHANGE = "feed/odds_change/odds_change_markets_only.xml";
     private static final Duration WAIT = Duration.ofSeconds(10);
+    /** A token that is a word of what an open closed meanwhile fails with. */
+    private static final String CLOSED = "closed";
+
     private static @Nullable FakeFeed feed;
 
     private final Recorded events = new Recorded();
@@ -715,6 +729,76 @@ class AmqpTransportTest {
         assertThat(feed().openConnections()).isEmpty();
     }
 
+    /**
+     * The broker delivers an alive while the client has its producer disabled, and the client enables the producer
+     * after the alive channel read the delivery's receipt and before it read the body and handed it over. Through
+     * the real alive channel and alive dispatcher: the alive is told with the producers' state changes as it was
+     * received, so it counts in the epoch the producer was disabled in, not in the one the enabling began.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveCountsInTheEnableEpochItWasReceivedInWhenItsProducerIsEnabledBeforeItsBodyIsRead() throws Exception {
+        var list = new RAProducers();
+        var prematch = new RAProducer();
+        prematch.setId(1);
+        prematch.setName("pre");
+        prematch.setDescription("pre feed");
+        prematch.setApiUrl("https://api.example.invalid/v1/pre");
+        prematch.setActive(true);
+        prematch.setScope("prematch");
+        prematch.setStatefulRecoveryWindowInMinutes(60);
+        list.getProducer().add(prematch);
+        var producers = new Producers(list);
+        producers.setProducerState(1, false);
+        long disabled = producers.stateChanges();
+
+        var told = new LinkedBlockingQueue<Long>();
+        AliveFacts actor = new AliveFacts() {
+            @Override
+            public void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+                throw new AssertionError("told without the state changes");
+            }
+
+            @Override
+            public void alive(
+                    long producerId,
+                    long generatedAt,
+                    long markAt,
+                    Stamp received,
+                    boolean subscribed,
+                    long stateChanges) {
+                told.add(stateChanges);
+            }
+        };
+        try (var alives = new AliveDispatcher(
+                FeedDecoder.lenient(FeedDecoder.DEFAULT_MAX_BYTES),
+                new ClockOffsets(producers),
+                actor,
+                producers::stateChanges)) {
+            alives.start();
+            var transport = new AmqpTransport(settings(10, 1 << 20), FakeFeed.EXCHANGE, events, alives);
+            open.add(transport);
+            transport.addSession(allKeys());
+            var enabled = new AtomicBoolean();
+            alive(transport).afterReceipt = () -> {
+                if (enabled.compareAndSet(false, true)) {
+                    producers.setProducerState(1, true);
+                }
+            };
+            transport.open();
+
+            assertThat(feed().publish(FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis())))
+                    .isTrue();
+            Long changes = told.poll(WAIT.toSeconds(), TimeUnit.SECONDS);
+            assertThat(changes).as("the alive told within the wait").isNotNull();
+            assertThat(enabled).as("enabled between the receipt and the body").isTrue();
+            assertThat(changes).as("the state changes as it was received").isEqualTo(disabled);
+            assertThat(producers.enableEpochAt(1, requireNonNull(changes)))
+                    .as("the epoch it counts in: before the enabling")
+                    .isLessThan(producers.enableEpoch(1));
+        }
+    }
+
     @Test
     void anAliveHandlerThatThrowsKeepsTheAliveConsumer() throws Exception {
         var calls = new AtomicInteger();
@@ -885,17 +969,18 @@ class AmqpTransportTest {
         }
     }
 
-    @Test
-    void aTransportClosedAsItOpensFailsTheOpenAndTellsNoUp() throws Exception {
-        AmqpTransport transport = transport(settings(10, 1 << 20), false);
+    /** Also with a token that is a word of what the open's failure says: no message of it holds the token. */
+    @ParameterizedTest
+    @ValueSource(strings = {"test-token", CLOSED})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aTransportClosedAsItOpensFailsTheOpenAndTellsNoUp(String token) throws Exception {
+        AmqpTransport transport = transport(withToken(settings(10, 1 << 20), token), false);
         transport.addSession(allKeys());
         transport.afterChannelsOpen = () -> {
             Thread.ofVirtual().start(transport::close);
             awaitQuietly(transport::isClosed);
         };
-        assertThatThrownBy(transport::open)
-                .isInstanceOf(InitException.class)
-                .hasMessageContaining("closed as it opened");
+        assertThatThrownBy(transport::open).satisfies(e -> assertClosedAsItOpened(e, token));
         assertThat(events.events).containsExactly("connecting");
         long deadline = System.nanoTime() + WAIT.toNanos();
         while (!feed().openConnections().isEmpty() && System.nanoTime() < deadline) {
@@ -1024,8 +1109,11 @@ class AmqpTransportTest {
                 .isEmpty();
     }
 
-    @Test
-    void closeDoesNotWaitForTheFirstConnectsHandshake() throws Exception {
+    /** Also with a token that is a word of what the open's failure says: no message of it holds the token. */
+    @ParameterizedTest
+    @ValueSource(strings = {"test-token", CLOSED})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void closeDoesNotWaitForTheFirstConnectsHandshake(String token) throws Exception {
         try (var silent = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             var accepted = new CompletableFuture<Socket>();
             Thread.ofVirtual().start(() -> {
@@ -1035,7 +1123,7 @@ class AmqpTransportTest {
                     accepted.completeExceptionally(e);
                 }
             });
-            var base = settings(10, 1 << 20);
+            var base = withToken(settings(10, 1 << 20), token);
             // a broker that takes the connection and never answers the handshake, within a connect
             // timeout far longer than close() may take
             var unanswered = new AmqpSettings(
@@ -1068,15 +1156,17 @@ class AmqpTransportTest {
             // the broker hangs up, so the handshake ends; the open finds the transport closed
             assertThatThrownBy(() -> opening.get(WAIT.toSeconds(), TimeUnit.SECONDS))
                     .cause()
-                    .isInstanceOf(InitException.class)
-                    .hasMessageContaining("closed as it opened");
+                    .satisfies(e -> assertClosedAsItOpened(e, token));
             assertThat(events.events).containsExactly("connecting");
         }
     }
 
-    @Test
-    void aFirstConnectThatSucceedsAfterCloseIsCutBeforeAnyChannelOpens() throws Exception {
-        AmqpTransport transport = transport(settings(10, 1 << 20), true);
+    /** Also with a token that is a word of what the open's failure says: no message of it holds the token. */
+    @ParameterizedTest
+    @ValueSource(strings = {"test-token", CLOSED})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aFirstConnectThatSucceedsAfterCloseIsCutBeforeAnyChannelOpens(String token) throws Exception {
+        AmqpTransport transport = transport(withToken(settings(10, 1 << 20), token), true);
         var session = (SessionChannel) transport.addSession(allKeys());
         long before = session.epoch();
         long aliveBefore = alive(transport).epoch();
@@ -1093,9 +1183,7 @@ class AmqpTransportTest {
             awaitQuietly(() -> closing.getCount() == 0);
         };
         try {
-            assertThatThrownBy(transport::open)
-                    .isInstanceOf(InitException.class)
-                    .hasMessageContaining("closed as it opened");
+            assertThatThrownBy(transport::open).satisfies(e -> assertClosedAsItOpened(e, token));
         } finally {
             release.countDown();
         }
@@ -1763,6 +1851,38 @@ class AmqpTransportTest {
                         .anySatisfy(cause ->
                                 assertThat(String.valueOf(cause.getMessage())).contains(why)));
         assertThat(broker.logins()).as("no login got as far as the broker").hasSize(loginsBefore);
+    }
+
+    /**
+     * The open's failure for a transport closed as it opened: it says so - in fewer words for a token that is one of
+     * them - and no message of it, nor of a cause, holds the token.
+     */
+    private static void assertClosedAsItOpened(Throwable failure, String token) {
+        assertThat(failure).isInstanceOf(InitException.class).hasMessageStartingWith("Failed to open the feed");
+        if (!token.equals(CLOSED)) {
+            assertThat(failure).hasMessageContaining("closed as it opened");
+        }
+        assertThat(chain(failure))
+                .as("the cause chain")
+                .allSatisfy(
+                        cause -> assertThat(String.valueOf(cause.getMessage())).doesNotContain(token));
+    }
+
+    private static AmqpSettings withToken(AmqpSettings base, String token) {
+        return new AmqpSettings(
+                base.host(),
+                base.port(),
+                base.virtualHost(),
+                token,
+                base.tls(),
+                base.connectionName(),
+                base.prefetch(),
+                base.maxMessageSize(),
+                base.heartbeat(),
+                base.connectTimeout(),
+                base.firstBackoff(),
+                base.maxBackoff(),
+                base.resourceBackoff());
     }
 
     private static List<Throwable> chain(Throwable failure) {

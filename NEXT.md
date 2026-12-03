@@ -817,10 +817,11 @@ and REST workers post facts to it; it decides and posts work out.
   steps back, nothing placed while it ran ahead lies after what the producer sends next.
   The cost, for a producer whose clock is really ahead, is that each recovery repeats up
   to that lead: duplicates, never a gap. What compares the producer's own timestamps -
-  a message's age, whether a message was sent before a request, the stateful recovery
-  window, a checkpoint after the producer's clock - reads the producer's clock as its last
-  alive shows it, two readings of one clock, so nothing on time looks late for a clock
-  that runs ahead. Whether a session has taken what a completed recovery sent (above) is
+  a message's age, whether a message was sent before a request, a checkpoint after the
+  producer's clock - reads the producer's clock as its last alive shows it, two readings of
+  one clock, so nothing on time looks late for a clock that runs ahead. The stateful
+  recovery window counts back from the earliest clock the alives of the last minute show,
+  for a reissue after a refusal from the latest (below). Whether a session has taken what a completed recovery sent (above) is
   read on the producer's raw stamps alone, no point and no cap: the session passes the mark
   with the stamp, as written, of a live message or subscribed alive it takes. Whatever the
   producer sent before the completion is stamped no later than its clock then, which each
@@ -872,7 +873,50 @@ and REST workers post facts to it; it decides and posts work out.
   clock, as the gaps' starts are, with the offset measured on its alives - and, once capped
   at the producer's now, never lies before the window's start: a producer ahead of the SDK by
   more than its window is asked from the window's start, with the warning of a clamped
-  recovery; the checkpoints and the resume point stay no later than the SDK's clock - and a cold
+  recovery; the checkpoints and the resume point stay no later than the SDK's clock. The
+  window counts back from the earliest clock the alives of the last minute show, every alive
+  of the minute counted, also those the actor joined in one slot, so one alive stamped ahead
+  moves the start past nothing the producer sent. A start clamped or raised to the window's
+  start - a gap older than the window, or a producer ahead of the SDK by more than its
+  window - asks from one minute past it (`WINDOW_EDGE_MARGIN`), at most a quarter of the
+  window (15 seconds of a one minute window): an alive delayed in transit
+  makes the earliest clock read early by its delay, and a start at the window's very edge by
+  that clock would lie before the API's window and be refused. The cost is up to that margin at
+  the edge of a gap that began before the window, and no more: the clamped start goes no later
+  than the earliest start inside the window of the producer's gap or of any lane's gap, and of
+  the recoveries a lane's gap asks for again, so a gap that began inside the window keeps its
+  start beside one older than it. Only a start before the window's start by the
+  earliest clock is clamped; one inside the window, in its first margin too, is asked for whole,
+  since with the clocks in sync all of it can be recovered and moving it would lose what lies
+  between for sure. Such a start within an alive's delay of the window's edge lies before the
+  API's window, and the first request is refused. Once the API refuses a request (whatever the
+  refusal says), every reissue of that recovery counts the window back from the latest clock
+  of the minute instead, with the edge's margin on top: by it such a start lies before the
+  window, and the reissue asks from the edge, inside the API's window. One refusal remains. The
+  first request keeps the earliest clock, so an alive stamped ahead moves its start past nothing
+  the producer sent; a reissue after a refusal gives that up, but by no more than the edge's
+  margin: the latest clock counts no later than that margin past the earliest, so an alive
+  stamped ahead in the minute, near the end of time too, cannot put the reissue's start in the
+  producer's future. The cost of the bound: an alive delayed in transit by more than twice the
+  margin can still be refused until it leaves the minute, and a failure with an alive stamped
+  ahead in the minute can lose at most about twice the margin of a gap that began before
+  the window. A completion, and a recovery that starts a new streak (after the cool-down, an
+  alive after inactivity, or nothing missing), go back to the earliest clock. What the machine
+  counts the recovery's messages from and the safety net's check are not changed by it. A
+  start the cap at the producer's now moves back is raised again up to the
+  edge, no further than where it was. Only the request carries the margin: the machine counts a recovery's messages - a
+  lane's gap, what its queue may still hold, the resume point and the safety net's check of
+  the window - from the start without it. The safety net's check of whether the recovery
+  after a reset still repeats what the reset drops (at the trigger and at the acceptance)
+  counts the edge's margin on top of its own, since that recovery asks from the padded
+  edge: a backlog that begins between the window's start and the edge would be dropped by the
+  reset and skipped by the recovery. That makes the net more cautious, never less; with a
+  window of a minute only a checkpoint less than a quarter of a minute old is inside. The
+  check counts the window back from the latest producer clock the alives of the last minute
+  show, the request's clamp from the earliest: an alive late in transit, the last one too,
+  reads early by its delay until it is a minute old, and the recovery after the reset may be
+  asked once it no longer counts. So each side errs safe: the clamp asks for more, the net
+  resets less - and a cold
   start with no seed requests a full snapshot, or the configured initial snapshot
   interval, counted back from when the gap opened, so asking again does not move it.
   That start is also the session's checkpoint until it processes something, so a later

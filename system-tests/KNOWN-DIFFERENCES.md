@@ -876,7 +876,7 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   `aNegativeInitialSnapshotRecoveryIntervalIsRefusedAndChangesNothing`).
 - **Found:** by reading the source of both lines, for the review of 1.0 against 0.0.58.
 
-## KD-45 An access token that HTTP cannot carry is refused when it is set
+## KD-45 An access token that is not visible ASCII only is refused when it is set
 
 - **0.0.x:** `setAccessToken` takes any string. A token with a character that is not allowed in an HTTP
   header value, such as the line break at the end of a secret read from a file, is accepted; the start
@@ -887,8 +887,10 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   never trimmed. The message is fixed and holds no part of the token. The REST transport, which a token
   from 0.0.x's public configuration constructor can still reach, checks the token by the same rule
   before the HTTP client is handed it, and throws an `IllegalArgumentException` of its own wording for
-  one that fails, so the client never sees the value. An API host the client cannot use is reported
-  separately, as a request that could not be built, and does not blame the token.
+  one that fails, so the client never sees the value: a configuration built that way with such a token,
+  or an empty one, fails the start at once, where 0.0.x sent a token the HTTP client takes - an inner
+  space, a tab or a character from U+0080 to U+00FF - to the API. An API host the client cannot use is
+  reported separately, as a request that could not be built, and does not blame the token.
 - **Why:** The refusal comes at the call that is wrong, not as a start that fails, and the token
   never reaches an exception message, a stack trace or a log. A client that logs the stack trace of a
   failed start used to write the credential into its logs. A token is a generated string without

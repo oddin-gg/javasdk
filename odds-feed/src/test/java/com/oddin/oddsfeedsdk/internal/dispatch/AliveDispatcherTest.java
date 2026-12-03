@@ -12,6 +12,7 @@ import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.recovery.AliveFacts;
 import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -19,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * The alive dispatcher on its own thread: every alive of the SDK's channel reaches the recovery
@@ -178,6 +180,171 @@ class AliveDispatcherTest {
                 .isZero();
     }
 
+    /**
+     * An alive stamped a millisecond after the epoch would be the most cautious offset of the minute: every mark
+     * taken in that minute would lie near the epoch, and with them the resume point. Stamped more than a day behind
+     * the SDK's clock, it is no time, as one stamped at the epoch is not.
+     */
+    @Test
+    void anAliveStampedMoreThanADayBehindTheSdksClockIsCountedAndReachesNeitherTheOffsetsNorTheActor()
+            throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 3 * day), 3 * day + 2_500));
+        assertThat(next()).startsWith("2 " + 3 * day);
+
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), 3 * day + 5_000));
+        // a day behind at most is a time, if a late one
+        long late = 2 * day + 10_000;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), late), 3 * day + 7_500));
+        assertThat(next()).startsWith("2 " + late);
+        assertThat(dispatcher.unreadable()).isEqualTo(1);
+        assertThat(posted).as("posted to the actor").isEmpty();
+        long now = 3 * day + 10_000;
+        assertThat(offsets.mark(2, now - 2_500, new Stamp(now, now + MONO_SHIFT)))
+                .as("a message on time, by the offsets of the alives with a time")
+                .isGreaterThan(2 * day);
+    }
+
+    /**
+     * The producer's first alive is stamped a millisecond after the epoch: with no offset of the producer yet, the
+     * SDK's clock alone decides, and it is no time. The alive on time after it reaches the actor, and a message is
+     * marked by its offset alone, near the SDK's clock.
+     */
+    @Test
+    @Timeout(60)
+    void aFirstAliveStampedMoreThanADayBehindTheSdksClockIsNoTime() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), 3 * day));
+        long onTime = 3 * day + 5_000;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), onTime), onTime + 2_500));
+
+        assertThat(next()).as("the alive on time, the first the actor has").startsWith("2 " + onTime + " ");
+        assertThat(dispatcher.unreadable()).as("the one after the epoch").isEqualTo(1);
+        long now = onTime + 10_000;
+        assertThat(offsets.mark(2, now - 2_500, new Stamp(now, now + MONO_SHIFT)))
+                .as("a message on time, by the offset of the alive on time")
+                .isEqualTo(now - 2_500);
+    }
+
+    /**
+     * The SDK's clock is 25 hours ahead of the producer's from the start, so no offset of the producer shows it: its
+     * alives are more than a day behind the SDK's clock. Three in a row, ten seconds apart by their stamps and by
+     * their receipts, are its clock: the first two are counted as unreadable, the third reaches the actor, and the
+     * next one is a time by the offset the third showed.
+     */
+    @Test
+    @Timeout(60)
+    void alivesInARowMoreThanADayBehindThatMoveOnWithTheTimeAreTheProducersClock() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long ahead = Duration.ofHours(25).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        for (int i = 0; i < 3; i++) {
+            long stamp = 3 * day + i * 10_000L;
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + ahead, mono + i * 10_000L));
+        }
+
+        assertThat(next()).as("the third in a row").startsWith("2 " + (3 * day + 20_000) + " ");
+        assertThat(dispatcher.unreadable()).as("the first two").isEqualTo(2);
+        long stamp = 3 * day + 30_000;
+        dispatcher.accept(alive(
+                FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + ahead + 2_500, mono + 32_500));
+        assertThat(next()).as("the next, by the offset").startsWith("2 " + stamp + " ");
+        assertThat(dispatcher.unreadable()).isEqualTo(2);
+    }
+
+    /**
+     * Alives more than a day behind that do not move on with the time are no clock: three stamped a millisecond
+     * after the epoch ten seconds apart, then two an hour apart by their stamps and ten seconds by their receipts.
+     * The alive on time after them is the first the actor has.
+     */
+    @Test
+    @Timeout(60)
+    void alivesMoreThanADayBehindThatDoNotMoveOnWithTheTimeAreNoClock() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        for (int i = 0; i < 3; i++) {
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), 3 * day + i * 10_000L, mono + i * 10_000L));
+        }
+        for (int i = 3; i < 5; i++) {
+            long jumping = day + (i - 3) * Duration.ofHours(1).toMillis();
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), jumping),
+                    3 * day + i * 10_000L,
+                    mono + i * 10_000L));
+        }
+        long onTime = 3 * day + 50_000;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), onTime), onTime, mono + 50_000));
+
+        assertThat(next()).as("the alive on time, the first the actor has").startsWith("2 " + onTime + " ");
+        assertThat(dispatcher.unreadable()).as("the five before it").isEqualTo(5);
+    }
+
+    /**
+     * The producer is on time, and the SDK's wall clock steps two days forward: the producer's next alive is two days
+     * behind the SDK's clock, but on time by the producer's clock as its last alive showed it, corrected for the
+     * step. It is a time, not a bad value. One stamped a millisecond after the epoch still is not.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveOnTimeAfterTheSdksClockSteppedForwardByMoreThanADayIsATime() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 3 * day), 3 * day, mono));
+        assertThat(next()).startsWith("2 " + 3 * day + " " + 3 * day + " ");
+
+        // ten seconds on, by the monotonic clock; the wall clock stepped two days forward meanwhile
+        long stamp = 3 * day + 10_000;
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + 2 * day, mono + 10_000));
+        assertThat(next()).as("the alive after the step").startsWith("2 " + stamp + " ");
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), stamp + 2 * day, mono + 10_000));
+        long later = stamp + 10_000;
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), later), later + 2 * day, mono + 20_000));
+        assertThat(next()).as("the next posted, after the one at the epoch").startsWith("2 " + later + " ");
+        assertThat(dispatcher.unreadable()).as("the one at the epoch").isEqualTo(1);
+    }
+
+    /**
+     * The producer is on time, the SDK's wall clock steps two days forward, and after the producer's next alive, a
+     * time, comes one stamped at the SDK's clock. The latest offset then reads the producer's clock two days ahead,
+     * but the alives on time after it are a time all the same, by the offsets of the minute before it.
+     */
+    @Test
+    @Timeout(60)
+    void oneAliveStampedAtTheSdksClockAfterItsStepLeavesTheAlivesOnTimeATime() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 3 * day), 3 * day, mono));
+        assertThat(next()).startsWith("2 " + 3 * day + " ");
+
+        long stamp = 3 * day + 10_000;
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + 2 * day, mono + 10_000));
+        assertThat(next()).as("the alive after the step").startsWith("2 " + stamp + " ");
+        long wrong = stamp + 10_000 + 2 * day;
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), wrong), wrong, mono + 20_000));
+        assertThat(next()).as("the one stamped at the SDK's clock").startsWith("2 " + wrong + " ");
+        for (long step = 3; step <= 5; step++) {
+            long onTime = 3 * day + step * 10_000;
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), onTime),
+                    onTime + 2 * day,
+                    mono + step * 10_000));
+            assertThat(next()).as("the alive on time after it").startsWith("2 " + onTime + " ");
+        }
+        assertThat(dispatcher.unreadable()).isZero();
+    }
+
     @Test
     void anActorThatThrowsDoesNotEndTheDispatcher() throws InterruptedException {
         var throwing = new AliveDispatcher(
@@ -287,15 +454,13 @@ class AliveDispatcherTest {
 
     /** Its monotonic reading is {@code receivedAt} plus {@link #MONO_SHIFT}: never the same number as its wall one. */
     private static RawDelivery alive(String xml, long receivedAt) {
+        return alive(xml, receivedAt, receivedAt + MONO_SHIFT);
+    }
+
+    /** Received at {@code receivedAt} by the SDK's wall clock and {@code mono} by its monotonic one. */
+    private static RawDelivery alive(String xml, long receivedAt, long mono) {
         byte[] body = xml.getBytes(StandardCharsets.UTF_8);
         return new RawDelivery(
-                body,
-                body.length,
-                "-.-.-.alive.-.-.-.-",
-                0,
-                0,
-                Instant.ofEpochMilli(receivedAt),
-                receivedAt + MONO_SHIFT,
-                null);
+                body, body.length, "-.-.-.alive.-.-.-.-", 0, 0, Instant.ofEpochMilli(receivedAt), mono, null);
     }
 }

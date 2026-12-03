@@ -44,8 +44,15 @@ public final class Producers implements ProducerManager {
     private static final Logger LOG = LoggerFactory.getLogger(Producers.class);
 
     private final Map<Long, AtomicReference<ProducerState>> producers;
-    /** Raised each time a producer is enabled or disabled; the producers are fixed, so the map is. */
-    private final Map<Long, AtomicLong> enableEpochs;
+    /**
+     * Raised each time any producer is enabled or disabled, once the change is written: the enable epochs are drawn
+     * from it.
+     */
+    private final AtomicLong stateChanges = new AtomicLong();
+    /** Held by an enabling or a disabling, so the epochs are drawn in the order the changes are written. */
+    private final ReentrantLock stateChange = new ReentrantLock();
+    /** A test's hook, run once a change of a producer's state is written, before {@link #stateChanges} is raised. */
+    volatile Runnable afterStateWritten = () -> {};
 
     private final InstantSource clock;
     /** Held by a recovery start's check and write, and by {@link #opened}, so none lands after it. */
@@ -63,9 +70,7 @@ public final class Producers implements ProducerManager {
     public Producers(RAProducers list, InstantSource clock) {
         this.clock = clock;
         var byId = new LinkedHashMap<Long, AtomicReference<ProducerState>>();
-        var epochs = new LinkedHashMap<Long, AtomicLong>();
         for (RAProducer producer : list.getProducer()) {
-            epochs.put(producer.getId(), new AtomicLong());
             byId.put(
                     producer.getId(),
                     new AtomicReference<>(new ProducerState(
@@ -77,6 +82,7 @@ public final class Producers implements ProducerManager {
                             scopes(required(producer.getScope(), producer, "scope")),
                             producer.getStatefulRecoveryWindowInMinutes(),
                             producer.isActive(),
+                            0,
                             true,
                             0,
                             0,
@@ -85,7 +91,6 @@ public final class Producers implements ProducerManager {
                             null)));
         }
         this.producers = Collections.unmodifiableMap(byId);
-        this.enableEpochs = Collections.unmodifiableMap(epochs);
     }
 
     /** An attribute the schema requires; without it the list fails the startup, as whoami does. */
@@ -185,25 +190,59 @@ public final class Producers implements ProducerManager {
         return state == null ? null : new ProducerView(state, clock);
     }
 
+    /**
+     * The producer's state and its new enable epoch are one write: a reader never sees the producer enabled in the
+     * epoch of its disabling, nor the other way round. The count of changes is raised after that write, so a reading
+     * of it taken before the write, or during it, is lower than the new epoch: what arrived then counts in none of the
+     * epochs the change makes ({@link #enableEpochAt}).
+     */
     @Override
     public void setProducerState(long id, boolean enabled) {
         AtomicReference<ProducerState> state = producers.get(id);
-        AtomicLong epoch = enableEpochs.get(id);
-        if (state != null
-                && epoch != null
-                && state.getAndUpdate(current -> current.withEnabled(enabled)).enabled() != enabled) {
-            epoch.incrementAndGet();
+        if (state == null) {
+            return;
+        }
+        stateChange.lock();
+        try {
+            if (state.get().enabled() == enabled) {
+                return;
+            }
+            long epoch = stateChanges.get() + 1;
+            state.updateAndGet(current -> current.withEnabled(enabled, epoch));
+            afterStateWritten.run();
+            stateChanges.set(epoch);
+        } finally {
+            stateChange.unlock();
         }
     }
 
     /**
-     * How many times the producer has been enabled or disabled, 0 before the first and for a producer the list does
-     * not have. It is raised after the state changes, so a reader that takes it before the state sees an epoch that
-     * is no newer than the state it then reads.
+     * The producer's enable epoch: raised each time the producer is enabled or disabled, to the number of times any
+     * producer has been so far ({@link #stateChanges}); 0 before the first and for a producer the list does not
+     * have. It is written with the state, so a reader that takes it with the state, or before, sees an epoch that is
+     * no newer than the state it then reads.
      */
     public long enableEpoch(long id) {
-        AtomicLong epoch = enableEpochs.get(id);
-        return epoch == null ? 0 : epoch.get();
+        AtomicReference<ProducerState> state = producers.get(id);
+        return state == null ? 0 : state.get().enableEpoch();
+    }
+
+    /**
+     * How many times any producer has been enabled or disabled: read as something arrives, it tells later which
+     * enable epoch of its producer it arrived in ({@link #enableEpochAt}).
+     */
+    public long stateChanges() {
+        return stateChanges.get();
+    }
+
+    /**
+     * The producer's enable epoch as of an earlier reading of {@link #stateChanges}: the epoch it has now when it
+     * has not been enabled or disabled since, else {@code stateChanges} itself, lower than the epoch it has now and
+     * than any it gets later, so what arrived then counts in none of them. A change under way at the reading counts
+     * as after it, as the count is raised only once the change is written: the earlier epoch is the cautious one.
+     */
+    public long enableEpochAt(long id, long stateChanges) {
+        return Math.min(enableEpoch(id), stateChanges);
     }
 
     /**

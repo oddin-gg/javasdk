@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -148,6 +149,30 @@ final class RecoveryMachine {
      * see {@link #beyondWindow}.
      */
     private static final Duration WINDOW_MARGIN = Duration.ofMinutes(10);
+
+    /**
+     * How far past the stateful recovery window's start a recovery asks from when its start is clamped or raised to
+     * it: an alive delayed in transit makes the earliest clock of the minute ({@link #windowNow}) read early by its
+     * delay, and a start at the window's very edge by that clock would lie before the API's window, and be refused.
+     * A reissue after a refusal counts back from the latest clock of the minute instead ({@link #windowClock}), which
+     * an alive delayed in transit reads early only when it is the latest, but no later than this margin past the
+     * earliest, which an alive stamped ahead would move on by its lead. The cost is up to a minute at the edge of a gap
+     * that began before the window. A start inside the window is not moved: see {@link #after(Track, long)}. At most
+     * a quarter of the window: see {@link #edge}.
+     */
+    static final Duration WINDOW_EDGE_MARGIN = Duration.ofMinutes(1);
+
+    /**
+     * How long an alive's offset counts for the stateful recovery window's start, by the monotonic clock:
+     * the minute the alive dispatcher keeps the offsets for its marks.
+     */
+    private static final long OFFSET_MINUTE = Duration.ofMinutes(1).toMillis();
+
+    /**
+     * The most offsets a producer keeps for the window's start, as the alive dispatcher keeps at most; the actor
+     * tells no more of one slot's alives.
+     */
+    static final int OFFSETS_KEPT = 64;
 
     /** A sample's age when the producer's clock offset is not known. */
     private static final long UNKNOWN_AGE = Long.MIN_VALUE;
@@ -624,6 +649,19 @@ final class RecoveryMachine {
     }
 
     /**
+     * What the recoveries whose messages a lost queue may have held asked from, each: one that asks for them again
+     * asks from no later than the earliest still inside the window.
+     */
+    private static Starts lostAsked(Track track, SessionState session, Lane lane) {
+        Starts asked = heldAsked(lane);
+        Active active = track.active;
+        if (active != null && !active.awaited.contains(session.info.id())) {
+            asked = asked.with(active.after);
+        }
+        return asked;
+    }
+
+    /**
      * The lane's queue lost what it held: its gap joins one from {@link #lostFrom}. A recovery whose start the
      * gap now reaches back to - whether from this loss or from where a reset handed over earlier fixed it - counts
      * as discarded by the session, as when its dispatcher tells so: what it may have discarded of it from the queue
@@ -631,6 +669,7 @@ final class RecoveryMachine {
      */
     private void lose(Track track, SessionState session, Lane lane) {
         Gap gap = openGap(lane.gap, lostFrom(track, session, lane), false);
+        gap.asked = gap.asked.with(lostAsked(track, session, lane));
         lane.gap = gap;
         lane.above = false;
         int id = session.info.id();
@@ -653,7 +692,23 @@ final class RecoveryMachine {
      */
     private static long heldFrom(Lane lane) {
         Owed owed = lane.owed;
-        return owed != null && lane.stamped < owed.until() ? Math.min(lane.checkpoint, owed.from()) : lane.checkpoint;
+        return owed != null && owes(lane) ? Math.min(lane.checkpoint, owed.from()) : lane.checkpoint;
+    }
+
+    /**
+     * What each of the completed recoveries asked from whose messages the lane's queue may still hold, as {@link
+     * #heldFrom} says: a recovery that asks for them again asks from no later than the earliest still inside the
+     * window.
+     */
+    private static Starts heldAsked(Lane lane) {
+        Owed owed = lane.owed;
+        return owed != null && owes(lane) ? owed.asked() : Starts.NONE;
+    }
+
+    /** Whether the lane may still hold what a completed recovery sent: see {@link Lane#owed}. */
+    private static boolean owes(Lane lane) {
+        Owed owed = lane.owed;
+        return owed != null && lane.stamped < owed.until();
     }
 
     /**
@@ -705,13 +760,16 @@ final class RecoveryMachine {
         }
     }
 
-    /** The lane may still hold what a completed recovery sent from {@code from}, until {@code until}. */
-    private static void owe(Lane lane, long from, long until) {
+    /**
+     * The lane may still hold what a completed recovery that asked from {@code asked} sent from {@code from}, until
+     * {@code until}.
+     */
+    private static void owe(Lane lane, long from, long asked, long until) {
         Owed owed = lane.owed;
         // what the session has taken of earlier ones is owed no more
         lane.owed = owed == null || lane.stamped >= owed.until()
-                ? new Owed(from, until)
-                : new Owed(Math.min(owed.from(), from), Math.max(owed.until(), until));
+                ? new Owed(from, Starts.of(asked), until)
+                : new Owed(Math.min(owed.from(), from), owed.asked().with(asked), Math.max(owed.until(), until));
     }
 
     /**
@@ -730,7 +788,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.markedSeq < finished.seq() && (session.info.id() == id || !finished.marked())) {
-                owe(lane, finished.from(), owedUntil(track, finished.marked()));
+                owe(lane, finished.from(), finished.asked(), owedUntil(track, finished.marked()));
             }
         }
     }
@@ -778,11 +836,15 @@ final class RecoveryMachine {
      * @param received when the SDK received it: the wall reading is compared with the producer's
      *     clock and published, the monotonic one measures the alive interval and orders it against
      *     the recovery's acceptance
+     * @param epoch the producer's enable epoch when the alive was delivered, {@link
+     *     Producers#enableEpochAt}: an alive that came while the client had the producer disabled, and is
+     *     handled once it is enabled again, is no alive read since the enabling
+     *
+     * <p>Its offset for the stateful recovery window's start is told with {@link #offsetSeen} before, with those of
+     * the alives the actor joined with it.
      */
-    void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+    void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
         Track track = known(producerId);
-        // taken before the producer's state is read, so an alive never counts in a newer epoch than it was read in
-        long epoch = producers.enableEpoch(producerId);
         if (track == null || !enabled(track)) {
             return;
         }
@@ -858,6 +920,33 @@ final class RecoveryMachine {
             markDown(track, StatusCause.UNSUBSCRIBED);
         }
         maybeRequest(track, mono);
+    }
+
+    /**
+     * An alive received now and handed over alone: its offset is kept, and its epoch is the producer's now, taken
+     * before its state is read.
+     */
+    void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+        offsetSeen(producerId, generatedAt, received);
+        alive(producerId, generatedAt, markAt, received, subscribed, producers.enableEpoch(producerId));
+    }
+
+    /**
+     * The offset an alive shows, kept among those of the last minute that the stateful recovery window's start is
+     * read by ({@link #windowNow}). The actor tells it of every alive of a slot before it hands any of them to
+     * {@link #alive}, which gets only the few it needs: one on time joined with a later one stamped ahead holds the
+     * window's start at the producer's clock before a recovery can be asked for, as it would have alone. One without a
+     * positive stamp is ignored, as {@link #alive} ignores it; one of a producer the list does not have is counted
+     * there. One of a disabled producer is kept, which {@link #alive} ignores: the offsets are of the producer's
+     * clock, which runs while the client has it disabled, and one alive stamped ahead after the enabling, alone, would
+     * move the window's start past the producer's clock.
+     */
+    void offsetSeen(long producerId, long generatedAt, Stamp received) {
+        Track track = tracks.get(producerId);
+        if (track == null || generatedAt <= 0) {
+            return;
+        }
+        keepOffset(track, ClockOffset.measured(generatedAt, received), received.mono());
     }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
@@ -1154,12 +1243,17 @@ final class RecoveryMachine {
      * another session already: its payload may reach it after that; once per request, so a discard told again, as
      * a dispatcher does once it has forgotten the request, does not move the gap past the retry that covers it. A
      * session that has supplied its marker has what the request sent, and a duplicate dropped later says nothing
-     * against it. A request that ended without completing is asked for again anyway, as is a request that is
-     * neither. A session that is being reset is told the same: the gap its reset leaves starts at its checkpoint,
+     * against it. A request that ended without completing is asked for again anyway. One the machine no longer
+     * remembers - a completed recovery that left the last eight among them - gets the gap from where the lane may
+     * still hold what the completed recoveries sent: see {@link #forgottenDiscarded}. A session that is being reset
+     * is told the same: the gap its reset leaves starts at its checkpoint,
      * which may be past where the discarded recovery began, and the recoveries the reset gives up are only those
      * still in flight. Once the feed is closing, see {@link #discardedAtClose}.
+     *
+     * @param eventRecovery whether the request was an event recovery, as the actor asked for it: one the machine no
+     *     longer remembers asks for nothing, as one in flight asks for nothing of a session it does not wait for
      */
-    void recoveryDiscarded(int id, long producerId, long requestId) {
+    void recoveryDiscarded(int id, long producerId, long requestId, boolean eventRecovery) {
         Track track = known(producerId);
         if (track == null || requestId == 0) {
             return;
@@ -1184,7 +1278,7 @@ final class RecoveryMachine {
                 }
             } else if (!session.info.takesSnapshotComplete()) {
                 if (active.discarded.add(id)) {
-                    retryWhatWasDropped(track, session, recoveryStart(track, active));
+                    retryWhatWasDropped(track, session, recoveryStart(track, active), Starts.of(active.after));
                 } else {
                     droppedAgain(track, session, recoveryStart(track, active));
                 }
@@ -1199,17 +1293,60 @@ final class RecoveryMachine {
             }
             return;
         }
+        if (session.info.takesSnapshotComplete()) {
+            return;
+        }
         Finished finished = finished(track, requestId);
-        if (finished != null && !session.info.takesSnapshotComplete()) {
+        if (finished != null) {
             if (finished.discarded().add(id)) {
-                retryWhatWasDropped(track, session, finished.from());
+                retryWhatWasDropped(track, session, finished.from(), Starts.of(finished.asked()));
                 downWhileDropped(track);
                 maybeRequest(track, mono());
             } else {
                 droppedAgain(track, session, finished.from());
                 downWhileDropped(track);
             }
+        } else if (!eventRecovery
+                && track.ended.stream().noneMatch(one -> one.requestId() == requestId)
+                && track.endedEvents.stream().noneMatch(one -> one.requestId() == requestId)) {
+            forgottenDiscarded(track, session, requestId);
         }
+    }
+
+    /**
+     * {@link #recoveryDiscarded} of a request whose kind the caller does not know: taken as a recovery of the
+     * producer, unless the machine still remembers it as an event recovery.
+     */
+    void recoveryDiscarded(int id, long producerId, long requestId) {
+        recoveryDiscarded(id, producerId, requestId, false);
+    }
+
+    /**
+     * A session that takes no snapshot completes discarded a message of a recovery of the producer the actor asked
+     * for and the machine no longer remembers: a completed recovery that left the last eight, or a request that
+     * ended without completing, which the machine cannot tell from it once it has forgotten them. While the
+     * lane may still hold what a completed recovery sent ({@link Lane#owed}), the request may be one of those, and
+     * the lane gets the gap from where its queue may hold them from ({@link #heldFrom}), as for a completed recovery
+     * the machine remembers; the cost when it was none of them is one recovery more. Once per request among the
+     * lane's last eight such, so one told again asks for nothing the gap does not ask for; a completed recovery whose
+     * discard the lane told while the machine remembered it is among them once it is forgotten. A lane that has passed
+     * what every completed recovery sent holds none of their messages any more: the request was none of them.
+     */
+    private void forgottenDiscarded(Track track, SessionState session, long requestId) {
+        Lane lane = requireNonNull(session.lanes.get(track.id));
+        if (!owes(lane)) {
+            return;
+        }
+        long from = heldFrom(lane);
+        if (lane.forgottenDiscards.contains(requestId)) {
+            droppedAgain(track, session, from);
+            downWhileDropped(track);
+            return;
+        }
+        remember(lane.forgottenDiscards, requestId);
+        retryWhatWasDropped(track, session, from, heldAsked(lane));
+        downWhileDropped(track);
+        maybeRequest(track, mono());
     }
 
     /**
@@ -1254,7 +1391,10 @@ final class RecoveryMachine {
      * point a client persists at shutdown never passes what a session did not get. Which session it was, and
      * whether it had the marker already, are not looked at: the point only goes back, and the cost is at most a
      * larger recovery at the next start. A request neither in flight nor among the producer's last completed ones
-     * needs nothing: the gaps of one that ended without completing are still open.
+     * needs nothing here: the gaps of one that ended without completing are still open, and a completed one the
+     * machine no longer remembers began no earlier than where a lane may still hold what it sent ({@link
+     * #heldFrom}), which the published point has not passed; a session still open gets its gap from there in
+     * {@link #recoveryDiscarded}.
      */
     void discardedAtClose(long producerId, long requestId) {
         Track track = tracks.get(producerId);
@@ -1293,7 +1433,7 @@ final class RecoveryMachine {
      */
     private void takeOutOfRecovery(Track track, Active active, SessionState session) {
         long mono = mono();
-        retryWhatWasDropped(track, session, recoveryStart(track, active));
+        retryWhatWasDropped(track, session, recoveryStart(track, active), Starts.of(active.after));
         active.awaited.remove(session.info.id());
         active.tookOut = true;
         PendingReset pending = session.pending;
@@ -1322,17 +1462,23 @@ final class RecoveryMachine {
      * so it stays open when the recovery ends. A mark of a reset not made yet is cleared: the gap stands for a
      * recovery that is missing now.
      */
-    private void retryWhatWasDropped(Track track, SessionState session, long from) {
+    private void retryWhatWasDropped(Track track, SessionState session, long from, Starts asked) {
         Lane lane = requireNonNull(session.lanes.get(track.id));
         Gap gap = openGap(lane.gap, from, false);
         gap.dropped = true;
+        gap.asked = gap.asked.with(asked);
         lane.gap = gap;
     }
 
-    /** Where a recovery's messages begin: its start, or where the producer's gap it covered began, if earlier. */
+    /**
+     * Where a recovery's messages begin: its start, or where the producer's gap it covered began, if earlier. The
+     * start without the window edge's margin ({@link Active#netAfter}): the lanes and the safety net judge a recovery
+     * clamped to the window as they did before the margin. What the recovery asked from, which a recovery that asks
+     * for its messages again asks from no later, is {@link Active#after}.
+     */
     private static long recoveryStart(Track track, Active active) {
         Gap gap = track.gap;
-        return gap != null && gap.seq <= active.covers ? Math.min(active.after, gap.from) : active.after;
+        return gap != null && gap.seq <= active.covers ? Math.min(active.netAfter, gap.from) : active.netAfter;
     }
 
     /**
@@ -1408,6 +1554,8 @@ final class RecoveryMachine {
                 } else if (failure == null) {
                     accepted(track, active, mono);
                 } else {
+                    // its start may lie before the API's window by an alive's delay: the reissues read the latest clock
+                    track.refused = true;
                     failed(track, active, mono, "the API did not accept it: " + failure.getMessage());
                 }
                 return;
@@ -1763,9 +1911,20 @@ final class RecoveryMachine {
         long wall = wall();
         long gapStart = oldestGap(track);
         long after = after(track, gapStart);
+        // where the machine counts its messages from: the start without the window edge's margin
+        long netAfter = Math.min(after, after(track, gapStart, 0, windowNow(track)));
         long requestId = ids.next(this::inFlight);
         var active = new Active(
-                requestId, ++sentSeq, after, wall, mono, producerNow(track), pointNow(track), gapSeq, awaited(track));
+                requestId,
+                ++sentSeq,
+                after,
+                netAfter,
+                wall,
+                mono,
+                producerNow(track),
+                pointNow(track),
+                gapSeq,
+                awaited(track));
         active.causes.add(track.cause);
         track.active = active;
         track.lastRequestId = requestId;
@@ -1824,25 +1983,178 @@ final class RecoveryMachine {
      * Where a recovery starts: the oldest open gap, clamped to the producer's stateful recovery
      * window and capped at the producer's now, but never before the window's start, where a
      * producer ahead of the SDK by more than its window would put it; for none, 0.0.x's initial
-     * snapshot interval when set, else 0 for a full snapshot.
+     * snapshot interval when set, else 0 for a full snapshot. The window counts back from the
+     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}), for a reissue
+     * after a refusal from the latest ({@link #windowClock}).
+     *
+     * <p>Only a start before the window's start is clamped, and to the {@link #edge} past it; a start inside the
+     * window is asked for as it is, its first margin too: with the clocks in sync all of it can be recovered, and
+     * moving it on would lose what lies between for sure. An alive delayed in transit can make such a start lie
+     * before the API's window: the request is refused then, and its reissues count the window back from the latest
+     * clock of the minute, by which such a start lies before the window and is clamped to the edge past it.
+     * A start the cap moves back is raised again as far as the edge, no further than where it was: a producer ahead
+     * of the SDK by more than its window less the edge is asked from the edge.
+     *
+     * <p>A gap that asks again for what a recovery sent, which a session discarded or lost, starts where the
+     * recovery's messages began, before its clamp ({@link Active#netAfter}); clamped again a moment later, it would
+     * start past what that recovery asked from, and what lies between would never be asked for. It asks from no later
+     * than that recovery did ({@link Gap#asked}) while that start is inside the window; of several such recoveries,
+     * no later than the earliest whose start is still inside it, as one that has left the window cannot be asked
+     * from and says nothing of what a later one sent.
+     *
+     * <p>A start before the window's start goes to the edge past it, but no later than the earliest start inside the
+     * window of any other gap of the producer ({@link #earliestInWindow}): the margin is the cost of a gap older than
+     * the window alone, and a gap that began inside it, a lane's or the producer's, keeps its start beside it.
      */
     private long after(Track track, long oldestGap) {
-        return after(track, oldestGap, 0);
-    }
-
-    /** As above, with the window's start moved on by {@code margin}, in millis: for {@link #beyondWindow}. */
-    private long after(Track track, long oldestGap, long margin) {
         long after = oldestGap;
-        int window = track.producer.getStatefulRecoveryWindowInMinutes();
+        long window = window(track);
         if (after == 0 || window <= 0) {
             return capped(track, after);
         }
-        // the window counts back from now by the producer's clock, as the gaps' starts are
-        long windowStart = producerNow(track) - Duration.ofMinutes(window).toMillis() + margin;
-        // a producer's clock ahead of the SDK's by more than its window: the cap at the SDK's clock would
-        // ask from before the window, which the API refuses; the window's start is all there is to ask for,
-        // as for any gap older than the window. Only the start asked for lies ahead of the SDK's clock then.
+        long windowStart = windowClock(track) - window;
+        long edge = windowStart + edge(window);
+        if (after < windowStart) {
+            // no later than the earliest start inside the window of another gap of the producer, or of a recovery that
+            // a gap asks for again: the edge, a moment on, lies past it, and would skip what the API still holds
+            return Math.min(edge, earliestInWindow(track, windowStart));
+        }
+        return Math.max(capped(track, after), Math.min(after, edge));
+    }
+
+    /**
+     * The earliest start at or after {@code windowStart} of the producer's gap and of its lanes' gaps, and of the
+     * {@link Gap#asked} of those; {@link Long#MAX_VALUE} for none.
+     */
+    private long earliestInWindow(Track track, long windowStart) {
+        long earliest = Long.MAX_VALUE;
+        if (track.gap != null) {
+            earliest = inWindow(track.gap, windowStart, earliest);
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && lane.gap != null) {
+                earliest = inWindow(lane.gap, windowStart, earliest);
+            }
+        }
+        return earliest;
+    }
+
+    private static long inWindow(Gap gap, long windowStart, long earliest) {
+        long start = gap.from >= windowStart ? gap.from : Long.MAX_VALUE;
+        return Math.min(earliest, Math.min(start, gap.asked.earliestFrom(windowStart)));
+    }
+
+    /**
+     * The start of a recovery, with every start before {@code margin}, in millis, past the window's start moved to
+     * there, and the window counted back from {@code now}, the producer's clock: no margin for {@link
+     * Active#netAfter}, the safety net's own and the edge's for {@link #beyondWindow}, which counts back from the
+     * latest clock of the minute.
+     */
+    private long after(Track track, long oldestGap, long margin, long now) {
+        long after = oldestGap;
+        long window = window(track);
+        if (after == 0 || window <= 0) {
+            return capped(track, after);
+        }
+        // the window counts back from now by the producer's clock, as the gaps' starts are; for a request by the
+        // earliest the alives of the minute show, so one stamped ahead moves the start past nothing the producer sent
+        // the margin is in it before anything is decided: a gap that begins between the window's start and the margin
+        // is clamped, and a producer ahead is raised once the start with the margin lies past the SDK's clock
+        long windowStart = now - window + margin;
+        // a producer's clock ahead of the SDK's by more than its window, as every alive of the minute shows it: the
+        // cap at the SDK's clock would ask from before the window, which the API refuses; the window's start is all
+        // there is to ask for, as for any gap older than the window. Only the start asked for lies ahead of the SDK's
+        // clock then.
         return Math.max(capped(track, Math.max(after, windowStart)), windowStart);
+    }
+
+    /** The producer's stateful recovery window, in millis; 0 or less for none. */
+    private static long window(Track track) {
+        return Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
+                .toMillis();
+    }
+
+    /**
+     * How far past the window's start a recovery clamped or raised to it asks from, in millis: the {@link
+     * #WINDOW_EDGE_MARGIN}, but at most a quarter of the {@code window}, so that a short window keeps most of
+     * itself: a gap older than a window of a minute is asked for from 45 seconds back, not from the producer's now.
+     */
+    static long edge(long window) {
+        return Math.min(WINDOW_EDGE_MARGIN.toMillis(), Math.max(0, window) / 4);
+    }
+
+    /**
+     * The producer's clock now as the earliest of the alives of the last minute shows it, by the largest of
+     * their offsets as of this moment: what the stateful recovery window counts back from. The last alive's
+     * alone, stamped ahead of a producer on time or at the SDK's clock by a producer behind, would move the
+     * window's start past the producer's clock and a recovery's start with it, so what lies between is never
+     * asked for. A producer ahead of the SDK by more than its window has its window's start ahead of the
+     * SDK's clock only once every alive of the minute shows it so, a minute after its clock went ahead.
+     */
+    private long windowNow(Track track) {
+        var now = clock.stamp();
+        long largest = offsetAt(track, now);
+        for (Measured measured : track.offsets) {
+            largest = Math.max(largest, measured.offset().at(now));
+        }
+        return now.wall() - largest;
+    }
+
+    /**
+     * What a request's stateful recovery window counts back from: the earliest clock of the minute ({@link
+     * #windowNow}), or the latest ({@link #latestNow}) once the API refused a request of the streak. An alive
+     * delayed in transit makes the earliest read early by its delay, and a start inside the window by it can lie
+     * before the API's: asked for as it is again, it would be refused again while that alive is among those of the
+     * minute. By the latest clock, such a start is clamped to the edge past the window's start. A first request
+     * keeps the earliest, so an alive stamped ahead moves its start past nothing the producer sent; a reissue after a
+     * refusal gives that up, but by no more than the edge's margin: the latest clock counts no later than that margin
+     * past the earliest. The cost: an alive delayed in transit by more than twice the margin can still be refused, as
+     * the start asked from is then before the API's window, while it is among the alives of the minute.
+     */
+    private long windowClock(Track track) {
+        long earliest = windowNow(track);
+        if (!track.refused) {
+            return earliest;
+        }
+        // an alive stamped ahead in the minute reads the latest clock ahead by its whole lead, near the end of time
+        // by a long's whole range: a start counted back from there would lie in the producer's future, and its
+        // snapshot_complete would close the gap over what was never asked for. The edge's margin past the earliest
+        // still covers an alive delayed in transit by up to it
+        return Math.min(latestNow(track), saturated(earliest, edge(window(track))));
+    }
+
+    /**
+     * The producer's clock now as the latest of the alives of the last minute shows it, by the smallest of
+     * their offsets, the last alive's among them, as of this moment: what the safety net's window check
+     * counts back from ({@link #beyondWindow}), and a reissue after a refusal ({@link #windowClock}), the
+     * counterpart of {@link #windowNow}. An alive late in
+     * transit, the last one too, reads the producer's clock early, and the window's start with it, which
+     * would let a reset through whose recovery asks from a later start once that alive no longer counts. An alive
+     * stamped near the end of time shows a clock that, read forward, is later than a long can say: it is read as
+     * {@link Long#MAX_VALUE}, which puts every checkpoint beyond the window, not as the overflowing sum, which would
+     * put the window's start before the epoch and let a reset through.
+     */
+    private long latestNow(Track track) {
+        var now = clock.stamp();
+        long smallest = offsetAt(track, now);
+        for (Measured measured : track.offsets) {
+            smallest = Math.min(smallest, measured.offset().at(now));
+        }
+        return smallest < 0 && now.wall() > Long.MAX_VALUE + smallest ? Long.MAX_VALUE : now.wall() - smallest;
+    }
+
+    /**
+     * Keeps the offset an alive shows among those of the last minute, as the alive dispatcher keeps them for
+     * its marks: the newest one older than the minute stays, as the one before a lone alive.
+     */
+    private static void keepOffset(Track track, ClockOffset offset, long mono) {
+        List<Measured> offsets = track.offsets;
+        offsets.add(new Measured(offset, mono));
+        while (offsets.size() > OFFSETS_KEPT
+                || (offsets.size() > 1 && offsets.get(1).mono() < mono - OFFSET_MINUTE)) {
+            offsets.removeFirst();
+        }
     }
 
     /**
@@ -1858,8 +2170,9 @@ final class RecoveryMachine {
     /**
      * The producer's clock now as its last alive shows it: the SDK's wall clock less that alive's
      * offset, as of this moment. Two readings of one clock, for what is compared with the producer's
-     * own timestamps: a message's age, whether a message was sent before a request, the stateful
-     * recovery window, a checkpoint after the producer's clock. Points are placed by {@link #pointNow}.
+     * own timestamps: a message's age, whether a message was sent before a request, a checkpoint
+     * after the producer's clock. Points are placed by {@link #pointNow}, the stateful recovery window's
+     * start of a request by {@link #windowClock}, that of the safety net's check by {@link #latestNow}.
      */
     private long producerNow(Track track) {
         var now = clock.stamp();
@@ -1964,7 +2277,12 @@ final class RecoveryMachine {
         long start = recoveryStart(track, active);
         // a snapshot complete a session saw says all the recovery sent is published: see Lane.owed
         boolean marked = !active.seen.isEmpty();
-        remember(track.finished, new Finished(active.requestId, active.seq, start, active.discarded, marked));
+        Finished forgotten = remember(
+                track.finished,
+                new Finished(active.requestId, active.seq, start, active.after, active.discarded, marked));
+        if (forgotten != null) {
+            forgetDiscards(track, forgotten);
+        }
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
@@ -1982,11 +2300,12 @@ final class RecoveryMachine {
                 lane.owed = null;
                 lane.markedSeq = Math.max(lane.markedSeq, active.seq);
             } else if (lane != null) {
-                owe(lane, start, owedUntil(track, marked));
+                owe(lane, start, active.after, owedUntil(track, marked));
             }
         }
         // the API took the request, and a snapshot complete came: that says nothing against the next one
         track.failures = 0;
+        track.refused = false;
         track.retryAt = 0;
         track.capSpentAt = 0;
         boolean delivered = !active.tookOut || active.seen.stream().anyMatch(sessions::containsKey);
@@ -2032,6 +2351,7 @@ final class RecoveryMachine {
         if (!hasGaps(track)) {
             // nothing is missing, so nothing is asked for again, and nothing failed in a row
             track.failures = 0;
+            track.refused = false;
             upIfNothingMissing(track);
             return;
         }
@@ -2150,10 +2470,25 @@ final class RecoveryMachine {
         }
     }
 
-    private static <T> void remember(ArrayDeque<T> remembered, T one) {
+    /** Remembers {@code one} first, and forgets the oldest beyond {@link #ENDED_REMEMBERED}: that one, or null. */
+    private static <T> @Nullable T remember(ArrayDeque<T> remembered, T one) {
         remembered.addFirst(one);
-        if (remembered.size() > ENDED_REMEMBERED) {
-            remembered.removeLast();
+        return remembered.size() > ENDED_REMEMBERED ? remembered.removeLast() : null;
+    }
+
+    /**
+     * A completed recovery the machine forgets: the sessions whose discard of it was told already, or that lost
+     * their queue back to where it began, keep its request id among their forgotten discards, so the discard told
+     * again once it is forgotten asks for nothing the lane's gap does not already ask for (see {@link
+     * #forgottenDiscarded}), as it asked for nothing while it was remembered.
+     */
+    private void forgetDiscards(Track track, Finished forgotten) {
+        for (int id : forgotten.discarded()) {
+            SessionState session = sessions.get(id);
+            Lane lane = session == null ? null : session.lanes.get(track.id);
+            if (lane != null && !lane.forgottenDiscards.contains(forgotten.requestId())) {
+                remember(lane.forgottenDiscards, forgotten.requestId());
+            }
         }
     }
 
@@ -2169,6 +2504,7 @@ final class RecoveryMachine {
 
     private void rearm(Track track) {
         track.failures = 0;
+        track.refused = false;
         track.capSpentAt = 0;
         track.retryAt = 0;
     }
@@ -2595,7 +2931,18 @@ final class RecoveryMachine {
      * <p>A checkpoint within {@link #WINDOW_MARGIN} of the window's start counts as beyond it, the
      * margin at most half the window. It is for the time from the acceptance of the recoveries to the
      * recovery asked into the new queue, which is clamped later, when the window has moved on; it is
-     * a margin for that time, not a proof that the checkpoint stays inside.
+     * a margin for that time, not a proof that the checkpoint stays inside. The {@link #edge} comes on
+     * top: a recovery clamped to the window asks from that far past its start, so a backlog that begins
+     * between the two would be dropped by the reset and skipped by the recovery. Both margins count for
+     * every start, also one the request would ask for as it is, since the window moves on before the
+     * recovery after the reset is asked. With a window of a
+     * minute, a checkpoint is inside only when it is less than a quarter of a minute old.
+     *
+     * <p>The window counts back from the latest of the producer's clocks the alives of the last minute
+     * show ({@link #latestNow}), not from the earliest, as a first request's does: an alive late in transit,
+     * the last one too, makes a clock read early by its delay, and the window's start with it, until it
+     * is a minute old. The recovery after the reset may be asked once that alive no longer counts, from
+     * a start later by its delay. So each side errs safe: a request asks for more, the net resets less.
      *
      * <p>The checkpoint is where what the queue may still hold begins, as {@link #heldFrom} says: a
      * completed recovery the session has not been seen to take, the reset drops too, and the
@@ -2604,10 +2951,10 @@ final class RecoveryMachine {
      */
     private boolean beyondWindow(Track track, Lane lane) {
         long checkpoint = heldFrom(lane);
-        long window = Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
-                .toMillis();
-        long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis());
-        return checkpoint != 0 && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin);
+        long window = window(track);
+        long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis()) + edge(window);
+        return checkpoint != 0
+                && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin, latestNow(track));
     }
 
     /**
@@ -3155,6 +3502,11 @@ final class RecoveryMachine {
         return lane == null ? -1 : lane.checkpoint;
     }
 
+    /** How many offsets the producer keeps for the stateful recovery window's start, for a test. */
+    int offsetsKept(long producerId) {
+        return track(producerId).offsets.size();
+    }
+
     // ---- the state
 
     /** One producer, as the actor tracks it. */
@@ -3199,6 +3551,11 @@ final class RecoveryMachine {
         /** The SDK's wall clock minus its monotonic one, at the reading the offset was measured on. */
         long skew;
         /**
+         * The offsets the alives of the last minute showed, measured on their stamps as {@link #offset} is, oldest
+         * first, with the newest one older than the minute: what the stateful recovery window's start is read by.
+         */
+        final List<Measured> offsets = new ArrayList<>();
+        /**
          * When the SDK received the earliest alive of the producer the machine was told of, null before; and
          * {@link #firstPoint}, the producer's clock then, as a point is placed at it, the earliest any alive has
          * placed it: while the producer has neither completed a recovery nor one in flight, an alive that places it
@@ -3227,8 +3584,9 @@ final class RecoveryMachine {
         /** Whether the tick has seen the producer disabled since it was last enabled. */
         boolean disabledNoticed;
         /**
-         * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read: an alive read while
-         * the producer was disabled is ignored, so it is not one. The tick brings the producer up only when this is the
+         * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read, taken when it was
+         * delivered: an alive read while the producer was disabled is ignored, so it is not one, and one that came
+         * while it was disabled counts in the epoch it came in. The tick brings the producer up only when this is the
          * epoch it has now, so an alive from before the client disabled it says nothing of it.
          */
         long aliveEpoch;
@@ -3257,6 +3615,11 @@ final class RecoveryMachine {
         long offsetFreshAt;
         /** Recoveries failed in a row. */
         int failures;
+        /**
+         * Whether the API refused a request of this streak of failures: its reissues count the window back from the
+         * latest clock of the minute ({@link #windowClock}). A completion, and a streak that ends, clear it.
+         */
+        boolean refused;
 
         long retryAt;
         /** When the cap was spent, 0 while it is not. */
@@ -3342,6 +3705,13 @@ final class RecoveryMachine {
          * none. It took all that recovery and every one asked for before it sent: none of them is owed again.
          */
         long markedSeq;
+        /**
+         * The request ids of the last discards the machine no longer remembered the request of and acted on, and of
+         * the completed recoveries it forgot after the session's discard of them was told ({@link #forgetDiscards}),
+         * newest first, at most {@code ENDED_REMEMBERED}: one told again asks for nothing more. See {@link
+         * #forgottenDiscarded}.
+         */
+        final ArrayDeque<Long> forgottenDiscards = new ArrayDeque<>();
         /** The last sample's age, or {@link #UNKNOWN_AGE}. */
         long age = UNKNOWN_AGE;
         /** When the session last took a message or an alive of the producer, monotonic; 0 before the first. */
@@ -3367,6 +3737,12 @@ final class RecoveryMachine {
         boolean afterReset;
         /** Whether it stands for a recovery whose messages the session discarded, with the producer disabled. */
         boolean dropped;
+        /**
+         * What each recovery whose messages the session discarded or lost asked from: the recovery that asks for them
+         * again asks from no later than the earliest that lies inside the window, as the window's clamp would move it
+         * past the start of what that recovery sent. See {@link #after(Track, long)}.
+         */
+        Starts asked = Starts.NONE;
 
         Gap(long from, long seq, boolean pendingReset) {
             this.from = from;
@@ -3380,8 +3756,14 @@ final class RecoveryMachine {
         final long requestId;
         /** Its place in the order requests were sent in, {@link #sentSeq}. */
         final long seq;
-        /** Epoch millis, 0 for a full snapshot. */
+        /** What it asks from: epoch millis, 0 for a full snapshot. */
         final long after;
+        /**
+         * {@link #after} without the {@link #edge}, which only the request carries: where the machine
+         * counts the recovery's messages from - a lane's gap and what its queue may hold, and so the safety net's
+         * check of the window - as strictly as before the margin.
+         */
+        final long netAfter;
 
         /** When it was asked for, by the SDK's wall clock: what {@link Recovery} publishes. */
         final long issuedWall;
@@ -3424,6 +3806,7 @@ final class RecoveryMachine {
                 long requestId,
                 long seq,
                 long after,
+                long netAfter,
                 long issuedWall,
                 long issuedMono,
                 long requestedAt,
@@ -3433,6 +3816,7 @@ final class RecoveryMachine {
             this.requestId = requestId;
             this.seq = seq;
             this.after = after;
+            this.netAfter = netAfter;
             this.issuedWall = issuedWall;
             this.issuedMono = issuedMono;
             this.requestedAt = requestedAt;
@@ -3500,14 +3884,73 @@ final class RecoveryMachine {
     private record Ended(long requestId, long seq) {}
 
     /**
-     * A recovery that completed: its id, its place in the order sent, where its messages began, and the sessions it
-     * did not wait for that discarded them, or lost their queue with a gap back to where they began, which a discard
-     * told again tells nothing new.
+     * A recovery that completed: its id, its place in the order sent, where its messages began, what it asked from
+     * ({@link Active#after}), and the sessions it did not wait for that discarded them, or lost their queue with a gap
+     * back to where they began, which a discard told again tells nothing new.
      */
-    private record Finished(long requestId, long seq, long from, Set<Integer> discarded, boolean marked) {}
+    private record Finished(long requestId, long seq, long from, long asked, Set<Integer> discarded, boolean marked) {}
 
-    /** What a lane may still hold of completed recoveries: see {@link Lane#owed}. */
-    private record Owed(long from, long until) {}
+    /**
+     * What a lane may still hold of completed recoveries: see {@link Lane#owed}; {@code asked} is what each of them
+     * asked from.
+     */
+    private record Owed(long from, Starts asked, long until) {}
+
+    /**
+     * What recoveries asked from ({@link Active#after}), each on its own, ascending: a recovery that asks for their
+     * messages again asks from no later than the earliest still inside the window, and one that has left the window
+     * hides none of the later ones. At most {@link #KEPT}: past them the earliest goes, as it leaves the window first.
+     * Never changed.
+     */
+    private static final class Starts {
+        static final Starts NONE = new Starts(new long[0]);
+        /** More than a lane's queue holds the recoveries of, or a gap asks again for, but for a flood. */
+        private static final int KEPT = 8;
+
+        private final long[] values;
+
+        private Starts(long[] values) {
+            this.values = values;
+        }
+
+        static Starts of(long start) {
+            return NONE.with(start);
+        }
+
+        Starts with(long start) {
+            int at = Arrays.binarySearch(values, start);
+            if (at >= 0) {
+                return this;
+            }
+            int insert = -at - 1;
+            var all = new long[values.length + 1];
+            System.arraycopy(values, 0, all, 0, insert);
+            all[insert] = start;
+            System.arraycopy(values, insert, all, insert + 1, values.length - insert);
+            return new Starts(all.length <= KEPT ? all : Arrays.copyOfRange(all, all.length - KEPT, all.length));
+        }
+
+        Starts with(Starts more) {
+            Starts all = this;
+            for (long start : more.values) {
+                all = all.with(start);
+            }
+            return all;
+        }
+
+        /** The earliest at or after {@code floor}; {@link Long#MAX_VALUE} for none. */
+        long earliestFrom(long floor) {
+            for (long start : values) {
+                if (start >= floor) {
+                    return start;
+                }
+            }
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** The offset an alive showed, and when the SDK received it, on the monotonic clock. */
+    private record Measured(ClockOffset offset, long mono) {}
 
     /** An event recovery waiting for a session's reset to be done. */
     private record DeferredEvent(

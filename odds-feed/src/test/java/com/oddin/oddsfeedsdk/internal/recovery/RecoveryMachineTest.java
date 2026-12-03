@@ -21,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * The recovery state machine, rule by rule, on a clock the test moves: when a recovery is asked
@@ -136,7 +137,9 @@ class RecoveryMachineTest {
         feed.clock.advance(Duration.ofHours(1));
         feed.alive(PRE);
         assertThat(feed.lastSnapshot(PRE).after())
-                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofDays(3).toMillis()));
+                .as("the window's start, and the edge's margin")
+                .isEqualTo(Instant.ofEpochMilli(
+                        feed.now() - Duration.ofDays(3).toMillis() + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis()));
     }
 
     @Test
@@ -157,7 +160,7 @@ class RecoveryMachineTest {
                             + " of producer 1: the gap began at "
                             + Instant.ofEpochMilli(from) + ", before the producer's stateful recovery window of 4320"
                             + " minutes; asking from " + asked
-                            + ", so PT59M of what the producer sent cannot be recovered");
+                            + ", so PT1H of what the producer sent cannot be recovered");
         }
     }
 
@@ -393,6 +396,26 @@ class RecoveryMachineTest {
     }
 
     /**
+     * The actor tells the machine the earliest alive of every slot, not only of the first: once an alive of the
+     * producer was handled, what one more shows of the producer's clock lowers no checkpoint.
+     */
+    @Test
+    void anEarlierAliveOfASlotToldAfterTheFirstAliveLowersNoCheckpoint() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.live(1, PRE, Duration.ZERO);
+        long taken = feed.now();
+        assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
+
+        long earlier = taken - Duration.ofSeconds(10).toMillis();
+        feed.machine.clockSeen(PRE, earlier, earlier, feed.feedClock.stamp());
+
+        assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
+    }
+
+    /**
      * A producer's clock steadily ahead of the SDK's by more than its stateful window, 90 minutes
      * against 60: the session takes live messages after the first recovery, then loses its queue.
      * The recovery after the loss asks from the window's start, all there is to ask for, with the
@@ -425,15 +448,17 @@ class RecoveryMachineTest {
             feed.machine.alive(PRE, ahead, ahead, feed.feedClock.stamp(), true);
             assertThat(feed.snapshots(PRE)).as("a recovery after the loss").hasSize(before + 1);
             var recovery = feed.lastSnapshot(PRE);
-            var windowStart = Instant.ofEpochMilli(
-                    feed.now() + lead - Duration.ofMinutes(60).toMillis());
+            var windowStart = Instant.ofEpochMilli(feed.now()
+                    + lead
+                    - Duration.ofMinutes(60).toMillis()
+                    + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis());
             assertThat(recovery.after()).as("the recovery's start").isEqualTo(windowStart);
             assertThat(log.lines())
                     .contains("WARN Recovery " + recovery.requestId() + " of producer 1: the gap began at "
                             + Instant.ofEpochMilli(checkpoint)
                             + ", before the producer's stateful recovery window of 60"
                             + " minutes; asking from " + windowStart
-                            + ", so PT30M of what the producer sent cannot be recovered");
+                            + ", so PT31M of what the producer sent cannot be recovered");
         }
         feed.complete(feed.lastSnapshot(PRE), 1);
         assertThat(feed.machine.checkpoint(1, PRE))
@@ -597,8 +622,10 @@ class RecoveryMachineTest {
             feed.machine.alive(PRE, feed.now() - offset, Stamp.of(feed.now()), true);
             assertThat(feed.lastSnapshot(PRE).after())
                     .as("with an offset of " + offset + " ms")
-                    .isEqualTo(Instant.ofEpochMilli(
-                            feed.now() - offset - Duration.ofDays(3).toMillis()));
+                    .isEqualTo(Instant.ofEpochMilli(feed.now()
+                            - offset
+                            - Duration.ofDays(3).toMillis()
+                            + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis()));
         }
     }
 
@@ -1634,7 +1661,8 @@ class RecoveryMachineTest {
         feed.alive(PRE);
         assertThat(feed.lastSnapshot(PRE).after())
                 .as("the request is clamped")
-                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofDays(3).toMillis()));
+                .isEqualTo(Instant.ofEpochMilli(
+                        feed.now() - Duration.ofDays(3).toMillis() + RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis()));
         assertThat(feed.timestampForRecovery(PRE)).as("the resume point is not").isEqualTo(Instant.ofEpochMilli(from));
         assertThatThrownBy(() -> feed.producers.setProducerRecoveryFromTimestamp(PRE, from))
                 .as("passed back, it is refused, as in 0.0.x")
@@ -3263,6 +3291,40 @@ class RecoveryMachineTest {
                 .isEqualTo(Instant.ofEpochMilli(lastSubscribedAlive));
     }
 
+    /**
+     * As above, with the awaited session's discard told ten seconds after the clamped recovery was asked for: the
+     * recovery that asks again asks from where the discarded one asked, still inside the window, not from the edge
+     * as it is ten seconds later, and the client still resumes from the start of the producer's gap.
+     */
+    @Test
+    @Timeout(60)
+    void anAwaitedSessionsDiscardOfARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var window = new Harness(Harness.settings(), false, 60);
+        window.open(1, MessageInterest.ALL);
+        window.start();
+        window.bothUp(1);
+        long lastSubscribedAlive = window.now();
+        window.advance(Duration.ofSeconds(10));
+        window.live(1, LIVE, Duration.ZERO);
+        window.advance(Duration.ofMinutes(70));
+        window.alive(LIVE);
+        Outbox.Call.Snapshot first = window.lastSnapshot(LIVE);
+        window.accept(first);
+        window.advance(Duration.ofSeconds(10));
+        window.alive(LIVE);
+
+        window.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        window.machine.snapshotComplete(1, LIVE, first.requestId());
+
+        assertThat(window.snapshots(LIVE)).as("asked again").hasSize(3);
+        assertThat(window.lastSnapshot(LIVE).after())
+                .as("from where the discarded one asked, not from the edge ten seconds on")
+                .isEqualTo(first.after());
+        assertThat(window.timestampForRecovery(LIVE))
+                .as("the client resumes from the producer's gap's start")
+                .isEqualTo(Instant.ofEpochMilli(lastSubscribedAlive));
+    }
+
     // ---- sessions of split priority: only the high priority one takes snapshot completes
 
     /** A high priority session 1 and a low priority session 2, started; the first recovery goes from a fixed time. */
@@ -3347,6 +3409,213 @@ class RecoveryMachineTest {
         assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(early.after());
     }
 
+    /**
+     * Live's first recovery completed on the high priority marker, and eight more after it, while the low priority
+     * session is still behind the first one's payload: the machine remembers the last eight only.
+     */
+    private Outbox.Call.Snapshot liveRecoveredNineTimesWhileTheLowPrioritySessionIsBehindTheFirst(Harness split) {
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        for (int more = 0; more < 8; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        assertThat(split.snapshots(LIVE)).hasSize(9);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        return first;
+    }
+
+    @Test
+    void aLowPrioritySessionsDiscardOfACompletedRecoveryTheMachineNoLongerRemembersStillAsksForIt() {
+        var split = splitFeed();
+        Outbox.Call.Snapshot first = liveRecoveredNineTimesWhileTheLowPrioritySessionIsBehindTheFirst(split);
+
+        // the producer is disabled as session 2's dispatcher reaches the first one's payload
+        split.producers.setProducerState(LIVE, false);
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        split.producers.setProducerState(LIVE, true);
+        split.alive(LIVE);
+
+        assertThat(split.snapshots(LIVE)).as("it is asked for again").hasSize(10);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("from where the first began")
+                .isEqualTo(first.after());
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+
+        // told again while the retry is in flight, and once it completed
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        split.complete(again, 1);
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        assertThat(split.snapshots(LIVE)).as("the retry covers it").hasSize(10);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    /**
+     * The low priority session discards the payload of live's first recovery while the machine remembers it, and
+     * the retry completes; eight more recoveries complete after it, and the machine forgets the first, while the
+     * session is still behind its payload. The session's dispatcher, which has forgotten it too, tells the discard
+     * again: it was told already, and asks for nothing more.
+     */
+    @Test
+    @Timeout(60)
+    void aDiscardToldWhileTheMachineRememberedTheRecoveryAsksForNothingWhenToldAgainOnceItIsForgotten() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+        assertThat(split.snapshots(LIVE)).as("asked for again").hasSize(2);
+        split.complete(split.lastSnapshot(LIVE), 1);
+        for (int more = 0; more < 8; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        assertThat(split.snapshots(LIVE)).hasSize(10);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+
+        assertThat(split.snapshots(LIVE)).as("nothing more asked for").hasSize(10);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    /**
+     * The low priority session discards the payload of nine completed recoveries of live the machine no longer
+     * remembers, each asked for again: the lane keeps the last eight among its forgotten discards. The ninth told
+     * again asks for nothing more; the first, which left them, asks for another recovery.
+     */
+    @Test
+    @Timeout(60)
+    void aLaneKeepsItsLastEightForgottenDiscardsAndTheFirstToldAgainAfterThemAsksAgain() {
+        var split = splitFeed();
+        split.bothUp(1);
+        var completed = new ArrayList<Outbox.Call.Snapshot>();
+        completed.add(split.lastSnapshot(LIVE));
+        for (int more = 0; more < 16; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+            completed.add(split.lastSnapshot(LIVE));
+        }
+        // the machine remembers the last eight: the first nine are forgotten
+        for (int i = 0; i < 9; i++) {
+            int asked = split.snapshots(LIVE).size();
+            split.machine.recoveryDiscarded(2, LIVE, completed.get(i).requestId());
+            assertThat(split.snapshots(LIVE))
+                    .as("discard %s asked for again", i + 1)
+                    .hasSize(asked + 1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        int asked = split.snapshots(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, completed.get(8).requestId());
+        assertThat(split.snapshots(LIVE)).as("the ninth told again").hasSize(asked);
+        split.machine.recoveryDiscarded(2, LIVE, completed.get(0).requestId());
+        assertThat(split.snapshots(LIVE))
+                .as("the first told again, no longer among the last eight")
+                .hasSize(asked + 1);
+    }
+
+    /**
+     * The low priority session's queue is lost while the machine remembers live's first recovery, whose payload it may
+     * still hold: its gap goes back to where the first began, and the recovery that asks again completes. Eight more
+     * complete after it, and the machine forgets the first. The session's dispatcher then tells its discard of the
+     * first, which it made as the queue went: the lane counts the loss as that discard, and nothing more is asked for.
+     */
+    @Test
+    @Timeout(60)
+    void aQueueLostBackToARememberedRecoveryCountsAsItsDiscardOnceTheRecoveryIsForgotten() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+        assertThat(again.requestId()).as("asked for again after the loss").isNotEqualTo(first.requestId());
+        split.complete(again, 1);
+        for (int more = 0; more < 8; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        int asked = split.snapshots(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+
+        assertThat(split.snapshots(LIVE)).as("nothing more asked for").hasSize(asked);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    @Test
+    void aDiscardOfARequestTheMachineNoLongerRemembersAsksForNothingOnceTheLaneHasPassedWhatTheRecoveriesSent() {
+        var split = splitFeed();
+        Outbox.Call.Snapshot first = liveRecoveredNineTimesWhileTheLowPrioritySessionIsBehindTheFirst(split);
+        // session 2 takes alives sent after the last recovery completed: its queue holds none of them
+        split.runWithAlives(Duration.ofSeconds(30));
+
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+
+        assertThat(split.snapshots(LIVE)).hasSize(9);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    /**
+     * The low priority session is still behind the payload of live's first recovery, which completed on the high
+     * priority marker, and discards that of a later recovery that the API refused, which the machine still
+     * remembers: its gaps are still open, so the discard asks for nothing of its own. The retry after the backoff
+     * asks from where the refused one began, not from where the first began.
+     */
+    @Test
+    @Timeout(60)
+    void aLowPrioritySessionsDiscardOfARememberedRecoveryThatEndedWithoutCompletingAsksForNothingMore() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        Outbox.Call.Snapshot refused = split.lastSnapshot(LIVE);
+        assertThat(refused.after()).as("the refused one asks from later").isAfter(requireNonNull(first.after()));
+        split.refuse(refused);
+        int changes = split.statuses(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, refused.requestId());
+        assertThat(split.snapshots(LIVE)).as("nothing asked for").hasSize(2);
+        assertThat(split.statuses(LIVE)).as("no status change").hasSize(changes);
+
+        split.advance(Duration.ofSeconds(6));
+        assertThat(split.snapshots(LIVE)).as("the retry after the backoff").hasSize(3);
+        assertThat(split.lastSnapshot(LIVE).after())
+                .as("from where the refused one began")
+                .isEqualTo(refused.after());
+    }
+
+    /**
+     * The low priority session is still behind the payload of live's first recovery, which completed on the high
+     * priority marker, and discards that of an event recovery the API refused, which the machine still remembers:
+     * nothing is asked for, no gap opens and the producer stays up.
+     */
+    @Test
+    @Timeout(60)
+    void aLowPrioritySessionsDiscardOfARememberedEventRecoveryAsksForNothing() {
+        var split = splitFeed();
+        split.bothUp(1);
+        CompletableFuture<@Nullable Long> reply = split.recoverEvent(LIVE);
+        Outbox.Call event = split.calls.getLast();
+        split.refuse(event);
+        assertThat(reply).as("the caller hears the refusal").isCompletedWithValue(null);
+        int changes = split.statuses(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, event.requestId());
+
+        assertThat(split.snapshots(LIVE)).as("nothing asked for").hasSize(1);
+        assertThat(split.statuses(LIVE)).as("no status change").hasSize(changes);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        split.advance(Duration.ofSeconds(6));
+        assertThat(split.snapshots(LIVE)).as("nor later").hasSize(1);
+    }
+
     @Test
     void aHighPrioritySessionsDiscardTakesItOutAndTheLowPriorityLaneClosesItsGapAsUsual() {
         var split = splitFeed();
@@ -3395,6 +3664,50 @@ class RecoveryMachineTest {
         split.alive(LIVE);
         assertThat(downAtRequest).as("down when its recovery goes out").containsExactly(true);
         assertThat(causeAtRequest).containsExactly(StatusCause.RECOVERY_DISCARDED);
+    }
+
+    @Test
+    void aProducerEnabledAfterALowPrioritySessionDiscardedItsRecoveryIsDownForItAtTheTickWhileItsRequestIsHeldBack() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        split.producers.setProducerState(LIVE, false);
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        // session 1's channel goes: no recovery of live can go out until it is back
+        split.machine.channelLost(1);
+        split.producers.setProducerState(LIVE, true);
+
+        split.machine.tick();
+
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        assertThat(split.snapshots(LIVE)).as("held back").hasSize(1);
+    }
+
+    @Test
+    void aProducerDownForAProcessingDelayIsDownForARecoveryALowPrioritySessionDiscardedUntilItsRetryCompletes() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
+        // session 1 takes live's messages a minute late: down for the delay
+        for (int second = 1; second <= 5; second++) {
+            split.clock.advance(Duration.ofSeconds(1));
+            split.live(1, LIVE, Duration.ofMinutes(1));
+            split.machine.tick();
+        }
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+
+        split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+        assertThat(again.requestId()).isNotEqualTo(recovered.requestId());
+
+        // on time again: the delay is over, the discarded recovery is not
+        split.live(1, LIVE, Duration.ZERO);
+        split.advance(Duration.ofSeconds(1));
+        assertThat(split.producers.isProducerDown(LIVE)).isTrue();
+        split.complete(again, 1);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
     }
 
     // ---- a lost queue of a session that takes no snapshot completes goes back to where a recovery began
@@ -3746,7 +4059,7 @@ class RecoveryMachineTest {
     }
 
     @Test
-    void aMergedRecordHoldsUntilTheMarkOfTheLatestCompletion() {
+    void aMergedRecordHoldsUntilTheLaterMark() {
         Harness split = splitFeedRecoveringLivesOwnGap();
         Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
         split.machine.snapshotComplete(1, LIVE, first.requestId());
@@ -3764,6 +4077,57 @@ class RecoveryMachineTest {
         split.machine.channelReopened(2);
 
         assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+    }
+
+    /**
+     * A completion no snapshot complete marked holds for the snapshot complete timeout as well, so a recovery that
+     * completes after it on a marker can have the earlier mark: the merged record holds until the later of the two,
+     * not until the mark of the latest completion.
+     */
+    @Test
+    void aMergedRecordHoldsUntilTheLaterMarkWhenTheLatestCompletionHasTheEarlierOne() {
+        var split = splitFeed();
+        split.alive(LIVE);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.accept(first);
+        // session 1 discards it with the producer disabled: it completes with no snapshot complete seen
+        split.producers.setProducerState(LIVE, false);
+        split.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        assertThat(split.machine.inFlightRecovery(LIVE)).isZero();
+        split.producers.setProducerState(LIVE, true);
+        split.alive(LIVE);
+        Outbox.Call.Snapshot second = split.lastSnapshot(LIVE);
+        assertThat(second.requestId()).isNotEqualTo(first.requestId());
+        // a minute later, on session 1's marker: the margin from then, before the first's mark
+        split.runWithAlives(Duration.ofMinutes(1));
+        split.complete(second, 1);
+        // session 2 takes alives past the second's mark, not past the first's
+        split.runWithAlives(Duration.ofSeconds(30));
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(first.after());
+    }
+
+    @Test
+    void aLowPrioritySessionThatLosesItsQueueTwiceBeforeTheHighPriorityMarkerAsksOnceFromTheRecoverysStart() {
+        Harness split = splitFeedRecoveringLivesOwnGap();
+        Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
+        int asked = split.snapshots(LIVE).size();
+        for (int loss = 0; loss < 2; loss++) {
+            split.machine.channelLost(2);
+            split.machine.channelReopened(2);
+        }
+        assertThat(split.machine.inFlightRecovery(LIVE)).isEqualTo(recovery.requestId());
+
+        split.machine.snapshotComplete(1, LIVE, recovery.requestId());
+
+        assertThat(split.snapshots(LIVE)).hasSize(asked + 1);
+        assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(recovery.after());
+        split.complete(split.lastSnapshot(LIVE), 1);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(split.snapshots(LIVE)).as("one repeat for both losses").hasSize(asked + 1);
     }
 
     /**
@@ -3813,6 +4177,36 @@ class RecoveryMachineTest {
                 .as("stamped past the margin, " + (split.now() - completedAt)
                         + " ms after the completion by the SDK's clock")
                 .isEqualTo(Instant.ofEpochMilli(split.now()));
+    }
+
+    /**
+     * The alive channel brings live's alive ten seconds late, and session 1 takes a live message, or an alive of its
+     * own queue, on time: that shows more of the producer's clock than the alive, and the mark of the recovery that
+     * completes on session 1's marker counts from it. Low priority session 2 then takes a message sent fifteen
+     * seconds after the completion, inside the margin from the session's sample, past it from the alive's.
+     */
+    @Test
+    void aSessionsOwnMessageOrAliveIsASampleOfTheProducersClockThatTheMarkCountsFrom() {
+        for (boolean alive : new boolean[] {false, true}) {
+            var split = splitFeed();
+            split.machine.alive(LIVE, split.now() - Duration.ofSeconds(10).toMillis(), split.feedClock.stamp(), true);
+            Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+            if (alive) {
+                split.sessionAlive(1, LIVE);
+            } else {
+                split.live(1, LIVE, Duration.ZERO);
+            }
+            split.complete(first, 1);
+            split.clock.advance(Duration.ofSeconds(16));
+            split.machine.processed(2, LIVE, split.now() - 1_000, split.feedClock.stamp(), 0);
+
+            split.machine.channelLost(2);
+            split.machine.channelReopened(2);
+
+            assertThat(split.lastSnapshot(LIVE).after())
+                    .as("session 1's " + (alive ? "alive" : "message") + " as the sample")
+                    .isEqualTo(first.after());
+        }
     }
 
     /**
@@ -4881,6 +5275,38 @@ class RecoveryMachineTest {
         assertThat(feed.counters.completed()).as("completions").isZero();
         assertThat(feed.producers.isProducerDown(LIVE)).as("never recovered").isTrue();
         assertThat(feed.statuses).as("status changes").hasSize(told);
+    }
+
+    @Test
+    void theApisAcceptanceAfterTheDiscardOfASessionThatClosedAtShutdownCountsTheRecoveryAsNotDelivered() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(LIVE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
+
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.closing();
+        feed.close(1);
+        feed.machine.recoveryDiscarded(1, LIVE, recovery.requestId());
+        // the API's answer comes after the discard: no session is left to wait for
+        feed.accept(recovery);
+
+        assertThat(feed.counters.completed()).as("completions").isZero();
+        assertThat(feed.counters.abandoned()).isEqualTo(1);
+    }
+
+    @Test
+    void aDiscardAtShutdownOfARequestNeitherInFlightNorAmongTheCompletedOnesLeavesThePointAsItIs() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        Instant before = feed.timestampForRecovery(LIVE);
+        assertThat(before).isNotNull();
+
+        feed.machine.closing();
+        feed.machine.recoveryDiscarded(1, LIVE, feed.lastSnapshot(LIVE).requestId() + 1_000);
+
+        assertThat(feed.timestampForRecovery(LIVE)).isEqualTo(before);
     }
 
     // ---- event recoveries

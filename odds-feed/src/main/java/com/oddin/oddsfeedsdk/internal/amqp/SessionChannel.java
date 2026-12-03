@@ -42,7 +42,8 @@ final class SessionChannel implements SessionTransport {
 
         /**
          * A handler, called on the consumer thread; what it throws is counted, not thrown on, since
-         * the client would close the channel as if the SDK had, and no reopen would follow.
+         * the client would close the channel as if the SDK had, and no reopen would follow. One that
+         * reads something at each receipt ({@link AtReceipt}) reads it with the receipt's clock readings.
          */
         record Handled(Consumer<RawDelivery> handler) implements Sink {}
     }
@@ -93,6 +94,8 @@ final class SessionChannel implements SessionTransport {
     volatile Runnable beforeTellingLost = () -> {};
     /** A test's hook: the decode of a gzip body, which a test has fail the way a JVM can. */
     volatile GzipDecoder gzipDecoder = GzipBodies::decode;
+    /** A test's hook: runs on the consumer thread once a delivery's receipt is read, before its body is. */
+    volatile Runnable afterReceipt = () -> {};
 
     /**
      * @param connection the transport's connection now, null while it has none
@@ -471,6 +474,16 @@ final class SessionChannel implements SessionTransport {
             // both readings here, on the consumer thread: the delivery is handled later
             var receivedAt = clock.wall().instant();
             long receivedMono = clock.monoMillis();
+            // what a handler reads of its own as of the receipt too, not of the decompression after it
+            long atReceipt = 0;
+            if (sink instanceof Sink.Handled(AtReceipt reading)) {
+                try {
+                    atReceipt = reading.atReceipt();
+                } catch (RuntimeException e) {
+                    handlerFailures.incrementAndGet();
+                }
+            }
+            afterReceipt.run();
             var read = read(body, properties.getContentEncoding());
             var delivery = new RawDelivery(
                     read.body(),
@@ -503,7 +516,11 @@ final class SessionChannel implements SessionTransport {
                 }
                 case Sink.Handled(var handler) -> {
                     try {
-                        handler.accept(delivery);
+                        if (handler instanceof AtReceipt reading) {
+                            reading.accept(delivery, atReceipt);
+                        } else {
+                            handler.accept(delivery);
+                        }
                     } catch (RuntimeException e) {
                         handlerFailures.incrementAndGet();
                     }

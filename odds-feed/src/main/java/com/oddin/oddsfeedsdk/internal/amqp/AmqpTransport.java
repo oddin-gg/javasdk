@@ -259,9 +259,9 @@ public final class AmqpTransport implements AutoCloseable {
             if (closed) {
                 // close() waits for the lock; the transport it closes is not told up
                 closeEverything();
+                String token = settings.accessToken();
                 throw new InitException(
-                        "Failed to open the feed: the feed was closed as it opened",
-                        new IOException("closed while opening"));
+                        closedAsItOpened(token), new IOException(Failure.clean("closed while opening", token)));
             }
             // up before opened: a loss the listener then ignores is found below, and told after up
             events.up();
@@ -283,14 +283,23 @@ public final class AmqpTransport implements AutoCloseable {
         var closedMeanwhile = closed;
         closed = true;
         closeEverything();
+        String token = settings.accessToken();
         if (closedMeanwhile) {
-            return new InitException(
-                    "Failed to open the feed: the feed was closed as it opened",
-                    Failure.redacted(e, settings.accessToken()));
+            return new InitException(closedAsItOpened(token), Failure.redacted(e, token));
         }
         return new InitException(
-                "Failed to open the feed: the broker " + settings.host() + ":" + settings.port() + " " + reason(e),
-                Failure.redacted(e, settings.accessToken()));
+                Failure.clean(
+                        "Failed to open the feed: the broker " + settings.host() + ":" + settings.port() + " "
+                                + reason(e),
+                        token,
+                        "Failed to open the feed: " + Failure.describe(e, token)),
+                Failure.redacted(e, token));
+    }
+
+    /** What an open that a close came during fails with: in fewer words when the token is a word of it. */
+    private static String closedAsItOpened(String token) {
+        return Failure.clean(
+                "Failed to open the feed: the feed was closed as it opened", token, "Failed to open the feed");
     }
 
     /**
@@ -562,10 +571,14 @@ public final class AmqpTransport implements AutoCloseable {
                 String observed = refusalsSoFar();
                 tellUnlessClosed(() -> {
                     failed = true;
+                    String token = settings.accessToken();
                     events.fatal(
-                            "the broker refused the login " + observed + ": "
-                                    + Failure.describe(refused, settings.accessToken()),
-                            Failure.redacted(refused, settings.accessToken()));
+                            Failure.clean(
+                                    "the broker refused the login " + observed + ": "
+                                            + Failure.describe(refused, token),
+                                    token,
+                                    "the broker refused the login " + observed),
+                            Failure.redacted(refused, token));
                 });
                 return;
             }

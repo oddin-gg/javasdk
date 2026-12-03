@@ -6,6 +6,7 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
+import com.oddin.oddsfeedsdk.internal.producer.ProducerHooks;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import java.time.Duration;
 import java.time.Instant;
@@ -16,6 +17,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * The stale-message safety net: when it acts, what it asks for first, when it is off or paused,
@@ -963,6 +965,265 @@ class SafetyNetTest {
         assertThat(feed.events).containsExactly("session 1 lagging", "session 1 caught up");
     }
 
+    /**
+     * A one minute window, so a margin of half a minute and an edge of a quarter, and producers on time; messages
+     * stale by more than ten seconds count. Session 1's backlog starts twenty seconds back when the net acts, where
+     * the producers' first recoveries left its checkpoints, inside the window and its margin. But the recoveries after
+     * the reset ask from the window's start and the edge, past where the backlog starts: the reset would drop what
+     * they skip, so the net does not reset, and the session lags.
+     */
+    @Test
+    @Timeout(60)
+    void aBacklogBetweenTheWindowsStartAndTheEdgesMarginIsNotReset() {
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 1);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long backlog = feed.now();
+        quiet(feed, 9);
+        int before = feed.calls.size();
+        long seconds = stale(
+                feed,
+                1,
+                Duration.ofSeconds(20),
+                Duration.ofMinutes(1),
+                () -> feed.calls.size() > before || feed.machine.lagging(1));
+        assertThat(feed.calls).as("nothing is asked for").hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.lagging(1)).isTrue();
+        assertThat(seconds)
+                .as("seconds to the net's decision: the stale window and one")
+                .isEqualTo(11);
+        assertThat(feed.now() - backlog).as("how old the backlog is").isEqualTo(20_000);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("prematch's backlog's start")
+                .isEqualTo(backlog);
+        assertThat(feed.machine.checkpoint(1, LIVE)).as("live's").isEqualTo(backlog);
+    }
+
+    /**
+     * As above, with an alive of prematch stamped at the end of time among those of the minute, twenty seconds old
+     * when the net acts, and live's checkpoint inside the window and both margins. Prematch's clock read forward by
+     * that alive's offset is later than a long can say: the net reads it as late as can be, and does not reset, where
+     * the overflowing sum would put the window's start before the epoch and let the reset through.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveStampedAtTheEndOfTimeLetsTheNetResetNoBacklogBeyondTheWindow() {
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 1);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long backlog = feed.now();
+        feed.machine.offsetSeen(PRE, Long.MAX_VALUE, feed.feedClock.stamp());
+        quiet(feed, 9);
+        feed.live(1, LIVE, Duration.ZERO);
+        int before = feed.calls.size();
+        long seconds = stale(
+                feed,
+                1,
+                Duration.ofSeconds(20),
+                Duration.ofMinutes(1),
+                () -> feed.calls.size() > before || feed.machine.lagging(1));
+        assertThat(feed.calls).as("nothing is asked for").hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.lagging(1)).isTrue();
+        assertThat(seconds)
+                .as("seconds to the net's decision: the stale window and one")
+                .isEqualTo(11);
+        assertThat(feed.now() - backlog).as("how old the backlog is").isEqualTo(20_000);
+        assertThat(feed.now() - feed.machine.checkpoint(1, LIVE))
+                .as("how old live's checkpoint is, inside the window and both margins")
+                .isEqualTo(11_000);
+    }
+
+    /**
+     * A three minute window, so a margin of a minute and a half and an edge of three quarters of a minute, and
+     * producers on time; messages stale by more than ten seconds count. Prematch's messages are stale and the net
+     * acts for them; prematch's checkpoint, twenty seconds back, is inside the window and both margins. Live's backlog
+     * in session 1 starts 59.9 seconds back, inside the window and its margin, but before the window's start and the
+     * edge, where the recoveries after the reset ask live from. The net does not reset, and the session lags.
+     */
+    @Test
+    @Timeout(60)
+    void aSiblingsBacklogBetweenTheWindowsStartAndTheEdgesMarginIsNotReset() {
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 3);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, LIVE, Duration.ZERO);
+        long backlog = feed.now();
+        quiet(feed, 48);
+        feed.clock.advance(Duration.ofMillis(900));
+        int before = feed.calls.size();
+        long seconds = stale(
+                feed,
+                1,
+                Duration.ofSeconds(20),
+                Duration.ofMinutes(1),
+                () -> feed.calls.size() > before || feed.machine.lagging(1));
+        assertThat(feed.calls).as("nothing is asked for").hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.lagging(1)).isTrue();
+        assertThat(seconds)
+                .as("seconds to the net's decision: the stale window and one")
+                .isEqualTo(11);
+        assertThat(feed.now() - backlog).as("how old live's backlog is").isEqualTo(59_900);
+        assertThat(feed.machine.checkpoint(1, LIVE))
+                .as("live's backlog's start")
+                .isEqualTo(backlog);
+        assertThat(feed.now() - feed.machine.checkpoint(1, PRE))
+                .as("how old prematch's checkpoint is, inside the window and both margins")
+                .isEqualTo(20_000);
+    }
+
+    /**
+     * A five minute window, so a margin of two and a half minutes and the edge's minute, and producers on time;
+     * messages stale by more than ten seconds count. Session 1 has taken nothing of prematch for four and a half
+     * minutes when the net acts, and an alive of prematch four minutes late in transit is among those of the
+     * minute. By the earliest clock of the minute, four minutes early, the checkpoint is inside the window and both
+     * margins; by the last alive's it is not. The recovery after the reset may be asked once the late alive no longer
+     * counts, from four minutes later than that early clock says: the net does not reset, and the session lags.
+     */
+    @Test
+    @Timeout(60)
+    void aLateAliveAmongThoseOfTheMinuteLetsTheNetResetNoSessionTheLastAliveShowsBeyondTheWindow() {
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 5);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long checkpoint = feed.machine.checkpoint(1, PRE);
+        quiet(feed, 259);
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.machine.offsetSeen(PRE, feed.now() - Duration.ofMinutes(4).toMillis(), feed.feedClock.stamp());
+        int before = feed.calls.size();
+        long seconds = stale(
+                feed,
+                1,
+                Duration.ofMinutes(5),
+                Duration.ofMinutes(1),
+                () -> feed.calls.size() > before || feed.machine.lagging(1));
+        assertThat(feed.calls).as("nothing is asked for").hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.lagging(1)).isTrue();
+        assertThat(seconds)
+                .as("seconds to the net's decision: the stale window and one")
+                .isEqualTo(11);
+        assertThat(feed.machine.checkpoint(1, PRE)).as("prematch's checkpoint").isEqualTo(checkpoint);
+        assertThat(feed.now() - checkpoint).as("how old it is").isEqualTo(270_000);
+    }
+
+    /**
+     * As above, at the acceptance of the recoveries the net asked for: when the net acts, prematch's checkpoint,
+     * seventy-one seconds back, is inside the window and both margins by every clock. Twenty-five seconds later,
+     * when the recoveries are accepted, it is not by the last alive's clock, but an alive of prematch four minutes
+     * late in transit has come since, and by the earliest clock of the minute it is. The reset is not made.
+     */
+    @Test
+    @Timeout(60)
+    void aLateAliveAmongThoseOfTheMinuteLetsTheNetMakeNoResetTheLastAliveShowsBeyondTheWindowAtTheAcceptance() {
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 5);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long checkpoint = feed.machine.checkpoint(1, PRE);
+        quiet(feed, 60);
+        feed.live(1, LIVE, Duration.ZERO);
+        int before = feed.calls.size();
+        long seconds = stale(
+                feed,
+                1,
+                Duration.ofMinutes(5),
+                Duration.ofMinutes(1),
+                () -> feed.calls.size() > before || feed.machine.lagging(1));
+        assertThat(seconds)
+                .as("seconds to the net's decision: the stale window and one")
+                .isEqualTo(11);
+        assertThat(feed.calls).as("both asked for").hasSize(before + 2);
+        assertThat(feed.now() - checkpoint)
+                .as("how old prematch's checkpoint is then")
+                .isEqualTo(71_000);
+        Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+
+        quiet(feed, 25);
+        feed.machine.offsetSeen(PRE, feed.now() - Duration.ofMinutes(4).toMillis(), feed.feedClock.stamp());
+        feed.accept(pre);
+        feed.accept(live);
+
+        assertThat(feed.resets).as("no reset").isEmpty();
+        assertThat(feed.failureReasons).as("the check that cancelled it").containsExactly("beyond the recovery window");
+        assertThat(feed.machine.checkpoint(1, PRE)).as("prematch's checkpoint").isEqualTo(checkpoint);
+        assertThat(feed.now() - checkpoint)
+                .as("how old it is at the acceptance")
+                .isEqualTo(96_000);
+    }
+
+    /**
+     * A three minute window, so a margin of a minute and a half and an edge of three quarters of a minute; messages
+     * stale by more than ten seconds count. Prematch's alives are on time, but for the last, which was forty seconds
+     * in transit. Session 1 has taken nothing of prematch for seventy-five seconds when the net acts: by the last
+     * alive's clock, forty seconds early, the checkpoint is inside the window and both margins; by the latest clock
+     * of the minute, the producer's own, it is not. The recovery after the reset may be asked once that alive no
+     * longer counts: the net does not reset, and the session lags.
+     */
+    @Test
+    @Timeout(60)
+    void aLastAliveLateInTransitLetsTheNetResetNoSessionTheLatestClockOfTheMinuteShowsBeyondTheWindow() {
+        Harness feed = new Harness(staleAfter(Duration.ofSeconds(10)), false, 3);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long checkpoint = feed.machine.checkpoint(1, PRE);
+        quiet(feed, 64);
+        feed.live(1, LIVE, Duration.ZERO);
+        int before = feed.calls.size();
+        long seconds = -1;
+        for (long second = 1; second <= 60 && seconds < 0; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            long now = feed.now();
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                feed.machine.alive(PRE, now - 40_000, Stamp.of(now), true);
+                feed.machine.alive(LIVE, now, Stamp.of(now), true);
+            }
+            feed.machine.processed(1, PRE, now - Duration.ofMinutes(5).toMillis(), Stamp.of(now), 0);
+            feed.machine.tick();
+            if (feed.calls.size() > before || feed.machine.lagging(1)) {
+                seconds = second;
+            }
+        }
+        assertThat(feed.calls).as("nothing is asked for").hasSize(before);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.lagging(1)).isTrue();
+        assertThat(seconds)
+                .as("seconds to the net's decision: the stale window and one")
+                .isEqualTo(11);
+        assertThat(feed.machine.checkpoint(1, PRE)).as("prematch's checkpoint").isEqualTo(checkpoint);
+        assertThat(feed.now() - checkpoint).as("how old it is").isEqualTo(75_000);
+    }
+
+    /** The design's numbers, with live messages stale once they are older than {@code limit} for that long. */
+    private static RecoverySettings staleAfter(Duration limit) {
+        RecoverySettings settings = Harness.settings();
+        return new RecoverySettings(
+                settings.maxInactivity(),
+                settings.maxRecoveryTime(),
+                settings.snapshotCompleteTimeout(),
+                settings.initialSnapshotInterval(),
+                settings.nodeId(),
+                settings.reissues(),
+                settings.firstReissueBackoff(),
+                settings.cooldown(),
+                settings.aliveInterval(),
+                limit,
+                limit,
+                settings.resets(),
+                settings.firstResetBackoff(),
+                settings.eventRecoveries(),
+                settings.tick());
+    }
+
     @Test
     void aProducerTheNetCannotAskForNowKeepsTheSessionWaitingEvenWhenItsCheckpointLiesBeforeItsWindow() {
         Harness feed = new Harness(Harness.settings(), false, 1);
@@ -984,7 +1245,9 @@ class SafetyNetTest {
 
     @Test
     void aCheckpointOfTheOtherProducerThatFellOutOfItsWindowWhileTheRecoveriesWereAcceptedCancelsTheReset() {
-        Harness feed = new Harness(Harness.settings(), false, 4);
+        // a five minute window, a margin of two and a half and the edge's minute: live's checkpoint, a minute back,
+        // is inside them when the net asks
+        Harness feed = new Harness(Harness.settings(), false, 5);
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -1017,8 +1280,9 @@ class SafetyNetTest {
 
     @Test
     void aSessionWhoseCheckpointIsInsideTheRecoveryWindowIsResetAsBefore() {
-        // a four minute window, a margin of two: the checkpoint, a minute back, is inside both
-        Harness feed = new Harness(Harness.settings(), false, 4);
+        // a five minute window, a margin of two and a half and the edge's minute: the checkpoint, a minute back, is
+        // inside them
+        Harness feed = new Harness(Harness.settings(), false, 5);
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -1032,8 +1296,9 @@ class SafetyNetTest {
 
     @Test
     void aCheckpointThatFellOutOfTheRecoveryWindowWhileTheRecoveriesWereAcceptedCancelsTheReset() {
-        // a four minute window, a margin of two: the checkpoint, a minute back, is clear of both when the net asks
-        Harness feed = new Harness(Harness.settings(), false, 4);
+        // a five minute window, a margin of two and a half and the edge's minute: the checkpoint, a minute back, is
+        // clear of them when the net asks
+        Harness feed = new Harness(Harness.settings(), false, 5);
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -1528,6 +1793,43 @@ class SafetyNetTest {
         assertThat(stale(feed, 1, OLD, Duration.ofMinutes(3), () -> feed.calls.size() > after))
                 .as("seconds to the net's next request: the window again, no ten minutes' backoff")
                 .isEqualTo(61);
+    }
+
+    /**
+     * A low priority session, which no recovery waits for, lags, and loses its channel while the net's reset waits
+     * for its recoveries: the reset is not made, and what the net's recoveries sent into the queue that went is
+     * asked for again from where they began, once the high priority marker completed them.
+     */
+    @Test
+    void aLowPrioritySessionThatLosesItsChannelWhileItsResetWaitsAsksAgainFromWhereTheNetsRecoveriesBegan() {
+        Harness split = new Harness();
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        // session 2 takes alives sent after the first recoveries completed: it holds nothing of them
+        split.runWithAlives(Duration.ofSeconds(40));
+        int before = split.calls.size();
+        stale(split, 2, OLD, Duration.ofMinutes(5), () -> split.calls.size() > before);
+        Outbox.Call.Snapshot pre = split.lastSnapshot(PRE);
+        Outbox.Call.Snapshot live = split.lastSnapshot(LIVE);
+        split.accept(pre);
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        split.accept(live);
+        assertThat(split.resets).as("the loss cancelled the reset").isEmpty();
+        assertThat(split.machine.inFlightRecovery(PRE))
+                .as("no recovery waits for session 2")
+                .isEqualTo(pre.requestId());
+
+        split.machine.snapshotComplete(1, PRE, pre.requestId());
+        split.machine.snapshotComplete(1, LIVE, live.requestId());
+        assertThat(split.lastSnapshot(PRE).requestId()).isNotEqualTo(pre.requestId());
+        assertThat(split.lastSnapshot(PRE).after()).isEqualTo(pre.after());
+        assertThat(split.lastSnapshot(LIVE).requestId()).isNotEqualTo(live.requestId());
+        assertThat(split.lastSnapshot(LIVE).after()).isEqualTo(live.after());
+        assertThat(split.resets).isEmpty();
     }
 
     @Test
@@ -2948,8 +3250,9 @@ class SafetyNetTest {
 
     @Test
     void theMarginIsAtMostHalfTheWindow() {
-        // a three minute window: the margin is a minute and a half, not ten minutes; the checkpoint is a minute back
-        Harness feed = new Harness(Harness.settings(), false, 3);
+        // a six minute window: the margin is three minutes, not ten, and the edge's minute comes on top; the checkpoint
+        // is a minute back
+        Harness feed = new Harness(Harness.settings(), false, 6);
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -3437,6 +3740,53 @@ class SafetyNetTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
     }
 
+    /**
+     * Live's recovery completes while the client has it disabled, and an alive delivered then is handled, and the
+     * tick runs, while the client enables it again: once its new state is written and before the count of changes is
+     * raised. The tick reads live enabled in the epoch of the enabling, which the alive was not delivered in, and does
+     * not bring it up; the first alive delivered after the enabling does.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveDeliveredWhileDisabledAndHandledAsTheProducerIsEnabledBringsItNotUp() {
+        Harness feed = Harness.upWith(MessageInterest.ALL);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
+        feed.accept(live);
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.snapshotComplete(1, LIVE, live.requestId());
+        // delivered now, while live is disabled
+        long delivered = feed.producers.stateChanges();
+        long stamp = feed.now();
+        Stamp received = feed.feedClock.stamp();
+        int told = feed.statuses(LIVE).size();
+        boolean[] ran = {false};
+        ProducerHooks.afterStateWritten(feed.producers, () -> {
+            ran[0] = true;
+            feed.machine.alive(LIVE, stamp, stamp, received, true, feed.producers.enableEpochAt(LIVE, delivered));
+            feed.advance(Duration.ofSeconds(1));
+        });
+        try {
+            feed.producers.setProducerState(LIVE, true);
+        } finally {
+            ProducerHooks.afterStateWritten(feed.producers, () -> {});
+        }
+        assertThat(ran[0]).as("the hook ran").isTrue();
+        assertThat(feed.statuses(LIVE)).as("not told up").hasSize(told);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("down at the next tick too")
+                .isTrue();
+
+        feed.alive(LIVE);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("up after an alive delivered since the enabling")
+                .isFalse();
+        assertThat(feed.statuses(LIVE)).hasSize(told + 1);
+    }
+
     @Test
     void aRecoveryThatCompletesAfterAnUnsubscribedAliveAskedForItStillBringsTheProducerUp() {
         // as before: the recovery itself restores the subscription, so what its alive said no longer stands
@@ -3761,6 +4111,8 @@ class SafetyNetTest {
         Harness feed = liveDownForAResetWithNothingLeftToWaitFor();
         feed.machine.closing();
         feed.producers.setProducerState(LIVE, true);
+        // its first alive since it was enabled, which alone would let the tick bring it up
+        feed.alive(LIVE);
         feed.advance(Duration.ofSeconds(1));
         assertThat(feed.producers.isProducerDown(LIVE)).isTrue();
     }
