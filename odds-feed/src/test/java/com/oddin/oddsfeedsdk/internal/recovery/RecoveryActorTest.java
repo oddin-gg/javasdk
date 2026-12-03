@@ -21,6 +21,7 @@ import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.dispatch.AliveDispatcher;
 import com.oddin.oddsfeedsdk.internal.dispatch.ClockOffsets;
+import com.oddin.oddsfeedsdk.internal.producer.ProducerHooks;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
 import com.oddin.oddsfeedsdk.internal.rest.Cancellation;
 import com.oddin.oddsfeedsdk.internal.rest.RecoveryRequests;
@@ -1006,7 +1007,7 @@ class RecoveryActorTest {
     @Test
     void anAliveSlotKeepsTheNewestSixtyFourAlivesOfAFlood() {
         var first = new RecoveryActor.AliveSlot.Seen(1, 1, Stamp.of(1), true, 0);
-        var slot = new RecoveryActor.AliveSlot();
+        var slot = new RecoveryActor.AliveSlot(1);
         slot.add(first, true);
         for (long stamp = 2; stamp <= 70; stamp++) {
             slot.add(new RecoveryActor.AliveSlot.Seen(stamp, stamp, Stamp.of(stamp), true, 0), true);
@@ -1202,6 +1203,250 @@ class RecoveryActorTest {
                 .extracting(ProducerStatusChange::cause)
                 .as("the enable's cause, then the unsubscribed alive's")
                 .containsSubsequence(StatusCause.ENABLED_AGAIN, StatusCause.UNSUBSCRIBED);
+    }
+
+    /**
+     * While the actor is busy with a tick, the client disables and enables the producer, the recovery the producer
+     * accepted before completes, and then an unsubscribed alive comes, in a slot of its own. The enable's fact does
+     * not hand that slot over ahead of the completion queued before it: the completion is handled first, and the
+     * recovery of the disabled time follows it at once. Handed over ahead of it, the alive gave up the recovery the
+     * completion was for, and the next waited for another alive.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aChangeOfTheProducersStateHandsNoAliveOverAheadOfACompletionQueuedBeforeIt() throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        // the API's acceptance handled
+        awaitHandled(actor);
+
+        var holds = new AtomicBoolean(true);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Tick && holds.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try {
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the actor busy with a tick")
+                    .isTrue();
+            producers.setProducerState(PRE, false);
+            producers.setProducerState(PRE, true);
+            session.snapshotComplete(PRE, first.requestId());
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), false);
+        } finally {
+            release.countDown();
+        }
+
+        Request second = api.next();
+        assertThat(second.requestId())
+                .as("the recovery of the disabled time, after the completion")
+                .isNotEqualTo(first.requestId());
+    }
+
+    /**
+     * As above, with the unsubscribed alive starting the slot of an alive from before the disable again: the actor
+     * holds that slot's fact, taken before the client disables and enables the producer and the completion is queued.
+     * The slot started again is handed over in the place of the alive that started it, after the completion, not in
+     * the place of the fact the actor holds, nor at the enable's fact.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveThatStartsItsSlotAgainIsHandedOverAfterACompletionQueuedBeforeIt() throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        // the API's acceptance handled
+        awaitHandled(actor);
+
+        var holds = new AtomicBoolean(true);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try {
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), true);
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the slot's fact taken")
+                    .isTrue();
+            producers.setProducerState(PRE, false);
+            producers.setProducerState(PRE, true);
+            session.snapshotComplete(PRE, first.requestId());
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), false);
+        } finally {
+            release.countDown();
+        }
+
+        Request second = api.next();
+        assertThat(second.requestId())
+                .as("the recovery of the disabled time, after the completion")
+                .isNotEqualTo(first.requestId());
+    }
+
+    /**
+     * Enables {@code producer} on a thread of its own, held once the state is written until {@code release}, before
+     * the count of changes is raised and the change's fact posted; {@code written} is counted down there.
+     */
+    private Thread enableHeld(long producer, CountDownLatch written, CountDownLatch release) {
+        ProducerHooks.afterStateWritten(producers, () -> {
+            written.countDown();
+            try {
+                release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        return Thread.ofPlatform().start(() -> {
+            try {
+                producers.setProducerState(producer, true);
+            } finally {
+                ProducerHooks.afterStateWritten(producers, () -> {});
+            }
+        });
+    }
+
+    /**
+     * Prematch up after its first recovery, with its last subscribed alive at {@code lastSubscribed} and a message
+     * processed a tenth of a second later, then disabled: its published point is that message's. The message is
+     * stamped a minute ahead and marked at its receipt, so the session has passed what the recovery sent, and the
+     * point is not taken back to where the recovery began.
+     *
+     * @return the producer as the client reads it
+     */
+    private Producer disabledAfterAMessage(RecoveryActor actor, SessionFacts session, long lastSubscribed)
+            throws InterruptedException {
+        actor.alive(PRE, lastSubscribed, Stamp.of(lastSubscribed), true);
+        actor.alive(LIVE, lastSubscribed, Stamp.of(lastSubscribed), true);
+        for (Request first : List.of(api.next(), api.next())) {
+            session.snapshotComplete(producerOf(first), first.requestId());
+        }
+        awaitUp(PRE);
+        Producer held = requireNonNull(producers.getProducer(PRE));
+        long later = lastSubscribed + 100;
+        // a point is never published past the producer's now
+        awaitPast(later);
+        session.processed(PRE, later + Duration.ofMinutes(1).toMillis(), later, Stamp.of(later), 0);
+        awaitTimestampForRecovery(held, Instant.ofEpochMilli(later)::equals, "the message processed");
+        producers.setProducerState(PRE, false);
+        awaitIdle(actor);
+        assertThat(held.getTimestampForRecovery())
+                .as("while disabled, the message's")
+                .isEqualTo(Instant.ofEpochMilli(later));
+        return held;
+    }
+
+    /**
+     * An unsubscribed alive comes as the client enables the producer, after the enable is written and before its fact
+     * is posted, so the fact of its slot finds it waiting for the enable. The feed closes before the enable's fact is
+     * posted, which the closed actor then refuses: the closing actor, once it has handled every fact left, hands the
+     * slot over all the same, and the alive takes the resume point back to the last subscribed alive.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aSlotThatWaitsForAChangePostedAfterTheCloseIsHandedOverByTheClosingActor() throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long lastSubscribed = System.currentTimeMillis();
+        Producer held = disabledAfterAMessage(actor, session, lastSubscribed);
+
+        var written = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        Thread client = enableHeld(PRE, written, release);
+        try {
+            assertThat(written.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the enable written")
+                    .isTrue();
+            long now = System.currentTimeMillis();
+            // delivered once the enable's count is raised
+            actor.alive(PRE, now, now, Stamp.of(now), false, producers.stateChanges() + 1);
+            awaitIdle(actor);
+            assertThat(held.getTimestampForRecovery())
+                    .as("the slot waits for the enable")
+                    .isEqualTo(Instant.ofEpochMilli(lastSubscribed + 100));
+
+            actor.closing();
+            actor.close();
+        } finally {
+            release.countDown();
+            client.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+        }
+        assertThat(held.getTimestampForRecovery())
+                .as("the producer's gap from its last subscribed alive")
+                .isEqualTo(Instant.ofEpochMilli(lastSubscribed));
+    }
+
+    /**
+     * As above, with the enable's fact posted while the feed runs, and the machine failing on it part way: the slot
+     * that waits for it is handed over all the same, and the alive takes the resume point back to the last subscribed
+     * alive. Nothing else would hand it over: its own fact was taken, and a later alive joins it without one.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aSlotThatWaitsForAChangeIsHandedOverWhenTheMachineFailsOnTheChange() throws InterruptedException {
+        var clock = new FailingOnce();
+        RecoveryActor actor = actor(FeedClock.following(clock));
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long lastSubscribed = System.currentTimeMillis();
+        Producer held = disabledAfterAMessage(actor, session, lastSubscribed);
+
+        var written = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        Thread client = enableHeld(PRE, written, release);
+        try {
+            assertThat(written.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the enable written")
+                    .isTrue();
+            long now = System.currentTimeMillis();
+            // delivered once the enable's count is raised
+            actor.alive(PRE, now, now, Stamp.of(now), false, producers.stateChanges() + 1);
+            awaitIdle(actor);
+            actor.beforeHandle = fact -> {
+                if (fact instanceof RecoveryActor.Fact.StateChanged changed && changed.enabled()) {
+                    // the machine's first look at the time in the enable fails
+                    clock.armed.set(Thread.currentThread());
+                }
+            };
+        } finally {
+            release.countDown();
+            client.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+        }
+        awaitTimestampForRecovery(
+                held,
+                Instant.ofEpochMilli(lastSubscribed)::equals,
+                "the producer's gap from its last subscribed alive");
+        assertThat(clock.armed.get()).as("the failure the clock was armed for").isNull();
+        assertThat(actor.counters().factsFailed()).isEqualTo(1);
     }
 
     /** Until the wall clock is past {@code epochMillis}. */
