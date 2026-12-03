@@ -3291,6 +3291,40 @@ class RecoveryMachineTest {
                 .isEqualTo(Instant.ofEpochMilli(lastSubscribedAlive));
     }
 
+    /**
+     * As above, with the awaited session's discard told ten seconds after the clamped recovery was asked for: the
+     * recovery that asks again asks from where the discarded one asked, still inside the window, not from the edge
+     * as it is ten seconds later, and the client still resumes from the start of the producer's gap.
+     */
+    @Test
+    @Timeout(60)
+    void anAwaitedSessionsDiscardOfARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var window = new Harness(Harness.settings(), false, 60);
+        window.open(1, MessageInterest.ALL);
+        window.start();
+        window.bothUp(1);
+        long lastSubscribedAlive = window.now();
+        window.advance(Duration.ofSeconds(10));
+        window.live(1, LIVE, Duration.ZERO);
+        window.advance(Duration.ofMinutes(70));
+        window.alive(LIVE);
+        Outbox.Call.Snapshot first = window.lastSnapshot(LIVE);
+        window.accept(first);
+        window.advance(Duration.ofSeconds(10));
+        window.alive(LIVE);
+
+        window.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        window.machine.snapshotComplete(1, LIVE, first.requestId());
+
+        assertThat(window.snapshots(LIVE)).as("asked again").hasSize(3);
+        assertThat(window.lastSnapshot(LIVE).after())
+                .as("from where the discarded one asked, not from the edge ten seconds on")
+                .isEqualTo(first.after());
+        assertThat(window.timestampForRecovery(LIVE))
+                .as("the client resumes from the producer's gap's start")
+                .isEqualTo(Instant.ofEpochMilli(lastSubscribedAlive));
+    }
+
     // ---- sessions of split priority: only the high priority one takes snapshot completes
 
     /** A high priority session 1 and a low priority session 2, started; the first recovery goes from a fixed time. */
