@@ -215,6 +215,63 @@ class ProducersTest {
     }
 
     /**
+     * Whether something came after a change the listener's side has not handled: with no change since what it heard,
+     * nothing did; with one, what came in that change's epoch did, and what came before it did not; once that change
+     * is heard, nothing did. With two changes since, what came in either epoch did, and with the first heard, only what
+     * came in the second's; what came before an older change than the last two counts in no epoch at all.
+     */
+    @Test
+    void whatCameAfterAChangeNotHeardYetIsToldApartFromWhatCameBefore() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        long start = producers.enableEpoch(1L);
+        assertThat(producers.arrivedAfterUnheardChange(1L, start, start))
+                .as("no change")
+                .isFalse();
+
+        producers.setProducerState(1L, false);
+        long disabled = producers.enableEpoch(1L);
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, start))
+                .as("in the epoch of a change not heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, start, start))
+                .as("before a change not heard")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, disabled))
+                .as("after a change heard")
+                .isFalse();
+
+        producers.setProducerState(1L, true);
+        long enabled = producers.enableEpoch(1L);
+        assertThat(producers.arrivedAfterUnheardChange(1L, enabled, start))
+                .as("after two changes, neither heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, start))
+                .as("between two changes, neither heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, start, start))
+                .as("before two changes, neither heard")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(1L, enabled, disabled))
+                .as("after two changes, the first heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, disabled))
+                .as("between two changes, the first heard")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(1L, enabled, enabled))
+                .as("after two changes, both heard")
+                .isFalse();
+
+        producers.setProducerState(1L, false);
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, start))
+                .as("before the last two changes: in no epoch")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(99L, start, start))
+                .as("a producer the list does not have")
+                .isFalse();
+    }
+
+    /**
      * The state of an epoch is the one the producer had in it, starting from the one the list gave: of the epoch it
      * has now, of the one before, and of an earlier reading of the count with one change of the producer since. A
      * reading with two changes of it since tells disabled: a disable came after it.

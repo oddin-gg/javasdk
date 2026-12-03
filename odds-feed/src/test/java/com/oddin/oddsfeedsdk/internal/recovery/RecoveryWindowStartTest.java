@@ -828,6 +828,39 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with the client disabling and enabling prematch while the clamped recovery is still in flight, and
+     * its completion on session 1's marker ten seconds after the enable. Session 2, which the recovery does not await,
+     * may hold what it has sent so far, and drops it from the disable on: the recovery of the disabled time, asked
+     * once the clamped one completes, asks from where the clamped one asked, still inside the window, not from the
+     * window's start and the edge's minute as they are then.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableWhileARecoveryClampedToTheWindowIsInFlightAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        tenSeconds(split);
+        split.producers.setProducerState(PRE, false);
+        tenSeconds(split);
+        split.producers.setProducerState(PRE, true);
+        tenSeconds(split);
+        assertThat(split.lastSnapshot(PRE).requestId())
+                .as("nothing asked while the clamped one is in flight")
+                .isEqualTo(clamped.requestId());
+
+        split.complete(clamped, 1);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the recovery of the disabled time").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+        assertThat(again.after())
+                .as("inside the window")
+                .isAfter(Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis()));
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
