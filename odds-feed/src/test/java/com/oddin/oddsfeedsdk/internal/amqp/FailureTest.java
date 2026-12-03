@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -261,6 +262,28 @@ class FailureTest {
                 .isEqualTo("-");
         assertThat(Failure.clean("a-b", "-", "c-d")).isEqualTo("?");
         assertThat(Failure.clean("refused: 403", "secret", "refused")).isEqualTo("refused: 403");
+    }
+
+    /**
+     * Text the SDK adds around a redacted reason, the broker's host say, that holds the token only percent-encoded or
+     * escaped, not as it is, is not told either: the check looks for every form the redaction takes out.
+     */
+    @Test
+    @Timeout(60)
+    void aTextAroundTheReasonThatHoldsTheTokenOnlyEncodedIsNotTold() {
+        String fallback = "Failed to open the feed";
+        for (String[] held : List.of(
+                new String[] {"/", "Failed to open the feed: the broker mq%2Fone:5671 refused"},
+                new String[] {"/", "Failed to open the feed: the broker mq%2fone:5671 refused"},
+                new String[] {"a b", "Failed to open the feed: the broker mq-a+b:5671 refused"},
+                new String[] {"it's", "Failed to open the feed: the broker said it\\'s 'down'"})) {
+            String token = held[0];
+            String text = held[1];
+            assertThat(text).as("the token as it is").doesNotContain(token);
+            assertThat(Failure.clean(text, token, fallback))
+                    .as("told of " + text + " with the token " + token)
+                    .isEqualTo(fallback);
+        }
     }
 
     private static ShutdownSignalException closed(int code, String text) {
