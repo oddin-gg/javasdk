@@ -1125,7 +1125,11 @@ class SafetyNetTest {
         long checkpoint = feed.machine.checkpoint(1, PRE);
         quiet(feed, 259);
         feed.live(1, LIVE, Duration.ZERO);
-        feed.machine.offsetSeen(PRE, feed.now() - Duration.ofMinutes(4).toMillis(), feed.feedClock.stamp());
+        feed.machine.offsetSeen(
+                PRE,
+                feed.now() - Duration.ofMinutes(4).toMillis(),
+                feed.feedClock.stamp(),
+                feed.producers.enableEpoch(PRE));
         int before = feed.calls.size();
         long seconds = stale(
                 feed,
@@ -1177,7 +1181,11 @@ class SafetyNetTest {
         Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
 
         quiet(feed, 25);
-        feed.machine.offsetSeen(PRE, feed.now() - Duration.ofMinutes(4).toMillis(), feed.feedClock.stamp());
+        feed.machine.offsetSeen(
+                PRE,
+                feed.now() - Duration.ofMinutes(4).toMillis(),
+                feed.feedClock.stamp(),
+                feed.producers.enableEpoch(PRE));
         feed.accept(pre);
         feed.accept(live);
 
