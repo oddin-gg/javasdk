@@ -558,6 +558,7 @@ class DisabledPeriodTest {
     void aRecoveryIsNotAskedForAfterADisableAndAnEnableBeforeTheirFacts() {
         long atDisable = upWithACheckpoint();
         int before = feed.snapshots(LIVE).size();
+        int told = feed.statuses(LIVE).size();
 
         feed.holdChanges();
         feed.producers.setProducerState(LIVE, false);
@@ -568,8 +569,16 @@ class DisabledPeriodTest {
         assertThat(feed.snapshots(LIVE))
                 .as("nothing asked before the changes are handled")
                 .hasSize(before);
+        assertThat(feed.statuses(LIVE))
+                .as("nothing told before the changes are handled")
+                .hasSize(told);
 
         feed.handOverChanges();
+        assertThat(feed.statuses(LIVE).subList(told, feed.statuses(LIVE).size()))
+                .extracting(ProducerStatusChange::cause)
+                .as("down for the enable first")
+                .first()
+                .isEqualTo(StatusCause.ENABLED_AGAIN);
         assertThat(feed.snapshots(LIVE)).as("one recovery").hasSize(before + 1);
         Outbox.Call.Snapshot recovery = feed.lastSnapshot(LIVE);
         assertThat(recovery.after()).isEqualTo(Instant.ofEpochMilli(atDisable));
