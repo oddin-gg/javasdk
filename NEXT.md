@@ -1140,9 +1140,11 @@ and REST workers post facts to it; it decides and posts work out.
   among the alives of the producer the actor has not taken yet; nor do the alives from before a
   disable and an enable since, which the recovery ignores but for their offsets. A disabled start
   that reaches back to a recovery whose messages the session may still hold, and drops, asks for
-  them again from no later than that recovery asked, as a lost queue does. An alive that comes after
-  a change the actor has not handled yet waits for that change's fact, whatever place the fact of
-  its alives had in the queue, so the recovery hears of it after the change. A
+  them again from no later than that recovery asked, as a lost queue does. An alive reaches the
+  recovery in the place of its slot's fact in the queue, after every fact queued before it, and
+  never before a change made before it: an alive after a disable and an enable that starts the
+  producer's slot again gets a fact of its own, and one that came between a change and the post of
+  its fact waits for that change's fact. A
   second disable before an enable keeps the first start and a second enable does nothing more; a
   producer disabled before `open()` has no disabled start, as the gap every session starts with
   covers it; each enable asks for one recovery at most, under the usual limits, and no rate limit
@@ -1167,9 +1169,10 @@ and REST workers post facts to it; it decides and posts work out.
   ahead of that clock, which the first alive caps, would cap only to that alive: the first alive
   caps the sessions' starts at the disable as well, on the producer's clock it shows, so nothing
   dropped is skipped. Until that alive the disable is placed by the SDK's clock only, which says
-  nothing of how far behind the producer's runs, so where it holds the resume point back the
-  published point is a full snapshot: a point the client keeps outlives the feed, and a restart from
-  the SDK's time of the disable would skip what a producer behind it sent after the disable. A first alive received after
+  nothing of how far behind the producer's runs, so until then the published point is a full
+  snapshot, whatever start the client set: a point the client keeps outlives the feed, and a restart
+  from the SDK's time of the disable, or from a start a few seconds before it, would skip what a
+  producer behind it sent after the disable. A first alive received after
   the enable that the actor hands over before the disable caps the disabled starts at the disable,
   on the producer's clock it shows. A session that had taken nothing
   of the producer when it was disabled is recovered from the start it began with (the client's start,
