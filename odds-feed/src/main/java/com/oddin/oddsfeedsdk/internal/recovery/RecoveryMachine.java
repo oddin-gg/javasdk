@@ -1567,6 +1567,9 @@ final class RecoveryMachine {
      * it, which the first alive caps, is no start for the disabled time: the first alive caps the starts at the
      * disable as well. A first alive received after the disable, handled before its fact, capped the starts at its
      * own receipt: the disable is placed on the producer's clock it showed, and the disabled starts are capped there.
+     * A disabled start that reaches back to where recoveries' messages began, which the session may still hold and
+     * now drops, is asked again from no later than the earliest of their starts still inside the window ({@link
+     * #lostAsked}), as a lost queue's.
      *
      * @param epoch the producer's {@link Producers#enableEpoch} this change raised it to
      * @param at when the client made the change, by the SDK's clock: the actor may handle it much later
@@ -1596,6 +1599,7 @@ final class RecoveryMachine {
                 long from = lostFrom(track, session, lane);
                 from = lane.gap == null ? from : Math.min(from, lane.gap.from);
                 lane.disabledFrom = Math.min(from, cap);
+                lane.disabledAsked = lostAsked(track, session, lane);
             }
         }
     }
@@ -1635,8 +1639,11 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.disabledFrom != NOT_DISABLED) {
-                lane.gap = openGap(lane.gap, lane.disabledFrom, false);
+                Gap gap = openGap(lane.gap, lane.disabledFrom, false);
+                gap.asked = gap.asked.with(lane.disabledAsked);
+                lane.gap = gap;
                 lane.disabledFrom = NOT_DISABLED;
+                lane.disabledAsked = Starts.NONE;
             }
         }
         if (hasAfterResetGap(track)) {
@@ -3945,6 +3952,11 @@ final class RecoveryMachine {
          */
         long disabledFrom = NOT_DISABLED;
         /**
+         * What each recovery asked from whose messages the session may have held at the disable, and dropped since:
+         * see {@link Gap#asked}.
+         */
+        Starts disabledAsked = Starts.NONE;
+        /**
          * What the recoveries that completed without the session's snapshot complete sent, which its queue
          * may still hold: from where the earliest of them began, until the session has taken something the
          * producer sent after all they sent was published, which queues behind it. All of it is published
@@ -4004,9 +4016,10 @@ final class RecoveryMachine {
         /** Whether it stands for a recovery whose messages the session discarded, with the producer disabled. */
         boolean dropped;
         /**
-         * What each recovery whose messages the session discarded or lost asked from: the recovery that asks for them
-         * again asks from no later than the earliest that lies inside the window, as the window's clamp would move it
-         * past the start of what that recovery sent. See {@link #after(Track, long)}.
+         * What each recovery whose messages the session discarded, lost or dropped while the producer was disabled
+         * asked from: the recovery that asks for them again asks from no later than the earliest that lies inside the
+         * window, as the window's clamp would move it past the start of what that recovery sent. See {@link
+         * #after(Track, long)}.
          */
         Starts asked = Starts.NONE;
 

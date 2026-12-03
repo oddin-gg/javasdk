@@ -1141,7 +1141,9 @@ and REST workers post facts to it; it decides and posts work out.
   the client's state of it, but the alive neither gives up a recovery nor counts as the alive a
   request waits for, caps no session's start before the producer's first alive, and takes no place
   among the alives of the producer the actor has not taken yet; nor do the alives from before a
-  disable and an enable since, which the recovery ignores but for their offsets. An alive that comes after
+  disable and an enable since, which the recovery ignores but for their offsets. A disabled start
+  that reaches back to a recovery whose messages the session may still hold, and drops, asks for
+  them again from no later than that recovery asked, as a lost queue does. An alive that comes after
   a change the actor has not handled yet waits for that change's fact, whatever place the fact of
   its alives had in the queue, so the recovery hears of it after the change. A
   second disable before an enable keeps the first start and a second enable does nothing more; a
