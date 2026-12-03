@@ -901,7 +901,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         if (!essential.isEmpty()) {
             return false;
         }
-        // a slot that still waits waits for a change posted after the close, which the actor will not hear of
+        // a slot that still waits waits for a change posted after the close, which the actor will not hear of. No
+        // look at the quiet lanes follows: the machine has not heard the producer's state as it is now, and the look
+        // passes over a producer not enabled as heard (RecoveryMachine#quietLanesAtClose)
         finishing = true;
         for (var slot : List.copyOf(alives.entrySet())) {
             handle(new Fact.Alives(slot.getKey(), slot.getValue().id()));
