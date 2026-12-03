@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * The alive dispatcher on its own thread: every alive of the SDK's channel reaches the recovery
@@ -205,6 +206,34 @@ class AliveDispatcherTest {
                 .isGreaterThan(2 * day);
     }
 
+    /**
+     * The producer is on time, and the SDK's wall clock steps two days forward: the producer's next alive is two days
+     * behind the SDK's clock, but on time by the producer's clock as its last alive showed it, corrected for the
+     * step. It is a time, not a bad value. One stamped a millisecond after the epoch still is not.
+     */
+    @Test
+    @Timeout(60)
+    void anAliveOnTimeAfterTheSdksClockSteppedForwardByMoreThanADayIsATime() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 3 * day), 3 * day, mono));
+        assertThat(next()).startsWith("2 " + 3 * day + " " + 3 * day + " ");
+
+        // ten seconds on, by the monotonic clock; the wall clock stepped two days forward meanwhile
+        long stamp = 3 * day + 10_000;
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + 2 * day, mono + 10_000));
+        assertThat(next()).as("the alive after the step").startsWith("2 " + stamp + " ");
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 1), stamp + 2 * day, mono + 10_000));
+        long later = stamp + 10_000;
+        dispatcher.accept(
+                alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), later), later + 2 * day, mono + 20_000));
+        assertThat(next()).as("the next posted, after the one at the epoch").startsWith("2 " + later + " ");
+        assertThat(dispatcher.unreadable()).as("the one at the epoch").isEqualTo(1);
+    }
+
     @Test
     void anActorThatThrowsDoesNotEndTheDispatcher() throws InterruptedException {
         var throwing = new AliveDispatcher(
@@ -314,15 +343,13 @@ class AliveDispatcherTest {
 
     /** Its monotonic reading is {@code receivedAt} plus {@link #MONO_SHIFT}: never the same number as its wall one. */
     private static RawDelivery alive(String xml, long receivedAt) {
+        return alive(xml, receivedAt, receivedAt + MONO_SHIFT);
+    }
+
+    /** Received at {@code receivedAt} by the SDK's wall clock and {@code mono} by its monotonic one. */
+    private static RawDelivery alive(String xml, long receivedAt, long mono) {
         byte[] body = xml.getBytes(StandardCharsets.UTF_8);
         return new RawDelivery(
-                body,
-                body.length,
-                "-.-.-.alive.-.-.-.-",
-                0,
-                0,
-                Instant.ofEpochMilli(receivedAt),
-                receivedAt + MONO_SHIFT,
-                null);
+                body, body.length, "-.-.-.alive.-.-.-.-", 0, 0, Instant.ofEpochMilli(receivedAt), mono, null);
     }
 }
