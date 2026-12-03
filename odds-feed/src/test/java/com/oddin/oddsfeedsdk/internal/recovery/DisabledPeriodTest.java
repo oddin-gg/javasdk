@@ -887,6 +887,50 @@ class DisabledPeriodTest {
     }
 
     /**
+     * The same with the client's start a few seconds before the SDK's time of the disable, not ahead of it: by the
+     * producer's clock, a minute behind, that start still lies after what the producer sent once disabled, and the
+     * SDK cannot tell the two clocks apart before the producer's first alive. The point published while the producer
+     * is disabled, and at the close, is a full snapshot, and a restart from it skips nothing that was dropped.
+     */
+    @ParameterizedTest
+    @ValueSource(longs = {5, 30})
+    @Timeout(60)
+    void aStartBeforeTheDisableOfAProducerBehindTheSdksClockLetsARestartSkipNothingDroppedBeforeTheFirstAlive(
+            long secondsBeforeTheDisable) {
+        long behind = Duration.ofMinutes(1).toMillis();
+        long disabledAt = feed.now() + Duration.ofSeconds(2).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, disabledAt - Duration.ofSeconds(secondsBeforeTheDisable).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        // the producer's clock at the disable: what it sends from here on is dropped
+        long droppedFrom = feed.now() - behind;
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(30));
+        assertThat(feed.timestampForRecovery(LIVE))
+                .as("while disabled: a full snapshot")
+                .isNull();
+        feed.machine.closing();
+        feed.close(1);
+        Instant point = feed.timestampForRecovery(LIVE);
+        assertThat(point).as("at the close: a full snapshot").isNull();
+
+        var restart = new Harness();
+        restart.clock.advance(Duration.ofMinutes(5));
+        restart.producers.setProducerRecoveryFromTimestamp(LIVE, point == null ? 0 : point.toEpochMilli());
+        restart.open(1, MessageInterest.ALL);
+        restart.start();
+        restart.machine.alive(LIVE, restart.now() - behind, restart.feedClock.stamp(), true);
+        Instant after = restart.lastSnapshot(LIVE).after();
+        assertThat(after == null || !after.isAfter(Instant.ofEpochMilli(droppedFrom)))
+                .as(
+                        "the restart's recovery from %s, the published point %s: nothing after %s skipped",
+                        after, point, Instant.ofEpochMilli(droppedFrom))
+                .isTrue();
+    }
+
+    /**
      * The client's start lies ahead of the producer's clock, which runs ten seconds behind the SDK's, and the
      * producer is disabled for half a minute before its first alive: that alive places the disable on the producer's
      * clock, ten seconds before the SDK's time of it, whether the machine handles it after the disable's fact or,
