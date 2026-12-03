@@ -3447,6 +3447,73 @@ class RecoveryMachineTest {
         assertThat(split.producers.isProducerDown(LIVE)).isFalse();
     }
 
+    /**
+     * The low priority session discards the payload of nine completed recoveries of live the machine no longer
+     * remembers, each asked for again: the lane keeps the last eight among its forgotten discards. The ninth told
+     * again asks for nothing more; the first, which left them, asks for another recovery.
+     */
+    @Test
+    @Timeout(60)
+    void aLaneKeepsItsLastEightForgottenDiscardsAndTheFirstToldAgainAfterThemAsksAgain() {
+        var split = splitFeed();
+        split.bothUp(1);
+        var completed = new ArrayList<Outbox.Call.Snapshot>();
+        completed.add(split.lastSnapshot(LIVE));
+        for (int more = 0; more < 16; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+            completed.add(split.lastSnapshot(LIVE));
+        }
+        // the machine remembers the last eight: the first nine are forgotten
+        for (int i = 0; i < 9; i++) {
+            int asked = split.snapshots(LIVE).size();
+            split.machine.recoveryDiscarded(2, LIVE, completed.get(i).requestId());
+            assertThat(split.snapshots(LIVE))
+                    .as("discard %s asked for again", i + 1)
+                    .hasSize(asked + 1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        int asked = split.snapshots(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, completed.get(8).requestId());
+        assertThat(split.snapshots(LIVE)).as("the ninth told again").hasSize(asked);
+        split.machine.recoveryDiscarded(2, LIVE, completed.get(0).requestId());
+        assertThat(split.snapshots(LIVE))
+                .as("the first told again, no longer among the last eight")
+                .hasSize(asked + 1);
+    }
+
+    /**
+     * The low priority session's queue is lost while the machine remembers live's first recovery, whose payload it may
+     * still hold: its gap goes back to where the first began, and the recovery that asks again completes. Eight more
+     * complete after it, and the machine forgets the first. The session's dispatcher then tells its discard of the
+     * first, which it made as the queue went: the lane counts the loss as that discard, and nothing more is asked for.
+     */
+    @Test
+    @Timeout(60)
+    void aQueueLostBackToARememberedRecoveryCountsAsItsDiscardOnceTheRecoveryIsForgotten() {
+        var split = splitFeed();
+        split.bothUp(1);
+        Outbox.Call.Snapshot first = split.lastSnapshot(LIVE);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
+        assertThat(again.requestId()).as("asked for again after the loss").isNotEqualTo(first.requestId());
+        split.complete(again, 1);
+        for (int more = 0; more < 8; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        int asked = split.snapshots(LIVE).size();
+
+        split.machine.recoveryDiscarded(2, LIVE, first.requestId());
+
+        assertThat(split.snapshots(LIVE)).as("nothing more asked for").hasSize(asked);
+        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+    }
+
     @Test
     void aDiscardOfARequestTheMachineNoLongerRemembersAsksForNothingOnceTheLaneHasPassedWhatTheRecoveriesSent() {
         var split = splitFeed();
