@@ -36,8 +36,9 @@ import org.slf4j.LoggerFactory;
  * actor a beat, not a wrong state: a producer that stays unsubscribed says so in every alive until a
  * recovery is asked for, and one whose alives stop for longer than the maximum inactivity is taken
  * down, never kept up. An alive that does not decode, one without a positive timestamp or stamped
- * more than a day behind the SDK's clock, or a message on the channel that is no alive, is counted
- * and logged, and reaches neither the offsets nor the actor.
+ * more than a day behind the SDK's clock and the producer's clock as its alives showed it, or a
+ * message on the channel that is no alive, is counted and logged, and reaches neither the offsets
+ * nor the actor.
  *
  * <p>Safe for concurrent use.
  */
@@ -48,8 +49,8 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
     /** How long the thread waits for an alive before it looks again, should a wake-up be missed. */
     private static final long IDLE_NANOS = TimeUnit.SECONDS.toNanos(1);
     /**
-     * How far behind the SDK's clock an alive may be stamped and still be a time: a day. Beyond, it is a bad value,
-     * not a clock, as one stamped at the epoch is.
+     * How far behind the SDK's clock, and behind the producer's clock as its last alive showed it, an alive may be
+     * stamped and still be a time: a day. Beyond both, it is a bad value, not a clock, as one stamped at the epoch is.
      */
     private static final long FAR_BEHIND = Duration.ofDays(1).toMillis();
     /** How long close() waits for the thread to end. */
@@ -260,13 +261,16 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
             return;
         }
         var received = new Stamp(delivery.receivedAt().toEpochMilli(), delivery.receivedMono());
-        if (received.wall() - alive.getTimestamp() > FAR_BEHIND) {
+        if (received.wall() - alive.getTimestamp() > FAR_BEHIND
+                && offsets.age(alive.getProduct(), alive.getTimestamp(), received) > FAR_BEHIND) {
             // a bad value, not a clock: as the most cautious offset of the minute it would put every mark of the
-            // minute, and the resume point with them, that far back
+            // minute, and the resume point with them, that far back. Against the producer's clock as well, its last
+            // offset corrected for a step of the SDK's clock since: a step forward by more than a day leaves the
+            // alives of producers on time a time. Before the producer's first alive the age is the SDK's clock's
             unreadable(
                     delivery,
-                    new IllegalArgumentException(
-                            "stamped " + alive.getTimestamp() + ", more than a day behind the SDK's clock"));
+                    new IllegalArgumentException("stamped " + alive.getTimestamp()
+                            + ", more than a day behind the SDK's clock and the producer's"));
             return;
         }
         // before the offset it shows is kept: an alive does not vouch for its own stamp
