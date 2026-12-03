@@ -798,6 +798,36 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with the client disabling prematch ten seconds after the clamped recovery completed, while session 2
+     * may still hold what the recovery sent, which its dispatcher drops from then on, and enabling it again ten
+     * seconds later. The recovery of the disabled time asks for what session 2 dropped from where the clamped one
+     * asked, still inside the window, not from the window's start and the edge's minute as they are twenty seconds
+     * later, which would skip the first twenty seconds of what the clamped one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableWhileASessionMayHoldARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        tenSeconds(split);
+        split.producers.setProducerState(PRE, false);
+        tenSeconds(split);
+
+        split.producers.setProducerState(PRE, true);
+        tenSeconds(split);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the recovery of the disabled time").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+        assertThat(again.after())
+                .as("inside the window")
+                .isAfter(Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis()));
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
