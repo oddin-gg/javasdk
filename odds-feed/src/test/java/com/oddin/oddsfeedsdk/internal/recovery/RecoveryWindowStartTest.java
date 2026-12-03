@@ -950,6 +950,31 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with the client disabling prematch once the older recovery's start is the window's start, and
+     * enabling it again ten seconds later, while session 2 may still hold what both recoveries sent and drops it: the
+     * recovery of the disabled time asks from the newer one's start, the earliest still inside the window, not from
+     * the edge's minute, which would skip forty seconds of what the newer one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableWhileItMayHoldTwoRecoveriesAsksAgainFromTheEarliestStartStillInsideTheWindow() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var recoveries = twoRecoveriesLowPriorityMayHold(split);
+        until(split, requireNonNull(recoveries[0].after()).plus(Duration.ofHours(1)));
+        split.producers.setProducerState(PRE, false);
+        tenSeconds(split);
+
+        split.producers.setProducerState(PRE, true);
+        tenSeconds(split);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the recovery of the disabled time").isNotEqualTo(recoveries[1].requestId());
+        assertThat(again.after())
+                .as("from where the newer recovery asked, still inside the window")
+                .isEqualTo(recoveries[1].after());
+    }
+
+    /**
      * As above, with eight more recoveries completed after the clamped one, so the machine no longer remembers it,
      * and session 2's discard of it told ten seconds later: the lane may still hold what it sent, and the recovery
      * that asks for it again asks from where it asked.
