@@ -914,6 +914,65 @@ class RecoveryActorTest {
                 .isNotEqualTo(first.requestId());
     }
 
+    /**
+     * An unsubscribed alive received before the client disabled the producer waits in its slot while the actor holds
+     * the slot's fact; the client disables and enables the producer, and an unsubscribed alive and a subscribed one
+     * come. The machine ignores the alive from before the disable, so it takes no place among those received after
+     * the enable: the first unsubscribed alive since the enable is handed over, gives up the recovery the producer
+     * accepted before and lost, and the next is asked for.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveFromBeforeADisableAndAnEnableTakesNoPlaceAmongTheAlivesReceivedAfterTheEnable()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var holds = new AtomicBoolean();
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        // the API's acceptance handled
+        awaitHandled(actor);
+
+        holds.set(true);
+        try {
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), false);
+            // the actor has taken the slot's fact and holds it, the slot still open to join
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the slot's fact taken")
+                    .isTrue();
+            producers.setProducerState(PRE, false);
+            producers.setProducerState(PRE, true);
+            // the producer lost the recovery it accepted, and says so; then something else subscribed it again
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), false);
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), true);
+        } finally {
+            release.countDown();
+        }
+
+        Request second = api.next();
+        assertThat(second.requestId())
+                .as("the first given up for the unsubscribed alive since the enable")
+                .isNotEqualTo(first.requestId());
+    }
+
     /** Until the wall clock is past {@code epochMillis}. */
     private static void awaitPast(long epochMillis) throws InterruptedException {
         while (System.currentTimeMillis() <= epochMillis) {
