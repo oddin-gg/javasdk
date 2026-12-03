@@ -154,7 +154,8 @@ final class RecoveryMachine {
      * it: an alive delayed in transit makes the earliest clock of the minute ({@link #windowNow}) read early by its
      * delay, and a start at the window's very edge by that clock would lie before the API's window, and be refused
      * on every retry while that alive is among those of the minute. The cost is up to a minute at the edge of a gap
-     * that began before the window, or in its first minute. At most a quarter of the window: see {@link #edge}.
+     * that began before the window. A start inside the window is not moved: see {@link #after(Track, long)}. At most
+     * a quarter of the window: see {@link #edge}.
      */
     static final Duration WINDOW_EDGE_MARGIN = Duration.ofMinutes(1);
 
@@ -1946,18 +1947,35 @@ final class RecoveryMachine {
      * window and capped at the producer's now, but never before the window's start, where a
      * producer ahead of the SDK by more than its window would put it; for none, 0.0.x's initial
      * snapshot interval when set, else 0 for a full snapshot. The window counts back from the
-     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}), and
-     * its start is taken the {@link #edge} past where it is.
+     * earliest of the producer's clocks the alives of the last minute show ({@link #windowNow}).
+     *
+     * <p>Only a start before the window's start is clamped, and to the {@link #edge} past it; a start inside the
+     * window is asked for as it is, its first margin too: with the clocks in sync all of it can be recovered, and
+     * moving it on would lose what lies between for sure. An alive delayed in transit can make such a start lie
+     * before the API's window: the request is refused then, and a reissue asks from the edge once the window's
+     * start has moved past the start, within that delay; a delay longer than the reissues' backoff can spend them.
+     * A start the cap moves back is raised again as far as the edge, no further than where it was: a producer ahead
+     * of the SDK by more than its window less the edge is asked from the edge.
      */
     private long after(Track track, long oldestGap) {
-        return after(track, oldestGap, edge(window(track)), windowNow(track));
+        long after = oldestGap;
+        long window = window(track);
+        if (after == 0 || window <= 0) {
+            return capped(track, after);
+        }
+        long windowStart = windowNow(track) - window;
+        long edge = windowStart + edge(window);
+        if (after < windowStart) {
+            return edge;
+        }
+        return Math.max(capped(track, after), Math.min(after, edge));
     }
 
     /**
-     * As above, with the window's start moved on by {@code margin}, in millis, instead of the edge's margin, and
-     * the window counted back from {@code now}, the producer's clock: no margin for {@link Active#netAfter}, the
-     * safety net's own and the edge's for {@link #beyondWindow}, which counts back from the latest clock of the
-     * minute.
+     * The start of a recovery, with every start before {@code margin}, in millis, past the window's start moved to
+     * there, and the window counted back from {@code now}, the producer's clock: no margin for {@link
+     * Active#netAfter}, the safety net's own and the edge's for {@link #beyondWindow}, which counts back from the
+     * latest clock of the minute.
      */
     private long after(Track track, long oldestGap, long margin, long now) {
         long after = oldestGap;
@@ -1986,7 +2004,7 @@ final class RecoveryMachine {
     /**
      * How far past the window's start a recovery clamped or raised to it asks from, in millis: the {@link
      * #WINDOW_EDGE_MARGIN}, but at most a quarter of the {@code window}, so that a short window keeps most of
-     * itself: a gap that began ten seconds back in a window of a minute is asked for whole.
+     * itself: a gap older than a window of a minute is asked for from 45 seconds back, not from the producer's now.
      */
     static long edge(long window) {
         return Math.min(WINDOW_EDGE_MARGIN.toMillis(), Math.max(0, window) / 4);
@@ -2810,7 +2828,9 @@ final class RecoveryMachine {
      * recovery asked into the new queue, which is clamped later, when the window has moved on; it is
      * a margin for that time, not a proof that the checkpoint stays inside. The {@link #edge} comes on
      * top: a recovery clamped to the window asks from that far past its start, so a backlog that begins
-     * between the two would be dropped by the reset and skipped by the recovery. With a window of a
+     * between the two would be dropped by the reset and skipped by the recovery. Both margins count for
+     * every start, also one the request would ask for as it is, since the window moves on before the
+     * recovery after the reset is asked. With a window of a
      * minute, a checkpoint is inside only when it is less than a quarter of a minute old.
      *
      * <p>The window counts back from the latest of the producer's clocks the alives of the last minute

@@ -116,6 +116,38 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * A window of a minute and producers on time: the session's queue is lost with its checkpoint fifty seconds old,
+     * inside the window but within the edge's margin of its start. The recovery asks from there, all of which the API
+     * still holds, not from the window's start and the margin, which would skip five seconds of it.
+     */
+    @Test
+    @Timeout(60)
+    void aGapInsideTheWindowButWithinTheEdgesMarginOfItsStartIsAskedForWhole() {
+        var shortWindow = new Harness(Harness.settings(), false, 1);
+        shortWindow.open(1, MessageInterest.ALL);
+        shortWindow.start();
+        shortWindow.bothUp(1);
+        long checkpoint = shortWindow.machine.checkpoint(1, PRE);
+        for (int i = 0; i < 5; i++) {
+            shortWindow.advance(Duration.ofSeconds(10));
+            shortWindow.alive(PRE);
+            shortWindow.alive(LIVE);
+        }
+        assertThat(shortWindow.now() - checkpoint)
+                .as("how old the checkpoint is")
+                .isEqualTo(50_000);
+
+        int before = shortWindow.snapshots(PRE).size();
+        shortWindow.machine.channelLost(1);
+        shortWindow.machine.channelReopened(1);
+
+        assertThat(shortWindow.snapshots(PRE)).as("a recovery after the loss").hasSize(before + 1);
+        assertThat(shortWindow.lastSnapshot(PRE).after())
+                .as("the recovery's start, where the gap began")
+                .isEqualTo(Instant.ofEpochMilli(checkpoint));
+    }
+
+    /**
      * A window of four minutes: a quarter of it is the edge's whole minute. The first recovery's gap is ten minutes
      * old, from the initial snapshot interval, and it asks from a minute past the window's start.
      */
@@ -216,13 +248,15 @@ class RecoveryWindowStartTest {
     /**
      * The first recovery's gap is sixty minutes and fifteen seconds old - the initial snapshot interval counted back
      * from the producer's clock as the first alive shows it - the window an hour, and that alive was thirty seconds
-     * in transit: the gap is inside the window by the earliest clock, which reads thirty seconds early, but
-     * before the edge's margin, and outside the API's window by the producer's true clock. It is clamped to the
-     * window's start and the edge's minute all the same.
+     * in transit: the gap is inside the window by the earliest clock, which reads thirty seconds early, fifteen
+     * seconds past its start, and outside the API's window by the producer's true clock. That is the known limit of
+     * not moving a start inside the window: it is asked for as it is, and the API refuses it. The window's start by
+     * the earliest clock moves on with the reissues' backoff, five, ten and twenty seconds; once it is past the gap's
+     * start, the reissue asks from it and the edge's minute, inside the API's window, before the reissues are spent.
      */
     @Test
     @Timeout(60)
-    void aGapInsideTheWindowByTheEarliestClockButBeforeTheEdgesMarginIsClampedToIt() {
+    void aGapInsideTheWindowByTheEarliestClockIsAskedForAsItIsAndClampedOnceTheWindowHasMovedPastIt() {
         var feed = new Harness(
                 Harness.withInitialSnapshotInterval(Duration.ofMinutes(59).plusSeconds(35)), false, 60);
         try (var alives = new AliveChannel(feed)) {
@@ -234,12 +268,54 @@ class RecoveryWindowStartTest {
             alives.alive(feed.now());
             feed.machine.connectionUp();
 
-            Instant after = requireNonNull(feed.lastSnapshot(PRE).after());
+            var first = feed.lastSnapshot(PRE);
+            Instant gapStart = requireNonNull(first.after());
+            assertThat(gapStart)
+                    .as("the gap's start, sixty minutes and fifteen seconds back")
+                    .isEqualTo(Instant.ofEpochMilli(
+                            feed.now() - Duration.ofHours(1).plusSeconds(15).toMillis()));
+            assertThat(gapStart)
+                    .as("before the API's window")
+                    .isBefore(Instant.ofEpochMilli(
+                            feed.now() - Duration.ofHours(1).toMillis()));
+
+            // refused, and asked for again five and fifteen seconds on: the window's start by the earliest clock
+            // has not yet passed the gap's start
+            var refused = first;
+            for (long backoff : new long[] {5, 10}) {
+                feed.refuse(refused);
+                feed.advance(Duration.ofSeconds(backoff));
+                alives.alive(feed.now());
+                var again = feed.lastSnapshot(PRE);
+                assertThat(again.requestId()).as("asked for again").isNotEqualTo(refused.requestId());
+                assertThat(again.after()).as("from the gap's start").isEqualTo(gapStart);
+                refused = again;
+            }
+
+            // thirty-five seconds on, the window's start by the earliest clock is twenty seconds past the gap's start
+            feed.refuse(refused);
+            int asked = feed.snapshots(PRE).size();
+            feed.advance(Duration.ofSeconds(10));
+            alives.alive(feed.now());
+            assertThat(feed.snapshots(PRE))
+                    .as("nothing asked within the backoff")
+                    .hasSize(asked);
+            feed.advance(Duration.ofSeconds(10));
+            alives.alive(feed.now());
+            var clamped = feed.lastSnapshot(PRE);
+            assertThat(clamped.requestId()).as("asked for again").isNotEqualTo(refused.requestId());
             long windowStart = feed.now() - Duration.ofHours(1).toMillis();
-            assertThat(after).as("inside the API's window").isAfter(Instant.ofEpochMilli(windowStart));
-            assertThat(after)
+            assertThat(clamped.after())
                     .as("the window's start by the earliest clock, and the edge's minute")
                     .isEqualTo(Instant.ofEpochMilli(windowStart - late + EDGE.toMillis()));
+            assertThat(clamped.after()).as("inside the API's window").isAfter(Instant.ofEpochMilli(windowStart));
+            assertThat(feed.producers.isProducerDown(PRE))
+                    .as("down until the recovery completes")
+                    .isTrue();
+            feed.complete(clamped, 1);
+            assertThat(feed.producers.isProducerDown(PRE))
+                    .as("up once it completes")
+                    .isFalse();
         }
     }
 

@@ -204,10 +204,10 @@ class RecoveryClockTest {
     @ValueSource(longs = {30, -30})
     void aRecoveryAskedForAfterAStepOfTheWallClockStartsAWindowBackFromTheProducersNow(long step) {
         long window = Duration.ofDays(3).toMillis();
-        // the client's start is inside the producer's stateful window and the edge's margin by two seconds, and
-        // outside them by the time the second request goes out five seconds on
+        // the client's start is inside the producer's stateful window by two seconds, and outside it by the time
+        // the second request goes out five seconds on
         long edge = RecoveryMachine.WINDOW_EDGE_MARGIN.toMillis();
-        long from = feed.now() - window + edge + 2_000;
+        long from = feed.now() - window + 2_000;
         feed.producers.setProducerRecoveryFromTimestamp(PRE, from);
         feed.open(1, MessageInterest.ALL);
         feed.start();

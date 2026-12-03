@@ -883,8 +883,15 @@ and REST workers post facts to it; it decides and posts work out.
   makes the earliest clock read early by its delay, and a start at the window's very edge by
   that clock would lie before the API's window and be refused on every retry while that alive
   is among those of the minute. The cost is up to that margin at the edge of a gap that began
-  before the window, or in its first minute; a gap inside the window otherwise is asked for
-  whole. Only the request carries the margin: the machine counts a recovery's messages - a
+  before the window. Only a start before the window's start by the earliest clock is clamped;
+  one inside the window, in its first margin too, is asked for whole, since with the clocks in
+  sync all of it can be recovered and moving it would lose what lies between for sure. The
+  known limit: such a start within an alive's delay of the window's edge lies before the API's
+  window, and the request is refused; the reissues ask from the edge once the window's start by
+  the earliest clock has moved past the start, which takes less than that delay. A delay longer
+  than the reissues' backoff (5, 10 and 20 seconds) can spend them, and the producer then waits
+  for the cool-down. A start the cap at the producer's now moves back is raised again up to the
+  edge, no further than where it was. Only the request carries the margin: the machine counts a recovery's messages - a
   lane's gap, what its queue may still hold, the resume point and the safety net's check of
   the window - from the start without it. The safety net's check of whether the recovery
   after a reset still repeats what the reset drops (at the trigger and at the acceptance)
