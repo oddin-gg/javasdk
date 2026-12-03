@@ -23,6 +23,8 @@ import com.oddin.oddsfeedsdk.schema.utils.URN;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.BlockingQueue;
@@ -410,6 +412,69 @@ class RecoveryWindowStartTest {
         assertThat(again.after())
                 .as("the earliest clock's window start and two edge minutes, not the end of time")
                 .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + 2 * EDGE.toMillis()));
+    }
+
+    /**
+     * Two sessions and a window of an hour: session 2's channel is lost and stays so for an hour, its gap is older than
+     * the window when it is back; session 1's channel is lost forty seconds after it, a gap that began inside the
+     * window by twenty seconds, inside the edge's minute past its start. The recovery covers both gaps and asks from
+     * where session 1's began: the edge's minute past the window's start, where a gap older than the window alone is
+     * asked from, lies forty seconds past it, which the API still holds and session 1 never had.
+     */
+    @Test
+    @Timeout(60)
+    void aGapInsideTheWindowKeepsItsStartBesideAGapOlderThanTheWindow() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        var bound = new HashSet<>(List.of(1, 2));
+        // a second at a time, the producers' alives on the alive channel and in the queues that are bound
+        Runnable second = () -> {
+            feed.advance(Duration.ofSeconds(1));
+            if (feed.now() % 10_000 == 0) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+                for (int session : bound) {
+                    feed.sessionAlive(session, PRE);
+                    feed.sessionAlive(session, LIVE);
+                }
+            }
+        };
+        for (int i = 0; i < 10; i++) {
+            second.run();
+        }
+        long older = feed.machine.checkpoint(2, PRE);
+        feed.machine.channelLost(2);
+        bound.remove(2);
+        for (int i = 0; i < 40; i++) {
+            second.run();
+        }
+        long inside = feed.machine.checkpoint(1, PRE);
+        feed.machine.channelLost(1);
+        bound.remove(1);
+        assertThat(inside - older)
+                .as("session 1's gap begins after session 2's")
+                .isGreaterThanOrEqualTo(30_000);
+        long reopened = inside + Duration.ofHours(1).toMillis() - 20_000;
+        while (feed.now() < reopened) {
+            second.run();
+        }
+        int before = feed.snapshots(PRE).size();
+        feed.machine.channelReopened(1);
+        feed.machine.channelReopened(2);
+
+        long windowStart = feed.now() - Duration.ofHours(1).toMillis();
+        assertThat(feed.snapshots(PRE))
+                .as("a recovery once both channels are bound")
+                .hasSize(before + 1);
+        assertThat(older).as("session 2's gap began before the window").isLessThan(windowStart);
+        assertThat(inside)
+                .as("session 1's gap began inside the window, inside the edge's minute past its start")
+                .isBetween(windowStart, windowStart + EDGE.toMillis() - 1);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("from where session 1's gap began")
+                .isEqualTo(Instant.ofEpochMilli(inside));
     }
 
     /**

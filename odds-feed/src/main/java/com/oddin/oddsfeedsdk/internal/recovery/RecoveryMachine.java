@@ -2001,6 +2001,10 @@ final class RecoveryMachine {
      * than that recovery did ({@link Gap#asked}) while that start is inside the window; of several such recoveries,
      * no later than the earliest whose start is still inside it, as one that has left the window cannot be asked
      * from and says nothing of what a later one sent.
+     *
+     * <p>A start before the window's start goes to the edge past it, but no later than the earliest start inside the
+     * window of any other gap of the producer ({@link #earliestInWindow}): the margin is the cost of a gap older than
+     * the window alone, and a gap that began inside it, a lane's or the producer's, keeps its start beside it.
      */
     private long after(Track track, long oldestGap) {
         long after = oldestGap;
@@ -2011,26 +2015,34 @@ final class RecoveryMachine {
         long windowStart = windowClock(track) - window;
         long edge = windowStart + edge(window);
         if (after < windowStart) {
-            // a recovery that asks again for what a session discarded or lost asks from no later than the one it
-            // repeats, while that start is still inside the window: the edge, a moment on, lies past it
-            return Math.min(edge, askedFrom(track, windowStart));
+            // no later than the earliest start inside the window of another gap of the producer, or of a recovery that
+            // a gap asks for again: the edge, a moment on, lies past it, and would skip what the API still holds
+            return Math.min(edge, earliestInWindow(track, windowStart));
         }
         return Math.max(capped(track, after), Math.min(after, edge));
     }
 
     /**
-     * The earliest start of the {@link Gap#asked} of the producer's gaps, or of any of its lanes', at or after {@code
-     * windowStart}; {@link Long#MAX_VALUE} for none.
+     * The earliest start at or after {@code windowStart} of the producer's gap and of its lanes' gaps, and of the
+     * {@link Gap#asked} of those; {@link Long#MAX_VALUE} for none.
      */
-    private long askedFrom(Track track, long windowStart) {
-        long asked = track.gap == null ? Long.MAX_VALUE : track.gap.asked.earliestFrom(windowStart);
+    private long earliestInWindow(Track track, long windowStart) {
+        long earliest = Long.MAX_VALUE;
+        if (track.gap != null) {
+            earliest = inWindow(track.gap, windowStart, earliest);
+        }
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.gap != null) {
-                asked = Math.min(asked, lane.gap.asked.earliestFrom(windowStart));
+                earliest = inWindow(lane.gap, windowStart, earliest);
             }
         }
-        return asked;
+        return earliest;
+    }
+
+    private static long inWindow(Gap gap, long windowStart, long earliest) {
+        long start = gap.from >= windowStart ? gap.from : Long.MAX_VALUE;
+        return Math.min(earliest, Math.min(start, gap.asked.earliestFrom(windowStart)));
     }
 
     /**
