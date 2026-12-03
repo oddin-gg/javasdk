@@ -50,6 +50,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -62,6 +63,8 @@ class OpenFeedTest {
 
     /** The prematch producer of the fake API's list. */
     private static final long PRE = 1;
+
+    private static final long LIVE = 2;
 
     private static final long WAIT_SECONDS = 10;
 
@@ -350,8 +353,9 @@ class OpenFeedTest {
      * The live feed's own alive dispatcher and actor, as {@code build} wires them, with the test's session on an
      * open channel. Prematch's first recovery completes on the session's marker while the client has it disabled.
      * An alive the broker delivered then, which the dispatcher decodes only once the client has enabled the producer
-     * again, is no alive read since the enabling: the producer stays down at the ticks after it, and comes up after
-     * the next one.
+     * again, counts in the enable epoch it was delivered in: it is dropped as it comes, so it is no alive read since
+     * the enabling. The producer stays down at the ticks after it, and comes up once the recovery of what it dropped
+     * while it was disabled completes.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -382,13 +386,18 @@ class OpenFeedTest {
             try {
                 var completeTaken = new AtomicBoolean();
                 var completeHandled = new CountDownLatch(1);
+                var prematchAlives = new AtomicInteger();
                 var aliveTaken = new AtomicBoolean();
                 var ticksAfterTheAlive = new CountDownLatch(3);
-                Actors.beforeEachFact(actor, fact -> {
+                Actors.beforeEachFact(actor, (fact, producer) -> {
                     if (fact.equals("SnapshotComplete")) {
                         completeTaken.set(true);
                     } else if (fact.equals("Alives") && completeHandled.getCount() == 0) {
-                        aliveTaken.set(true);
+                        if (producer == PRE) {
+                            prematchAlives.incrementAndGet();
+                        } else {
+                            aliveTaken.set(true);
+                        }
                     } else if (fact.equals("Tick")) {
                         if (aliveTaken.get()) {
                             ticksAfterTheAlive.countDown();
@@ -416,14 +425,27 @@ class OpenFeedTest {
                         .as("the snapshot complete handled")
                         .isTrue();
 
-                // delivered while the producer is disabled; the dispatcher's thread, not started yet, decodes it later
-                alives.accept(aliveDelivery(clock.stamp()));
+                // delivered while the producer is disabled; the dispatcher's thread, not started yet, decodes it later,
+                // and hands it to the actor before live's, delivered after the enabling: once the actor takes live's
+                // slot, it has taken prematch's too, had there been one
+                alives.accept(aliveDelivery(PRE, clock.stamp()));
                 producers.setProducerState(PRE, true);
+                alives.accept(aliveDelivery(LIVE, clock.stamp()));
                 alives.start();
                 assertThat(ticksAfterTheAlive.await(WAIT_SECONDS, TimeUnit.SECONDS))
-                        .as("ticks after the alive was handled")
+                        .as("ticks after the alives were handled")
                         .isTrue();
+                assertThat(prematchAlives).as("dropped as it came").hasValue(0);
                 assertThat(producers.isProducerDown(PRE)).as("prematch down").isTrue();
+
+                var second = requireNonNull(
+                        recoveries.poll(WAIT_SECONDS, TimeUnit.SECONDS), "the recovery of the disabled time");
+                var secondId = Pattern.compile("request_id=(\\d+)").matcher(second.query());
+                assertThat(secondId.find())
+                        .as("the request id in " + second.query())
+                        .isTrue();
+                assertThat(secondId.group(1)).as("a recovery of its own").isNotEqualTo(requestId.group(1));
+                session.snapshotComplete(PRE, Long.parseLong(secondId.group(1)));
 
                 var upAfterTheNext = new CountDownLatch(1);
                 Actors.beforeTick(actor, () -> {
@@ -431,9 +453,9 @@ class OpenFeedTest {
                         upAfterTheNext.countDown();
                     }
                 });
-                alives.accept(aliveDelivery(clock.stamp()));
+                alives.accept(aliveDelivery(PRE, clock.stamp()));
                 assertThat(upAfterTheNext.await(WAIT_SECONDS, TimeUnit.SECONDS))
-                        .as("prematch up after an alive delivered since the enabling")
+                        .as("prematch up once the recovery of the disabled time completed")
                         .isTrue();
             } finally {
                 // the dispatcher started and the session opened here, not by the feed's start: stopped and closed
@@ -477,9 +499,9 @@ class OpenFeedTest {
         }
     }
 
-    /** A subscribed alive of prematch stamped as it is received, at {@code received}. */
-    private static RawDelivery aliveDelivery(Stamp received) {
-        byte[] body = FeedMessages.stampedAt(FeedMessages.alive((int) PRE, true), received.wall())
+    /** A subscribed alive of {@code producer} stamped as it is received, at {@code received}. */
+    private static RawDelivery aliveDelivery(long producer, Stamp received) {
+        byte[] body = FeedMessages.stampedAt(FeedMessages.alive((int) producer, true), received.wall())
                 .getBytes(StandardCharsets.UTF_8);
         return new RawDelivery(
                 body,
