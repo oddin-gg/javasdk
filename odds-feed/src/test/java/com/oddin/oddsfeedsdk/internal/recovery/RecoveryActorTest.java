@@ -408,6 +408,55 @@ class RecoveryActorTest {
     }
 
     /**
+     * The client's start an hour ahead of the producer's clock, and the producer disabled before its first alive
+     * while the actor is busy: the actor handles the disable after the client has enabled the producer again, half a
+     * minute later. The disable is placed where the client made it, so the first recovery, asked at the first alive
+     * after the enable, skips nothing the session dropped meanwhile.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aDisableTheActorHandlesLateIsPlacedWhereTheClientMadeIt() throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var clock = FeedClock.following(wall);
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() + Duration.ofHours(1).toMillis());
+        var actor = actor(clock);
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.StateChanged && taken.getCount() > 0) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        actor.up();
+        long disabledAt = wall.millis();
+        producers.setProducerState(PRE, false);
+        try {
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the disable's fact taken")
+                    .isTrue();
+            wall.advance(Duration.ofSeconds(30));
+            producers.setProducerState(PRE, true);
+            wall.advance(Duration.ofSeconds(1));
+        } finally {
+            release.countDown();
+        }
+
+        Stamp now = clock.stamp();
+        actor.alive(PRE, now.wall(), now, true);
+        assertThat(api.next().after())
+                .as("from no later than the disable the client made")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /**
      * A client's start 59 s ahead, and the first alive of a producer half a minute behind the SDK's
      * clock: the first recovery starts at the producer's clock as that alive shows it at its receipt.
      * Handled alone at once; joined in one slot with the second, ten seconds later, while the actor

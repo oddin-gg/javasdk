@@ -712,6 +712,84 @@ class DisabledPeriodTest {
     }
 
     /**
+     * The same with the actor late: it handles the disable half a minute after the client made it, after the enable.
+     * The disable is placed where the client made it, so what was dropped from there is not skipped.
+     */
+    @Test
+    @Timeout(60)
+    void aStartAheadOfTheProducersClockSkipsNothingDroppedWhileItWasDisabledWhenTheDisableIsHandledLate() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(30));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.handOverChanges();
+
+        feed.alive(LIVE);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from no later than the disable the client made")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /**
+     * The same with the producer's first alive, received after the enable, handled before the facts of both changes:
+     * it caps the sessions' starts at its own receipt, after the disable, which is placed where the client made it
+     * on the producer's clock that alive showed.
+     */
+    @Test
+    @Timeout(60)
+    void aStartAheadSkipsNothingDroppedWhileDisabledWhenTheFirstAliveIsHandledBeforeTheDisable() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(30));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.alive(LIVE);
+        feed.handOverChanges();
+
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from no later than the disable the client made")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /**
+     * The client enabled the producer, and the actor handled that a quarter of a minute later: the producer's silence
+     * counts from the enable the client made, not from when the actor handled it.
+     */
+    @Test
+    @Timeout(60)
+    void theSilenceAfterAnEnableHandledLateCountsFromWhenTheClientMadeIt() {
+        upWithACheckpoint();
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(15));
+        feed.handOverChanges();
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .doesNotContain(StatusCause.ALIVE_INTERVAL_VIOLATION);
+
+        feed.advance(Duration.ofSeconds(6));
+        assertThat(feed.statuses(LIVE))
+                .extracting(ProducerStatusChange::cause)
+                .as("no alive for longer than the maximum inactivity since the enable")
+                .contains(StatusCause.ALIVE_INTERVAL_VIOLATION);
+    }
+
+    /**
      * A session that takes no snapshot completes may still hold what a completed recovery sent: its disabled start
      * goes back to where that recovery began, not to its later checkpoint.
      */

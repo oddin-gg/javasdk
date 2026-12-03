@@ -342,10 +342,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         this.tickNanos = Math.max(1, settings.tick().toNanos());
         this.statuses = new EventRecoveryStatuses(clock, counters);
         this.thread = Thread.ofPlatform().daemon().name("oddsfeed-recovery").unstarted(this::run);
-        // the client's thread posts each change, in the order it was made, with its epoch; before the machine reads
-        // the epochs it starts from, so a change is either in them or posted, and the facts wait for the thread
-        producers.listen((producerId, enabled) ->
-                postEssential(new Fact.StateChanged(producerId, enabled, producers.enableEpoch(producerId))));
+        // the client's thread posts each change, in the order it was made, with its epoch and the moment it was made;
+        // before the machine reads the epochs it starts from, so a change is either in them or posted, and the facts
+        // wait for the thread
+        producers.listen((producerId, enabled) -> postEssential(
+                new Fact.StateChanged(producerId, enabled, producers.enableEpoch(producerId), clock.stamp())));
         this.machine = new RecoveryMachine(
                 producers, settings, new Work(), new Guarded(events), clock, counters, statuses, random);
     }
@@ -925,11 +926,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     machine.resetDone(session, number, replaced);
                 case Fact.RecoverEvent(var producer, var event, var stateful, var reply) ->
                     machine.recoverEvent(producer, event, stateful, reply);
-                case Fact.StateChanged(var producer, var enabled, var epoch) -> {
+                case Fact.StateChanged(var producer, var enabled, var epoch, var at) -> {
                     if (enabled) {
-                        machine.producerEnabled(producer, epoch);
+                        machine.producerEnabled(producer, epoch, at);
                     } else {
-                        machine.producerDisabled(producer, epoch);
+                        machine.producerDisabled(producer, epoch, at);
                     }
                 }
                 case Fact.Tick() -> machine.tick();
@@ -1373,8 +1374,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         record RecoverEvent(long producerId, URN eventId, boolean stateful, CompletableFuture<@Nullable Long> reply)
                 implements Fact {}
 
-        /** The client enabled the producer, or disabled it, raising its enable epoch to {@code epoch}. */
-        record StateChanged(long producerId, boolean enabled, long epoch) implements Fact {}
+        /**
+         * The client enabled the producer, or disabled it, raising its enable epoch to {@code epoch}, at {@code at} by
+         * the SDK's clock, read on the client's thread as it made the change, however late the actor handles it.
+         */
+        record StateChanged(long producerId, boolean enabled, long epoch, Stamp at) implements Fact {}
 
         record Tick() implements Fact {}
 
