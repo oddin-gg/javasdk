@@ -1155,7 +1155,8 @@ and REST workers post facts to it; it decides and posts work out.
     recovers what the limit may have dropped. A lost queue, a lost connection and the safety net's
     reset start their gaps from it, and forget the lane's lateness with the queue. The net's window
     check reads where the reset's own drop starts, not the late start, with its reserve and the window
-    edge's minute. A genuine late start the net's gap took is given back if the reset is not made.
+    edge's margin, against the window counted back from the latest clock the alives of the last minute
+    show. A genuine late start the net's gap took is given back if the reset is not made.
   - A late start survives a disable of the producer. At the enable a genuine one joins the gap the
     enable opens, whose start is no later, so the one recovery the enable asks for covers both and
     counts as the interval's delay recovery. A lane still late after the enable shows it again and
@@ -1173,7 +1174,8 @@ and REST workers post facts to it; it decides and posts work out.
     net for the queue that replaced it.
   - A lane whose clock offset has lapsed is not on time again and asks nothing, since its ages cannot
     be judged; a feed that is closing opens no gap. A late start before the producer's stateful
-    recovery window is clamped to it when asked for, a minute past the window's start, as any gap.
+    recovery window is clamped to it when asked for, the window edge's margin past the window's start
+    (a minute, at most a quarter of the window), as any gap.
   - Known limits. (1) A session steadily behind by less than the maximum inactivity is not late, so
     what the broker drops from it (about 12 s behind at 200 messages a second in and 150 out under
     `drop-head`) is not detected; the delay gap covers spells over the limit. (2) A replay larger
