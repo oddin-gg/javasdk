@@ -384,6 +384,134 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * A high priority session 1 and a low priority session 2, which sees no snapshot complete, and a window of an
+     * hour. Session 1's queue is lost with its checkpoint an hour and a half old, and the recovery of prematch, clamped
+     * to the window, asks from the window's start and the edge's minute; session 2 took a message just before, so the
+     * recovery's messages may reach it. Returns that recovery, asked for and not completed.
+     */
+    private static Outbox.Call.Snapshot clampedRecoveryLowPriorityMayHold(Harness split) {
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        for (int i = 0; i < 540; i++) {
+            split.advance(Duration.ofSeconds(10));
+            split.alive(PRE);
+            split.alive(LIVE);
+        }
+        split.live(2, PRE, Duration.ZERO);
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        var clamped = split.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(
+                        Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        return clamped;
+    }
+
+    /** Ten seconds of alives on time. */
+    private static void tenSeconds(Harness feed) {
+        feed.advance(Duration.ofSeconds(10));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+    }
+
+    /**
+     * The recovery clamped to the window completes on session 1's marker, and session 2 discards its messages ten
+     * seconds later. The recovery that asks for them again asks from where the discarded one asked, still inside the
+     * window, not from the window's start and the edge's minute as they are ten seconds later, which would skip the
+     * first ten seconds of what the discarded one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aDiscardedRecoveryClampedToTheWindowIsAskedAgainFromWhereItAskedNotFromTheLaterEdge() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        tenSeconds(split);
+
+        split.machine.recoveryDiscarded(2, PRE, clamped.requestId());
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after()).as("from where the discarded one asked").isEqualTo(clamped.after());
+        assertThat(again.after())
+                .as("inside the window")
+                .isAfter(Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis()));
+    }
+
+    /**
+     * As above, with session 2's discard told while the clamped recovery is in flight, and its completion on session
+     * 1's marker ten seconds later, when the recovery that asks again is sent.
+     */
+    @Test
+    @Timeout(60)
+    void aRecoveryDiscardedInFlightIsAskedAgainOnceItCompletesFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        tenSeconds(split);
+        split.machine.recoveryDiscarded(2, PRE, clamped.requestId());
+        tenSeconds(split);
+
+        split.complete(clamped, 1);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after()).as("from where the discarded one asked").isEqualTo(clamped.after());
+    }
+
+    /**
+     * As above, with session 2's queue lost ten seconds after the clamped recovery completed, while it may still hold
+     * what the recovery sent.
+     */
+    @Test
+    @Timeout(60)
+    void aQueueLostWhileItMayHoldARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        tenSeconds(split);
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery it may have held asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * As above, with eight more recoveries completed after the clamped one, so the machine no longer remembers it,
+     * and session 2's discard of it told ten seconds later: the lane may still hold what it sent, and the recovery
+     * that asks for it again asks from where it asked.
+     */
+    @Test
+    @Timeout(60)
+    void aDiscardOfAForgottenRecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        for (int more = 0; more < 8; more++) {
+            split.machine.channelLost(1);
+            split.machine.channelReopened(1);
+            split.complete(split.lastSnapshot(PRE), 1);
+            split.complete(split.lastSnapshot(LIVE), 1);
+        }
+        int asked = split.snapshots(PRE).size();
+        tenSeconds(split);
+
+        split.machine.recoveryDiscarded(2, PRE, clamped.requestId());
+
+        assertThat(split.snapshots(PRE)).as("asked for again").hasSize(asked + 1);
+        assertThat(split.lastSnapshot(PRE).after())
+                .as("from where the forgotten one asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * The producer's clock goes two hours ahead of the SDK's and stays there, its alives every ten seconds: once the
      * alives on time are more than a minute old, the window counts back from the new clock alone, and the recovery
      * after a lost queue asks from the window's start and its edge's minute, an hour less that minute past the SDK's

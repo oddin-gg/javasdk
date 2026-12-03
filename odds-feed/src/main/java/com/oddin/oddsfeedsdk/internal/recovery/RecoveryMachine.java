@@ -646,6 +646,19 @@ final class RecoveryMachine {
     }
 
     /**
+     * What the recoveries whose messages a lost queue may have held asked from, the earliest: one that asks for them
+     * again asks from no later. {@link Long#MAX_VALUE} for none.
+     */
+    private static long lostAsked(Track track, SessionState session, Lane lane) {
+        long asked = heldAsked(lane);
+        Active active = track.active;
+        if (active != null && !active.awaited.contains(session.info.id())) {
+            asked = Math.min(asked, active.after);
+        }
+        return asked;
+    }
+
+    /**
      * The lane's queue lost what it held: its gap joins one from {@link #lostFrom}. A recovery whose start the
      * gap now reaches back to - whether from this loss or from where a reset handed over earlier fixed it - counts
      * as discarded by the session, as when its dispatcher tells so: what it may have discarded of it from the queue
@@ -653,6 +666,7 @@ final class RecoveryMachine {
      */
     private void lose(Track track, SessionState session, Lane lane) {
         Gap gap = openGap(lane.gap, lostFrom(track, session, lane), false);
+        gap.asked = Math.min(gap.asked, lostAsked(track, session, lane));
         lane.gap = gap;
         lane.above = false;
         int id = session.info.id();
@@ -676,6 +690,15 @@ final class RecoveryMachine {
     private static long heldFrom(Lane lane) {
         Owed owed = lane.owed;
         return owed != null && owes(lane) ? Math.min(lane.checkpoint, owed.from()) : lane.checkpoint;
+    }
+
+    /**
+     * What the earliest of the completed recoveries asked from whose messages the lane's queue may still hold, as
+     * {@link #heldFrom} says: a recovery that asks for them again asks from no later. {@link Long#MAX_VALUE} for none.
+     */
+    private static long heldAsked(Lane lane) {
+        Owed owed = lane.owed;
+        return owed != null && owes(lane) ? owed.asked() : Long.MAX_VALUE;
     }
 
     /** Whether the lane may still hold what a completed recovery sent: see {@link Lane#owed}. */
@@ -733,13 +756,16 @@ final class RecoveryMachine {
         }
     }
 
-    /** The lane may still hold what a completed recovery sent from {@code from}, until {@code until}. */
-    private static void owe(Lane lane, long from, long until) {
+    /**
+     * The lane may still hold what a completed recovery that asked from {@code asked} sent from {@code from}, until
+     * {@code until}.
+     */
+    private static void owe(Lane lane, long from, long asked, long until) {
         Owed owed = lane.owed;
         // what the session has taken of earlier ones is owed no more
         lane.owed = owed == null || lane.stamped >= owed.until()
-                ? new Owed(from, until)
-                : new Owed(Math.min(owed.from(), from), Math.max(owed.until(), until));
+                ? new Owed(from, asked, until)
+                : new Owed(Math.min(owed.from(), from), Math.min(owed.asked(), asked), Math.max(owed.until(), until));
     }
 
     /**
@@ -758,7 +784,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.markedSeq < finished.seq() && (session.info.id() == id || !finished.marked())) {
-                owe(lane, finished.from(), owedUntil(track, finished.marked()));
+                owe(lane, finished.from(), finished.asked(), owedUntil(track, finished.marked()));
             }
         }
     }
@@ -1245,7 +1271,7 @@ final class RecoveryMachine {
                 }
             } else if (!session.info.takesSnapshotComplete()) {
                 if (active.discarded.add(id)) {
-                    retryWhatWasDropped(track, session, recoveryStart(track, active));
+                    retryWhatWasDropped(track, session, recoveryStart(track, active), active.after);
                 } else {
                     droppedAgain(track, session, recoveryStart(track, active));
                 }
@@ -1266,7 +1292,7 @@ final class RecoveryMachine {
         Finished finished = finished(track, requestId);
         if (finished != null) {
             if (finished.discarded().add(id)) {
-                retryWhatWasDropped(track, session, finished.from());
+                retryWhatWasDropped(track, session, finished.from(), finished.asked());
                 downWhileDropped(track);
                 maybeRequest(track, mono());
             } else {
@@ -1311,7 +1337,7 @@ final class RecoveryMachine {
             return;
         }
         remember(lane.forgottenDiscards, requestId);
-        retryWhatWasDropped(track, session, from);
+        retryWhatWasDropped(track, session, from, heldAsked(lane));
         downWhileDropped(track);
         maybeRequest(track, mono());
     }
@@ -1400,7 +1426,7 @@ final class RecoveryMachine {
      */
     private void takeOutOfRecovery(Track track, Active active, SessionState session) {
         long mono = mono();
-        retryWhatWasDropped(track, session, recoveryStart(track, active));
+        retryWhatWasDropped(track, session, recoveryStart(track, active), active.after);
         active.awaited.remove(session.info.id());
         active.tookOut = true;
         PendingReset pending = session.pending;
@@ -1429,17 +1455,19 @@ final class RecoveryMachine {
      * so it stays open when the recovery ends. A mark of a reset not made yet is cleared: the gap stands for a
      * recovery that is missing now.
      */
-    private void retryWhatWasDropped(Track track, SessionState session, long from) {
+    private void retryWhatWasDropped(Track track, SessionState session, long from, long asked) {
         Lane lane = requireNonNull(session.lanes.get(track.id));
         Gap gap = openGap(lane.gap, from, false);
         gap.dropped = true;
+        gap.asked = Math.min(gap.asked, asked);
         lane.gap = gap;
     }
 
     /**
      * Where a recovery's messages begin: its start, or where the producer's gap it covered began, if earlier. The
      * start without the window edge's margin ({@link Active#netAfter}): the lanes and the safety net judge a recovery
-     * clamped to the window as they did before the margin.
+     * clamped to the window as they did before the margin. What the recovery asked from, which a recovery that asks
+     * for its messages again asks from no later, is {@link Active#after}.
      */
     private static long recoveryStart(Track track, Active active) {
         Gap gap = track.gap;
@@ -1956,6 +1984,11 @@ final class RecoveryMachine {
      * start has moved past the start, within that delay; a delay longer than the reissues' backoff can spend them.
      * A start the cap moves back is raised again as far as the edge, no further than where it was: a producer ahead
      * of the SDK by more than its window less the edge is asked from the edge.
+     *
+     * <p>A gap that asks again for what a recovery sent, which a session discarded or lost, starts where the
+     * recovery's messages began, before its clamp ({@link Active#netAfter}); clamped again a moment later, it would
+     * start past what that recovery asked from, and what lies between would never be asked for. It asks from no later
+     * than that recovery did ({@link Gap#asked}) while that start is inside the window.
      */
     private long after(Track track, long oldestGap) {
         long after = oldestGap;
@@ -1966,9 +1999,24 @@ final class RecoveryMachine {
         long windowStart = windowNow(track) - window;
         long edge = windowStart + edge(window);
         if (after < windowStart) {
-            return edge;
+            // a recovery that asks again for what a session discarded or lost asks from no later than the one it
+            // repeats, while that start is still inside the window: the edge, a moment on, lies past it
+            long asked = oldestAsked(track);
+            return asked >= windowStart ? Math.min(edge, asked) : edge;
         }
         return Math.max(capped(track, after), Math.min(after, edge));
+    }
+
+    /** The earliest {@link Gap#asked} of the producer's gaps, or of any of its lanes'. */
+    private long oldestAsked(Track track) {
+        long asked = track.gap == null ? Long.MAX_VALUE : track.gap.asked;
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && lane.gap != null) {
+                asked = Math.min(asked, lane.gap.asked);
+            }
+        }
+        return asked;
     }
 
     /**
@@ -2176,8 +2224,9 @@ final class RecoveryMachine {
         long start = recoveryStart(track, active);
         // a snapshot complete a session saw says all the recovery sent is published: see Lane.owed
         boolean marked = !active.seen.isEmpty();
-        Finished forgotten =
-                remember(track.finished, new Finished(active.requestId, active.seq, start, active.discarded, marked));
+        Finished forgotten = remember(
+                track.finished,
+                new Finished(active.requestId, active.seq, start, active.after, active.discarded, marked));
         if (forgotten != null) {
             forgetDiscards(track, forgotten);
         }
@@ -2198,7 +2247,7 @@ final class RecoveryMachine {
                 lane.owed = null;
                 lane.markedSeq = Math.max(lane.markedSeq, active.seq);
             } else if (lane != null) {
-                owe(lane, start, owedUntil(track, marked));
+                owe(lane, start, active.after, owedUntil(track, marked));
             }
         }
         // the API took the request, and a snapshot complete came: that says nothing against the next one
@@ -3627,6 +3676,12 @@ final class RecoveryMachine {
         boolean afterReset;
         /** Whether it stands for a recovery whose messages the session discarded, with the producer disabled. */
         boolean dropped;
+        /**
+         * What the earliest recovery whose messages the session discarded or lost asked from, {@link Long#MAX_VALUE}
+         * for none: the recovery that asks for them again asks from no later while it lies inside the window, as the
+         * window's clamp would move it past the start of what that recovery sent. See {@link #after(Track, long)}.
+         */
+        long asked = Long.MAX_VALUE;
 
         Gap(long from, long seq, boolean pendingReset) {
             this.from = from;
@@ -3768,14 +3823,17 @@ final class RecoveryMachine {
     private record Ended(long requestId, long seq) {}
 
     /**
-     * A recovery that completed: its id, its place in the order sent, where its messages began, and the sessions it
-     * did not wait for that discarded them, or lost their queue with a gap back to where they began, which a discard
-     * told again tells nothing new.
+     * A recovery that completed: its id, its place in the order sent, where its messages began, what it asked from
+     * ({@link Active#after}), and the sessions it did not wait for that discarded them, or lost their queue with a gap
+     * back to where they began, which a discard told again tells nothing new.
      */
-    private record Finished(long requestId, long seq, long from, Set<Integer> discarded, boolean marked) {}
+    private record Finished(long requestId, long seq, long from, long asked, Set<Integer> discarded, boolean marked) {}
 
-    /** What a lane may still hold of completed recoveries: see {@link Lane#owed}. */
-    private record Owed(long from, long until) {}
+    /**
+     * What a lane may still hold of completed recoveries: see {@link Lane#owed}; {@code asked} is what the earliest
+     * of them asked from.
+     */
+    private record Owed(long from, long asked, long until) {}
 
     /** The offset an alive showed, and when the SDK received it, on the monotonic clock. */
     private record Measured(ClockOffset offset, long mono) {}
