@@ -561,6 +561,50 @@ class RecoveryActorTest {
                 .noneMatch(change -> change.producerId() == PRE && change.down());
     }
 
+    /**
+     * A low priority session, which takes no snapshot completes, is still behind the payload of the producer's first
+     * recovery when eight more have completed after it, and the machine has forgotten the first. Its dispatcher
+     * discards that payload: the actor asked for it as a recovery of the producer, not of an event, so the producer
+     * goes down for it, and a recovery is asked for again from where the first began.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLowPrioritySessionsDiscardOfAForgottenRecoveryOfTheProducerAsksForItAgain() throws Exception {
+        RecoveryActor actor = actor(withInactivity(Harness.settings().maxInactivity(), Duration.ofHours(1)));
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        SessionFacts low =
+                actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        assertThat(first.after()).as("the first recovery's start").isNotNull();
+        high.snapshotComplete(PRE, first.requestId());
+        for (int more = 0; more < 8; more++) {
+            high.channelLost();
+            high.channelReopened();
+            Request again = api.next();
+            assertThat(again.path()).isEqualTo("recovery");
+            high.snapshotComplete(PRE, again.requestId());
+        }
+        long requested = actor.counters().requested();
+        assertThat(requested).as("the first and eight more").isEqualTo(9);
+
+        low.recoveryDiscarded(PRE, first.requestId());
+
+        Request retry = api.next();
+        assertThat(retry.path()).isEqualTo("recovery");
+        assertThat(retry.producer()).isEqualTo("pre");
+        assertThat(retry.after()).as("from where the first began").isEqualTo(first.after());
+        assertThat(actor.counters().requested()).isEqualTo(requested + 1);
+        assertThat(statuses)
+                .as("the producer down for the discard")
+                .anyMatch(change -> change.producerId() == PRE
+                        && change.down()
+                        && change.cause() == StatusCause.RECOVERY_DISCARDED);
+    }
+
     /** A subscribed alive of the producer stamped {@code stamp}, as the broker delivers it at {@code received}. */
     private static RawDelivery aliveDelivery(long producer, long stamp, Stamp received) {
         byte[] body = FeedMessages.stampedAt(FeedMessages.alive((int) producer, true), stamp)
