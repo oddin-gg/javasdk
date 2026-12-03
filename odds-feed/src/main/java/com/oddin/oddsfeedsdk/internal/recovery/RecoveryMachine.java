@@ -366,14 +366,16 @@ final class RecoveryMachine {
      *
      * <p>What a producer the client has disabled by then sends from now on is dropped until the enable,
      * and before its first alive its clock is not known: that alive caps the sessions' starts at the
-     * start as well, as at a {@link #producerDisabled disable} before its first alive.
+     * start as well, as at a {@link #producerDisabled disable} before its first alive. A producer the
+     * client disabled and enabled since, whose facts come after this, counts as disabled here: {@code at}
+     * is earlier than that disable, which keeps it.
      *
      * <p>A gap a session's lane got before - the connection down or its channel lost, told before
      * the start - is replaced, not joined: nothing was received before the start, so there is
      * nothing more to miss than the seed says, and joining it at the checkpoint 0 it started from
      * would ask for a full snapshot.
      */
-    void start() {
+    void start(Stamp at) {
         if (started) {
             return;
         }
@@ -391,11 +393,18 @@ final class RecoveryMachine {
         }
         for (Track track : tracks.values()) {
             if (track.lastAliveAt == 0 && !producers.enabledIn(track.id, track.stateEpoch)) {
-                // disabled before the start, as far as the machine was told: what it sends from now on is dropped
-                // until the enable, and its first alive, which comes after, places the start on its clock
-                track.disabledClock = clock.stamp();
+                // disabled before the start, as far as the machine was told, or since, with the fact to come: what
+                // it sends from the start is dropped until the enable, and its first alive, which comes after,
+                // places the start on its clock. The start as the feed made it, before its transport opened, not
+                // as the actor handles it: the actor may be far behind, and the sessions dropping meanwhile
+                track.disabledClock = at;
             }
         }
+    }
+
+    /** The feed is open now: see {@link #start(Stamp)}. */
+    void start() {
+        start(clock.stamp());
     }
 
     /**

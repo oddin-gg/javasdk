@@ -526,6 +526,58 @@ class RecoveryActorTest {
     }
 
     /**
+     * The client disables and enables a producer just after the feed started, before the actor has handled the
+     * start, and a session drops what the producer sends meanwhile; the actor handles the start half a minute later,
+     * after both changes were made. The start counts from when the feed made it, before its transport opened, not
+     * from when the actor handled it, so the first recovery, with the client's start an hour ahead of the producer's
+     * clock, skips nothing the session dropped.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aStartTheActorHandlesAfterADisableAndAnEnableCountsFromWhenTheFeedStarted() throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var clock = FeedClock.following(wall);
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() + Duration.ofHours(1).toMillis());
+        var actor = actor(clock);
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Start && taken.getCount() > 0) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        actor.start();
+        long droppedAt;
+        try {
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the start's fact taken")
+                    .isTrue();
+            producers.setProducerState(PRE, false);
+            // what the producer sends now the session drops
+            droppedAt = wall.millis();
+            wall.advance(Duration.ofSeconds(30));
+            producers.setProducerState(PRE, true);
+            wall.advance(Duration.ofSeconds(1));
+        } finally {
+            release.countDown();
+        }
+        actor.up();
+
+        Stamp now = clock.stamp();
+        actor.alive(PRE, now.wall(), now, true);
+        assertThat(api.next().after())
+                .as("from no later than what the session dropped")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(droppedAt));
+    }
+
+    /**
      * A client's start 59 s ahead, and the first alive of a producer half a minute behind the SDK's
      * clock: the first recovery starts at the producer's clock as that alive shows it at its receipt.
      * Handled alone at once; joined in one slot with the second, ten seconds later, while the actor
