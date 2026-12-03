@@ -1143,6 +1143,63 @@ class RecoveryActorTest {
                 .isNotEqualTo(first.requestId());
     }
 
+    /**
+     * An alive's slot and its fact wait while the actor is busy with a tick; the client disables and enables the
+     * producer, and an unsubscribed alive comes, which starts the slot again. The slot's fact, queued before both
+     * changes, does not hand that alive over before their facts: the machine handles it after the enable, with the
+     * producer's state heard, and tells the producer down for it, after the enable's cause.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveThatStartsItsSlotAgainAfterADisableAndAnEnableIsHandledAfterTheirFacts() throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        session.snapshotComplete(PRE, first.requestId());
+        assertThat(requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS)).down())
+                .as("up after the first recovery")
+                .isFalse();
+
+        var holds = new AtomicBoolean(true);
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.Tick && holds.compareAndSet(true, false)) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try {
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the actor busy with a tick")
+                    .isTrue();
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), true);
+            producers.setProducerState(PRE, false);
+            producers.setProducerState(PRE, true);
+            now = System.currentTimeMillis();
+            actor.alive(PRE, now, Stamp.of(now), false);
+        } finally {
+            release.countDown();
+        }
+        awaitHandled(actor);
+
+        var told = new ArrayList<ProducerStatusChange>();
+        statuses.drainTo(told);
+        assertThat(told)
+                .extracting(ProducerStatusChange::cause)
+                .as("the enable's cause, then the unsubscribed alive's")
+                .containsSubsequence(StatusCause.ENABLED_AGAIN, StatusCause.UNSUBSCRIBED);
+    }
+
     /** Until the wall clock is past {@code epochMillis}. */
     private static void awaitPast(long epochMillis) throws InterruptedException {
         while (System.currentTimeMillis() <= epochMillis) {

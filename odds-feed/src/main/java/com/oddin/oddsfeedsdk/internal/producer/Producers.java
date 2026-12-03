@@ -313,6 +313,23 @@ public final class Producers implements ProducerManager {
     }
 
     /**
+     * Whether something that arrived in {@code epoch}, one {@link #enableEpochAt} gave, came after a change of the
+     * producer later than {@code heard}, the enable epoch of the last change the listener's side has handled: a
+     * change whose epoch lies between the two. Of the changes since {@code heard} the last two are looked at; what
+     * arrived before an older one is in no epoch {@link #enabledIn} counts. False for a producer the list does not
+     * have.
+     */
+    public boolean arrivedAfterUnheardChange(long id, long epoch, long heard) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        return (now.enableEpoch() > heard && now.enableEpoch() <= epoch)
+                || (now.previousEnableEpoch() > heard && now.previousEnableEpoch() <= epoch);
+    }
+
+    /**
      * Where recovery of this producer starts, epoch millis, 0 for a full snapshot. The feed reads
      * it as it opens: a call either lands before {@link #opened}, and so before the feed reads it,
      * or, from then on, changes nothing and logs a warning. 0.0.x took it until the producer's
