@@ -1554,11 +1554,13 @@ final class RecoveryMachine {
      * first start is kept. Before the start nothing is remembered: every session starts from the seed then, which
      * the disabled time comes after. Before the producer's first alive its clock is not known, and a start ahead of
      * it, which the first alive caps, is no start for the disabled time: the first alive caps the starts at the
-     * disable as well.
+     * disable as well. A first alive received after the disable, handled before its fact, capped the starts at its
+     * own receipt: the disable is placed on the producer's clock it showed, and the disabled starts are capped there.
      *
      * @param epoch the producer's {@link Producers#enableEpoch} this change raised it to
+     * @param at when the client made the change, by the SDK's clock: the actor may handle it much later
      */
-    void producerDisabled(long producerId, long epoch) {
+    void producerDisabled(long producerId, long epoch, Stamp at) {
         Track track = known(producerId);
         if (track == null) {
             return;
@@ -1569,14 +1571,20 @@ final class RecoveryMachine {
             return;
         }
         track.disabled = true;
-        if (track.lastAliveAt == 0 && track.disabledClock == null) {
-            track.disabledClock = clock.stamp();
+        long cap = Long.MAX_VALUE;
+        if (track.lastAliveAt == 0) {
+            if (track.disabledClock == null) {
+                track.disabledClock = at;
+            }
+        } else if (track.firstClock != null && track.firstClock.mono() > at.mono()) {
+            cap = pointAt(track, at);
         }
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
                 long from = lostFrom(track, session, lane);
-                lane.disabledFrom = lane.gap == null ? from : Math.min(from, lane.gap.from);
+                from = lane.gap == null ? from : Math.min(from, lane.gap.from);
+                lane.disabledFrom = Math.min(from, cap);
             }
         }
     }
@@ -1596,8 +1604,10 @@ final class RecoveryMachine {
      * it may go now.
      *
      * @param epoch the producer's {@link Producers#enableEpoch} this change raised it to
+     * @param at when the client made the change, by the SDK's clock: the silence counts from there, not from when the
+     *     actor handles it
      */
-    void producerEnabled(long producerId, long epoch) {
+    void producerEnabled(long producerId, long epoch, Stamp at) {
         Track track = known(producerId);
         if (track == null) {
             return;
@@ -1605,7 +1615,7 @@ final class RecoveryMachine {
         // first, so the machine counts the change as heard whatever follows
         track.stateEpoch = Math.max(track.stateEpoch, epoch);
         long mono = mono();
-        track.enabledAt = mono;
+        track.enabledAt = Math.min(at.mono(), mono);
         if (!track.disabled) {
             maybeRequest(track, mono);
             return;
@@ -1631,12 +1641,12 @@ final class RecoveryMachine {
 
     /** The client disabled the producer just now: the change of the epoch the producer has now. */
     void producerDisabled(long producerId) {
-        producerDisabled(producerId, producers.enableEpoch(producerId));
+        producerDisabled(producerId, producers.enableEpoch(producerId), clock.stamp());
     }
 
     /** The client enabled the producer just now: the change of the epoch the producer has now. */
     void producerEnabled(long producerId) {
-        producerEnabled(producerId, producers.enableEpoch(producerId));
+        producerEnabled(producerId, producers.enableEpoch(producerId), clock.stamp());
     }
 
     // ---- the REST workers and the client
@@ -3769,7 +3779,10 @@ final class RecoveryMachine {
          * it again: its lanes have their disabled starts meanwhile ({@link Lane#disabledFrom}).
          */
         boolean disabled;
-        /** When the machine was last told the client enabled the producer, on the monotonic clock; 0 for never. */
+        /**
+         * When the client last enabled the producer, of the enables the machine was told of, on the monotonic clock;
+         * 0 for never.
+         */
         long enabledAt;
         /**
          * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last change of its state the machine
@@ -3778,8 +3791,9 @@ final class RecoveryMachine {
          */
         long stateEpoch;
         /**
-         * The SDK's clock at a disable the machine was told of before the producer's first alive, which places it on
-         * the producer's clock; null for none.
+         * The SDK's clock when the client made a disable the machine was told of before the producer's first alive,
+         * or at the start for a producer disabled before it, which that alive places on the producer's clock; null
+         * for none.
          */
         @Nullable
         Stamp disabledClock;

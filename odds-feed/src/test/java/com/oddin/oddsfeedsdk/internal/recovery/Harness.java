@@ -4,6 +4,7 @@ import static java.util.Objects.requireNonNull;
 
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
+import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
@@ -165,21 +166,28 @@ final class Harness {
         producers.listen(this::changed);
     }
 
-    /** A change of a producer's enabled state, as the actor hands it to the machine, with the epoch it raised. */
+    /**
+     * A change of a producer's enabled state, as the actor hands it to the machine, with the epoch it raised and the
+     * moment it was made.
+     */
     private void changed(long id, boolean enabled) {
-        changed(new Change(id, enabled, producers.enableEpoch(id)));
+        changed(change(id, enabled));
+    }
+
+    private Change change(long id, boolean enabled) {
+        return new Change(id, enabled, producers.enableEpoch(id), feedClock.stamp());
     }
 
     private void changed(Change change) {
         if (change.enabled()) {
-            machine.producerEnabled(change.id(), change.epoch());
+            machine.producerEnabled(change.id(), change.epoch(), change.at());
         } else {
-            machine.producerDisabled(change.id(), change.epoch());
+            machine.producerDisabled(change.id(), change.epoch(), change.at());
         }
     }
 
     /** A change of a producer's enabled state the client made, which the machine has not been told of yet. */
-    private record Change(long id, boolean enabled, long epoch) {}
+    private record Change(long id, boolean enabled, long epoch, Stamp at) {}
 
     private final List<Change> held = new ArrayList<>();
 
@@ -189,7 +197,7 @@ final class Harness {
      * first.
      */
     void holdChanges() {
-        producers.listen((id, enabled) -> held.add(new Change(id, enabled, producers.enableEpoch(id))));
+        producers.listen((id, enabled) -> held.add(change(id, enabled)));
     }
 
     /** The changes held tells the machine, in the order they were made, and the next ones at once again. */
