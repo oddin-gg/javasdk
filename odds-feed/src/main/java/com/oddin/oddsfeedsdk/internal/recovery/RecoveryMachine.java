@@ -2790,7 +2790,7 @@ final class RecoveryMachine {
      * before its first alive holds it at the disable as well: a start ahead of its clock, which the
      * sessions keep until that alive caps it, would let the point pass what they dropped meanwhile. The
      * disable is placed by the SDK's clock then, which that alive places on the producer's; what is
-     * published meanwhile is {@link #publishedPoint}.
+     * published meanwhile is a full snapshot, {@link #publishedPoint}.
      */
     private long resumePoint(Track track) {
         long point = heldPoint(track);
@@ -2799,18 +2799,19 @@ final class RecoveryMachine {
     }
 
     /**
-     * The resume point as the client may keep it: {@link #resumePoint}, but a full snapshot, 0, where a disable
-     * before the producer's first alive holds it back. That disable is placed by the SDK's clock, as the producer's
-     * is not known yet; in memory the first alive places it on the producer's clock, but a point the client keeps
-     * outlives the feed. A producer whose clock runs behind the SDK's stamps what it sends after the disable before
-     * the SDK's time of it, by however far behind it runs, which the SDK cannot know, so no point by the SDK's clock
-     * is safe to resume from, whatever it is taken back by. Only before the first alive, and only where the disable
-     * is earlier than the rest: a start the client set, or a session's message, is by the producer's clock.
+     * The resume point as the client may keep it: {@link #resumePoint}, but a full snapshot, 0, while a disable
+     * before the producer's first alive is not placed on its clock. That disable is placed by the SDK's clock, as the
+     * producer's is not known yet; in memory the first alive places it on the producer's clock, but a point the client
+     * keeps outlives the feed. A producer whose clock runs behind the SDK's stamps what it sends after the disable
+     * before the SDK's time of it, by however far behind it runs, which the SDK cannot know. So no point by the SDK's
+     * clock is safe to resume from, whatever it is taken back by, and no other point either: a start the client set,
+     * or a session's message, is by the producer's clock, which the SDK cannot compare with the disable's until that
+     * alive. A start a few seconds before the SDK's time of the disable still lies after what a producer a minute
+     * behind sent once disabled.
      */
     private long publishedPoint(Track track) {
         long point = heldPoint(track);
-        Stamp disabledClock = track.disabledClock;
-        return point == NO_POINT || disabledClock == null || pointAt(track, disabledClock) >= point ? point : 0;
+        return point == NO_POINT || track.disabledClock == null ? point : 0;
     }
 
     /** {@link #resumePoint} of the sessions and the producer's gap alone. */
