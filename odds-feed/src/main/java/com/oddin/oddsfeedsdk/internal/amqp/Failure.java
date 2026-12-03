@@ -124,8 +124,7 @@ enum Failure {
         if (token.isEmpty()) {
             return false;
         }
-        String upper = upperHex(text);
-        return forms(token).stream().anyMatch(form -> upper.contains(upperHex(form)));
+        return forms(token).stream().anyMatch(form -> indexOf(text, form, escapedDigits(form), 0) >= 0);
     }
 
     /**
@@ -145,29 +144,65 @@ enum Failure {
         return redacted;
     }
 
-    /**
-     * {@code text} with {@code form} replaced by {@link #TOKEN} wherever it is, the hex digits of its escapes in
-     * whatever case: both are compared with them in upper case, which keeps every character where it is.
-     */
+    /** {@code text} with {@code form} replaced by {@link #TOKEN} wherever {@link #indexOf} finds it. */
     private static String replaced(String text, String form) {
-        String upper = upperHex(text);
-        String target = upperHex(form);
-        int at = upper.indexOf(target);
+        boolean[] escaped = escapedDigits(form);
+        int at = indexOf(text, form, escaped, 0);
         if (at < 0) {
             return text;
         }
         var out = new StringBuilder();
         int from = 0;
-        for (; at >= 0; at = upper.indexOf(target, from)) {
+        for (; at >= 0; at = indexOf(text, form, escaped, from)) {
             out.append(text, from, at).append(TOKEN);
-            from = at + target.length();
+            from = at + form.length();
         }
         return out.append(text, from, text.length()).toString();
     }
 
     /**
+     * Where {@code form} is in {@code text}, from {@code from} on, or -1: every character as it is, but the hex digits
+     * of an escape {@code %XX} of the form ({@code escaped}), which match a hex digit of the text in either case. Only the form's
+     * escapes are compared so: a literal token right after a {@code %} of the text, or one with letters a hex digit
+     * can be, is compared as it is, and so is the text around an escape. What matches has the form's length, so the
+     * text's own characters are what is replaced.
+     */
+    private static int indexOf(String text, String form, boolean[] escaped, int from) {
+        int last = text.length() - form.length();
+        for (int at = Math.max(0, from); at <= last; at++) {
+            if (matches(text, at, form, escaped)) {
+                return at;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean matches(String text, int at, String form, boolean[] escaped) {
+        for (int i = 0; i < form.length(); i++) {
+            char c = text.charAt(at + i);
+            char f = form.charAt(i);
+            if (c != f && !(escaped[i] && isHex(c) && Character.toUpperCase(c) == Character.toUpperCase(f))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Which characters of {@code form} are the hex digits of an escape {@code %XX}. */
+    private static boolean[] escapedDigits(String form) {
+        var escaped = new boolean[form.length()];
+        for (int i = 0; i + 2 < form.length(); i++) {
+            if (form.charAt(i) == '%' && isHex(form.charAt(i + 1)) && isHex(form.charAt(i + 2))) {
+                escaped[i + 1] = true;
+                escaped[i + 2] = true;
+            }
+        }
+        return escaped;
+    }
+
+    /**
      * The token, and what it reads as when escaped or percent-encoded, longest first; the hex digits of the escapes
-     * in upper case, which {@link #redact} and {@link #clean} compare in any case.
+     * in upper case, which {@link #redact} and {@link #clean} compare in any case ({@link #indexOf}).
      */
     private static List<String> forms(String token) {
         var forms = new TreeSet<String>(
@@ -202,21 +237,6 @@ enum Failure {
             }
         }
         return out.toString();
-    }
-
-    /** The hex digits of the {@code %XX} escapes in upper case, the rest as it is, every character in its place. */
-    private static String upperHex(String text) {
-        if (text.indexOf('%') < 0) {
-            return text;
-        }
-        char[] chars = text.toCharArray();
-        for (int i = 0; i + 2 < chars.length; i++) {
-            if (chars[i] == '%' && isHex(chars[i + 1]) && isHex(chars[i + 2])) {
-                chars[i + 1] = Character.toUpperCase(chars[i + 1]);
-                chars[i + 2] = Character.toUpperCase(chars[i + 2]);
-            }
-        }
-        return new String(chars);
     }
 
     private static boolean isHex(char c) {
