@@ -589,6 +589,27 @@ class DelayGapTest {
         assertThat(last().after()).as("the follow-up starts there").isEqualTo(at(finished));
     }
 
+    /**
+     * As above, with the late delivery taken in the millisecond its recovery is asked for and completes, by the
+     * monotonic clock the machine reads: the clock cannot tell which came first, so the delivery counts as taken
+     * before the completion, and its own handling does not settle the completion's jump away.
+     */
+    @Test
+    void aLateDeliveryTakenInTheMillisecondOfACompletionStartsBeforeIt() {
+        long finished = quietThenLate();
+        Stamp taken = feed.feedClock.stamp();
+        feed.unsubscribed(PRE);
+        feed.complete(last(), 1);
+        assertThat(feed.feedClock.stamp().mono()).as("the same millisecond").isEqualTo(taken.mono());
+        assertThat(feed.machine.checkpoint(1, PRE)).isGreaterThan(finished);
+        takenAt(taken, finished + 100);
+        assertThat(lateFrom(1)).isEqualTo(finished);
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        assertThat(last().after()).as("the follow-up starts there").isEqualTo(at(finished));
+    }
+
     /** The same after several completions, also past the jumps a lane keeps apart. */
     @ParameterizedTest
     @ValueSource(ints = {2, RecoveryMachine.MAX_JUMPS + 2})

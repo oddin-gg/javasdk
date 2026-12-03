@@ -962,12 +962,13 @@ final class RecoveryMachine {
 
     /**
      * The checkpoint the lane had when it took a delivery at {@code taken}, on the monotonic clock, as far as the
-     * completions since moved it: the one the earliest completion after {@code taken} moved on from, since a
-     * checkpoint only moves on.
+     * completions since moved it: the one the earliest completion not before {@code taken} moved on from, since a
+     * checkpoint only moves on. A completion in the same millisecond counts as after the take, which the clock cannot
+     * tell apart: the start is then the earlier one, which repeats what the lane had finished and skips nothing.
      */
     private static long checkpointAt(Lane lane, long taken) {
         for (Jump jump : lane.jumps) {
-            if (taken < jump.at()) {
+            if (taken <= jump.at()) {
                 return Math.min(lane.checkpoint, jump.from());
             }
         }
@@ -1466,8 +1467,9 @@ final class RecoveryMachine {
      * dispatcher hands the session's deliveries to the client one at a time and posts each once it is done, in the
      * order it took them, into the one queue of the samples. A completion's jump that only an earlier delivery
      * could need is forgotten; a quiet lane keeps the jumps after its own last take, whatever its session's other
-     * lanes take, as it is late from the checkpoint it had then. A sample the full queue dropped is never handled;
-     * this passes it all the same.
+     * lanes take, as it is late from the checkpoint it had then. A jump in the millisecond of {@code taken} stays: a
+     * delivery taken in it may still come, and counts as taken before it ({@link #checkpointAt}). A sample the full
+     * queue dropped is never handled; this passes it all the same.
      */
     private static void settle(SessionState session, long taken) {
         if (taken <= session.settled) {
@@ -1476,7 +1478,7 @@ final class RecoveryMachine {
         session.settled = taken;
         for (Lane lane : session.lanes.values()) {
             long bound = lane.lastAt != 0 ? Math.min(taken, lane.lastAt) : taken;
-            lane.jumps.removeIf(jump -> jump.at() <= bound);
+            lane.jumps.removeIf(jump -> jump.at() < bound);
         }
     }
 

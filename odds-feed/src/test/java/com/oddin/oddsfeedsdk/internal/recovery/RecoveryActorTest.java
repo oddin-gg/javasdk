@@ -135,6 +135,8 @@ class RecoveryActorTest {
         session.snapshotComplete(PRE, first.requestId());
         ProducerStatusChange up = requireNonNull(statuses.poll(WAIT_SECONDS, TimeUnit.SECONDS));
         assertThat(up.down()).isFalse();
+        // a millisecond after the completion: a take in its millisecond counts as one before it
+        awaitPast(System.currentTimeMillis());
         long taken = System.currentTimeMillis();
         session.processed(PRE, taken, taken, Stamp.of(taken), 0);
         awaitHandled(actor);
@@ -2838,6 +2840,8 @@ class RecoveryActorTest {
             one.snapshotComplete(producerOf(first), first.requestId());
             two.snapshotComplete(producerOf(first), first.requestId());
         }
+        // handled before the clock moves: a take in a completion's millisecond counts as one before it
+        handledSoFar(actor, one);
         clock.advance(Duration.ofSeconds(5));
         long taken = clock.millis();
         one.processed(PRE, taken, Stamp.of(taken), 0);
