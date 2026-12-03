@@ -862,7 +862,7 @@ final class RecoveryMachine {
      * asks from no later than the earliest still inside the window.
      */
     private static Starts lostAsked(Track track, SessionState session, Lane lane) {
-        Starts asked = heldAsked(lane);
+        Starts asked = lane.lateSet ? heldAsked(lane).with(lane.lateAsked) : heldAsked(lane);
         Active active = track.active;
         if (active != null && !active.awaited.contains(session.info.id())) {
             asked = asked.with(active.after);
@@ -926,6 +926,7 @@ final class RecoveryMachine {
     private static void forgetLateness(Lane lane) {
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
         lane.genuine = false;
         lane.lastAt = 0;
         lane.age = UNKNOWN_AGE;
@@ -2085,8 +2086,10 @@ final class RecoveryMachine {
         gap.from = Math.min(gap.from, gapStart(lane.lateFrom));
         gap.lateFrom = gap.fromLate ? Math.min(gap.lateFrom, lane.lateFrom) : lane.lateFrom;
         gap.fromLate = true;
+        gap.asked = gap.asked.with(lane.lateAsked);
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
         lane.genuine = false;
     }
 
@@ -3570,6 +3573,9 @@ final class RecoveryMachine {
             // from where the lane may have lost messages while it was late, when it was
             long from = lane.lateSet ? Math.min(lane.checkpoint, lane.lateFrom) : lane.checkpoint;
             lane.gap = openGap(lane.gap, from, true);
+            if (lane.lateSet) {
+                lane.gap.asked = lane.gap.asked.with(lane.lateAsked);
+            }
             unaccepted.add(entry.getKey());
         }
         var pending = new PendingReset(unaccepted, track.id, age, ++resetSeq);
@@ -3947,6 +3953,7 @@ final class RecoveryMachine {
             lane.gap = gap;
             return;
         }
+        lane.lateAsked = lane.lateAsked.with(gap.asked);
         lateFound(track, lane, gap.lateFrom, lane.lateAt, true);
     }
 
@@ -4072,7 +4079,9 @@ final class RecoveryMachine {
      * {@code genuine} says the queue was behind on its own ({@link Lane#genuine}), and is never taken back. A lane
      * with a gap that only its lateness opened, and that no recovery in flight covers, takes it back into the
      * start: a recovery sent into the renewed backlog could be cut from the queue with it. That gap came of a
-     * genuine spell, and the start stays one.
+     * genuine spell, and the start stays one. What the recoveries asked from whose messages the queue may hold then
+     * is kept with the start ({@link Lane#lateAsked}): a start that reaches back to them asks for them again from no
+     * later than the earliest still inside the window, as a lost queue's.
      */
     private static void lateFound(Track track, Lane lane, long from, long at, boolean genuine) {
         Gap gap = lane.gap;
@@ -4080,8 +4089,10 @@ final class RecoveryMachine {
             from = Math.min(from, gap.from);
             lane.gap = null;
             genuine = true;
+            lane.lateAsked = lane.lateAsked.with(gap.asked);
         }
         lane.lateFrom = lane.lateSet ? Math.min(lane.lateFrom, from) : from;
+        lane.lateAsked = lane.lateAsked.with(heldAsked(lane));
         lane.lateSet = true;
         lane.genuine |= genuine;
         lane.lateAt = Math.max(lane.lateAt, at);
@@ -4142,9 +4153,11 @@ final class RecoveryMachine {
         gap.fromLate = true;
         gap.lateFrom = lateFrom;
         gap.onlyLate = alone;
+        gap.asked = gap.asked.with(lane.lateAsked);
         lane.gap = gap;
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
         lane.genuine = false;
         LOG.info(
                 "Producer {}: a session is on time again; it asks for what it may have missed while it was late",
@@ -4158,6 +4171,7 @@ final class RecoveryMachine {
     private static void dropLateStart(Lane lane) {
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
     }
 
     /**
@@ -4860,6 +4874,12 @@ final class RecoveryMachine {
 
         long lateFrom;
         /**
+         * What each recovery asked from whose messages the lane's queue may have held while it was late, and a queue
+         * length limit may have dropped with the rest: see {@link Gap#asked}. Kept with {@link #lateFrom}, and
+         * cleared with it.
+         */
+        Starts lateAsked = Starts.NONE;
+        /**
          * Whether a delivery of the spell waited longer than the limit with the time the session spent on replayed
          * messages taken out, or a quiet spell outlasted the limit so: the queue was behind on its own, and may have
          * dropped what a recovery from {@link #lateFrom} brings back. Without it every late delivery of the spell
@@ -4902,10 +4922,10 @@ final class RecoveryMachine {
         /** Whether it stands for a recovery whose messages the session discarded, with the producer disabled. */
         boolean dropped;
         /**
-         * What each recovery whose messages the session discarded, lost or dropped while the producer was disabled
-         * asked from: the recovery that asks for them again asks from no later than the earliest that lies inside the
-         * window, as the window's clamp would move it past the start of what that recovery sent. See {@link
-         * #after(Track, long)}.
+         * What each recovery whose messages the session discarded, lost, dropped while the producer was disabled, or
+         * may have lost to a queue length limit while it was late asked from: the recovery that asks for them again
+         * asks from no later than the earliest that lies inside the window, as the window's clamp would move it past
+         * the start of what that recovery sent. See {@link #after(Track, long)}.
          */
         Starts asked = Starts.NONE;
         /**
