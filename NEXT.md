@@ -1135,7 +1135,8 @@ and REST workers post facts to it; it decides and posts work out.
   for an alive, as every request does. An alive that comes while the client has the producer
   disabled is dropped as it comes, as its messages are, also when the actor would handle it only
   after the enable: it neither gives up a recovery nor counts as the alive a request waits for, and
-  it takes no place among the alives of the producer the actor has not taken yet. A
+  it takes no place among the alives of the producer the actor has not taken yet; nor do the alives
+  from before a disable and an enable since, which the recovery ignores. A
   second disable before an enable keeps the first start and a second enable does nothing more; a
   producer disabled before `open()` has no disabled start, as the gap every session starts with
   covers it; each enable asks for one recovery at most, under the usual limits, and no rate limit
@@ -1143,9 +1144,11 @@ and REST workers post facts to it; it decides and posts work out.
   as an essential fact, in the order the changes were made, under a lock of its own, so a disable
   and an enable between two ticks are both seen; the actor handles the disable before any message
   or alive a session takes after the enable. Each fact carries the producer's enable epoch the
-  change raised, and until the actor has handled every change the client made the producer counts
-  as disabled: the producer's epoch is ahead of the last one handled, also when a disable and an
-  enable are both still queued and the producer reads enabled. The tick skips it then, no recovery
+  change raised and the SDK's clock as the client made it, so the disable is placed and the
+  inactivity counted from the enable where the client made them, however late the actor handles
+  them. Until the actor has handled every change the client made the producer counts as disabled:
+  the producer's epoch, read with its state in one reading, is ahead of the last one handled, also
+  when a disable and an enable are both still queued and the producer reads enabled. The tick skips it then, no recovery
   of it is asked for and no status of it told, so a completion handled in that moment brings nothing
   up and no recovery goes out that covers none of the disabled time, and the safety net's last
   acceptance makes no reset then, since the enable opens a gap the net's recovery does not cover;
@@ -1155,7 +1158,10 @@ and REST workers post facts to it; it decides and posts work out.
   machine reads the epochs it starts from, the essential queue has no bound, and only a closed actor
   refuses one. A producer disabled before its first alive has no known clock, and a client's start
   ahead of that clock, which the first alive caps, would cap only to that alive: the first alive
-  caps the sessions' starts at the disable as well, so nothing dropped is skipped. A session that had taken nothing
+  caps the sessions' starts at the disable as well, so nothing dropped is skipped, and until that
+  alive the published resume point goes no further than the disable. A first alive received after
+  the enable that the actor hands over before the disable caps the disabled starts at the disable,
+  on the producer's clock it shows. A session that had taken nothing
   of the producer when it was disabled is recovered from the start it began with (the client's start,
   the initial snapshot interval's, or a full snapshot); a start the client sets after `open()` is
   ignored, so it moves nothing: more is repeated than needed, nothing is lost. 0.0.x
