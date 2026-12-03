@@ -2779,9 +2779,33 @@ final class RecoveryMachine {
      * own: the gaps it covers are open until it completes. Unclamped, so a client that resumes from
      * it misses nothing; {@link #NO_POINT} when no session receives the producer. A producer disabled
      * before its first alive holds it at the disable as well: a start ahead of its clock, which the
-     * sessions keep until that alive caps it, would let the point pass what they dropped meanwhile.
+     * sessions keep until that alive caps it, would let the point pass what they dropped meanwhile. The
+     * disable is placed by the SDK's clock then, which that alive places on the producer's; what is
+     * published meanwhile is {@link #publishedPoint}.
      */
     private long resumePoint(Track track) {
+        long point = heldPoint(track);
+        Stamp disabledClock = track.disabledClock;
+        return point == NO_POINT || disabledClock == null ? point : Math.min(point, pointAt(track, disabledClock));
+    }
+
+    /**
+     * The resume point as the client may keep it: {@link #resumePoint}, but a full snapshot, 0, where a disable
+     * before the producer's first alive holds it back. That disable is placed by the SDK's clock, as the producer's
+     * is not known yet; in memory the first alive places it on the producer's clock, but a point the client keeps
+     * outlives the feed. A producer whose clock runs behind the SDK's stamps what it sends after the disable before
+     * the SDK's time of it, by however far behind it runs, which the SDK cannot know, so no point by the SDK's clock
+     * is safe to resume from, whatever it is taken back by. Only before the first alive, and only where the disable
+     * is earlier than the rest: a start the client set, or a session's message, is by the producer's clock.
+     */
+    private long publishedPoint(Track track) {
+        long point = heldPoint(track);
+        Stamp disabledClock = track.disabledClock;
+        return point == NO_POINT || disabledClock == null || pointAt(track, disabledClock) >= point ? point : 0;
+    }
+
+    /** {@link #resumePoint} of the sessions and the producer's gap alone. */
+    private long heldPoint(Track track) {
         long point = track.gap == null ? Long.MAX_VALUE : track.gap.from;
         boolean any = false;
         for (SessionState session : sessions.values()) {
@@ -2792,11 +2816,7 @@ final class RecoveryMachine {
                 point = Math.min(point, lane.gap == null ? held : Math.min(lane.gap.from, held));
             }
         }
-        if (!any) {
-            return NO_POINT;
-        }
-        Stamp disabledClock = track.disabledClock;
-        return disabledClock == null ? point : Math.min(point, pointAt(track, disabledClock));
+        return any ? point : NO_POINT;
     }
 
     /**
@@ -2812,7 +2832,7 @@ final class RecoveryMachine {
             return;
         }
         for (Track track : tracks.values()) {
-            long point = resumePoint(track);
+            long point = publishedPoint(track);
             Gap gap = track.gap;
             if (point == NO_POINT && closing && gap != null) {
                 // every session closed at shutdown, before what the producer's gap says they
