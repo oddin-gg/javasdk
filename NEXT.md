@@ -1191,8 +1191,9 @@ and REST workers post facts to it; it decides and posts work out.
     `drop-head`) is not detected; the delay gap covers spells over the limit. (2) A replay larger
     than the queue's length limit plus the prefetch is itself cut at the head, and no recovery
     refills that. (3) A recovery asked right after a completion, or a loss handled then, goes from
-    before that completion when the session still held samples taken before it, so it is larger
-    than needed and repeats messages, and misses none. (4) A client slower than a second on each
+    before that completion when the session still held samples taken before it, or taken in the same
+    millisecond, which the clock cannot order, so it is larger than needed and repeats messages, and
+    misses none. (4) A client slower than a second on each
     replayed message has the rest counted as its queue's own, one recovery an interval while it is
     that slow; the same for more than eight separate replays within one wait, or a replayed
     message's fact dropped from the full sample queue. (5) A message stamped long before it is
