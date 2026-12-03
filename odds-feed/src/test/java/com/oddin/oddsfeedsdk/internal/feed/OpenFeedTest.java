@@ -427,8 +427,11 @@ class OpenFeedTest {
 
                 // delivered while the producer is disabled; the dispatcher's thread, not started yet, decodes it later,
                 // and hands it to the actor before live's, delivered after the enabling: once the actor takes live's
-                // slot, it has taken prematch's too
-                alives.accept(aliveDelivery(PRE, clock.stamp()));
+                // slot, it has taken prematch's too. Received after the first alive, so the producer's last message
+                // would move to it, were it read as an alive of the producer enabled
+                var now = clock.stamp();
+                var delayed = new Stamp(Math.max(now.wall(), first.wall() + 1), now.mono());
+                alives.accept(aliveDelivery(PRE, delayed));
                 producers.setProducerState(PRE, true);
                 alives.accept(aliveDelivery(LIVE, clock.stamp()));
                 alives.start();
@@ -439,6 +442,10 @@ class OpenFeedTest {
                         .as("handed over for the producer's clock alone")
                         .hasValue(1);
                 assertThat(producers.isProducerDown(PRE)).as("prematch down").isTrue();
+                var prematch = requireNonNull(producers.getProducer(PRE));
+                assertThat(prematch.getLastMessageTimestamp())
+                        .as("the producer's last message: the first alive, not the one delivered while disabled")
+                        .isEqualTo(first.wall());
 
                 var second = requireNonNull(
                         recoveries.poll(WAIT_SECONDS, TimeUnit.SECONDS), "the recovery of the disabled time");
