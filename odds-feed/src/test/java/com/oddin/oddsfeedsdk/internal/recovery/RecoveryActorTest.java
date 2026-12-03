@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.stream.LongStream;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -603,6 +604,26 @@ class RecoveryActorTest {
                 .anyMatch(change -> change.producerId() == PRE
                         && change.down()
                         && change.cause() == StatusCause.RECOVERY_DISCARDED);
+    }
+
+    /**
+     * Seventy alives of a producer joined in one slot while the actor is busy: the slot keeps the newest sixty-four
+     * for their offsets, as the machine keeps no more, and the first apart. The machine's own cap hides the slot's
+     * from anything the machine does, so the slot is looked at directly: it bounds what a flood holds.
+     */
+    @Test
+    void anAliveSlotKeepsTheNewestSixtyFourAlivesOfAFlood() {
+        var first = new RecoveryActor.AliveSlot.Seen(1, 1, Stamp.of(1), true, 0);
+        var slot = new RecoveryActor.AliveSlot(first);
+        slot.add(first);
+        for (long stamp = 2; stamp <= 70; stamp++) {
+            slot.add(new RecoveryActor.AliveSlot.Seen(stamp, stamp, Stamp.of(stamp), true, 0));
+        }
+        assertThat(slot.all())
+                .as("the newest sixty-four, oldest first")
+                .extracting(RecoveryActor.AliveSlot.Seen::generatedAt)
+                .containsExactlyElementsOf(LongStream.rangeClosed(7, 70).boxed().toList());
+        assertThat(slot.first()).as("the first, kept apart").isEqualTo(first);
     }
 
     /** A subscribed alive of the producer stamped {@code stamp}, as the broker delivers it at {@code received}. */

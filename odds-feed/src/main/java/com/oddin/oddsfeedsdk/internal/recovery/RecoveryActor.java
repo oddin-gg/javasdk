@@ -1142,9 +1142,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * producer (see {@link RecoveryMachine#clockSeen}), the first, received earliest, and the one that
      * shows the producer's clock earliest at its own receipt. And every alive, the newest {@link
      * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by
-     * (see {@link RecoveryMachine#offsetSeen}). Guarded by its map's compute.
+     * (see {@link RecoveryMachine#offsetSeen}). Guarded by its map's compute. Not private for a test: the machine
+     * keeps no more offsets either, so the slot's own cap, which bounds what a flood holds, shows nowhere else.
      */
-    private static final class AliveSlot {
+    static final class AliveSlot {
         record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
             /** The producer's clock as this alive shows it at its receipt, as the machine places a point. */
             long point() {
