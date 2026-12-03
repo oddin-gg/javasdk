@@ -2423,11 +2423,14 @@ final class RecoveryMachine {
     /**
      * Whether the only gaps the producer has are those that lateness alone opened, and either the last recovery of
      * such a gap went out less than {@link #DELAY_RECOVERY_EVERY} maximum inactivities ago ({@link
-     * Track#delayNotBefore}) or the lane of one is late now: at most one recovery of what lateness may have dropped
-     * goes out in that time, whatever became of the last, so a retry after a refusal waits for it too; and none goes
-     * into a lane that has taken nothing for longer than the limit since the last look at the clock, or keeps a late
-     * start beside the gap, which the next look takes the gap back into. A gap of any other cause, the producer's own
-     * included, is asked for as soon as the ordinary rules allow, and takes the delay gap with it.
+     * Track#delayNotBefore}) or a lane of the producer is late now: at most one recovery of what lateness may have
+     * dropped goes out in that time, whatever became of the last, so a retry after a refusal waits for it too; and
+     * none goes out while a lane that receives it has taken nothing for longer than the limit since the last look at
+     * the clock, or keeps a late start. The recovery goes to every session that receives the producer, and would land
+     * behind the backlog of a late one, whose snapshot complete the queue's limit could drop with it: a lane with a
+     * gap takes the gap back into its late start at the next look, and one without waits for its own gap, which the
+     * same recovery then covers. A gap of any other cause, the producer's own included, is asked for as soon as the
+     * ordinary rules allow, and takes the delay gap with it.
      */
     private boolean delayHeld(Track track, long mono) {
         if (track.gap != null) {
@@ -2437,15 +2440,18 @@ final class RecoveryMachine {
         boolean late = false;
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
-            if (lane != null && lane.gap != null) {
+            if (lane == null) {
+                continue;
+            }
+            if (lane.gap != null) {
                 if (!lane.gap.onlyLate) {
                     return false;
                 }
                 delayOnly = true;
-                // quiet now, or late again since the gap opened (a recovery that covered it ended meanwhile): the
-                // next tick takes the gap back
-                late |= quiet(track, lane, mono) || lane.lateSet;
             }
+            // quiet now, or keeping a late start: late again since its gap opened (a recovery that covered it ended
+            // meanwhile), or still late while another lane caught up
+            late |= quiet(track, lane, mono) || lane.lateSet;
         }
         return delayOnly && (mono < track.delayNotBefore || late);
     }

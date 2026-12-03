@@ -1152,8 +1152,11 @@ and REST workers post facts to it; it decides and posts work out.
   - One such recovery goes out per producer per three maximum inactivities, from when the last went
     out, whatever became of it, so a refused one waits for the interval, and a consumer that keeps
     flapping costs one recovery in that time, not one for each spell. No failure is counted for it.
-    A gap of any other cause, the producer's own included, is asked for as soon as the ordinary rules
-    allow and takes the delay gap with it.
+    It goes to every session that receives the producer, so it also waits while any of them is late
+    or quiet: it would land behind that session's backlog, whose `snapshot_complete` the limit could
+    drop with it. Once they are all on time, one recovery covers every late start. A gap of any other
+    cause, the producer's own included, is asked for as soon as the ordinary rules allow and takes the
+    delay gap with it.
   - The late start lowers the producer's resume point, so a restart from `getTimestampForRecovery()`
     recovers what the limit may have dropped. A lost queue, a lost connection and the safety net's
     reset start their gaps from it, and forget the lane's lateness with the queue. The net's window
@@ -1194,8 +1197,9 @@ and REST workers post facts to it; it decides and posts work out.
     handled only after an on-time recovery went out, behind more than a thousand samples in a turn or
     behind an essential fact, makes one recovery into a backlog, at most one an interval. (7) A
     session that keeps a late start and gives no sample since, stalled or its offset lapsed, keeps the
-    producer down until it does. The interval of three, the eight episodes and the second's bounds
-    are chosen values, not measured ones; nothing has run against a real broker's queue limit.
+    producer down until it does, and holds back the delay recovery of the other sessions with it.
+    The interval of three, the eight episodes and the second's bounds are chosen values, not measured
+    ones; nothing has run against a real broker's queue limit.
 - A producer the client disables with `setProducerState` and enables again misses what it sent
   meanwhile: the sessions' dispatchers drop its messages, a live one without a word to the recovery.
   At the disable each session that receives the producer remembers where it had got to, its
