@@ -4191,7 +4191,7 @@ class RecoveryActorTest {
         assertThat(done).isNotNull();
         assertThat(requireNonNull(done).replaced()).isTrue();
         assertThat(done.ended()).as("the queue the reset closed").isEqualTo(4);
-        assertThat(done.epoch()).as("the queue the session reads now").isEqualTo(7);
+        assertThat(done.queueEpoch()).as("the queue the session reads now").isEqualTo(7);
     }
 
     @Test

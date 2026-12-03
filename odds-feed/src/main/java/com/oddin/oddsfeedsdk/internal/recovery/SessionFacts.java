@@ -17,7 +17,7 @@ public interface SessionFacts {
      *     producer's now at receipt when the message is stamped ahead of it
      * @param taken when the dispatcher took it from the session's queue, both readings of the SDK's
      *     clock, so its age includes the broker's backlog and the session's own
-     * @param epoch the epoch of the queue it came from, its delivery's: one of a queue lost or
+     * @param queueEpoch the epoch of the queue it came from, its delivery's: one of a queue lost or
      *     replaced since still moves the checkpoint, but says nothing of how late the session is now
      * @param requestId the request id it carries, which makes it a recovery's snapshot message; 0
      *     for a live message, which carries none
@@ -25,11 +25,13 @@ public interface SessionFacts {
      *     {@code taken}: the time the session spent on a replayed message is what excuses the wait of what
      *     queued behind it
      */
-    void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId, long done);
+    void processed(
+            long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, long requestId, long done);
 
     /** With no end of its handling known: it counts as handled at its take, so it took the session no time. */
-    default void processed(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId) {
-        processed(producerId, generatedAt, markAt, taken, epoch, requestId, taken.mono());
+    default void processed(
+            long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, long requestId) {
+        processed(producerId, generatedAt, markAt, taken, queueEpoch, requestId, taken.mono());
     }
 
     /**
@@ -46,10 +48,10 @@ public interface SessionFacts {
     }
 
     /**
-     * The session has finished an alive from its own queue; {@code markAt} and {@code epoch} are as
+     * The session has finished an alive from its own queue; {@code markAt} and {@code queueEpoch} are as
      * for {@link #processed}.
      */
-    void alive(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed);
+    void alive(long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, boolean subscribed);
 
     /** Of no queue the dispatcher names: as for {@link #processed}. */
     default void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
@@ -61,8 +63,8 @@ public interface SessionFacts {
         alive(producerId, generatedAt, generatedAt, taken, subscribed);
     }
 
-    /** The session has taken a snapshot complete from the queue of {@code epoch}. */
-    void snapshotComplete(long producerId, long requestId, long epoch);
+    /** The session has taken a snapshot complete from the queue of {@code queueEpoch}. */
+    void snapshotComplete(long producerId, long requestId, long queueEpoch);
 
     /** Of no queue the dispatcher names: as for {@link #processed}. */
     default void snapshotComplete(long producerId, long requestId) {
@@ -84,10 +86,10 @@ public interface SessionFacts {
      * checkpoint past what the old queue dropped. A reconnect is reported by the connection, and the
      * safety net's own resets need no telling.
      *
-     * @param epoch the epoch of the queue lost: a delivery of it, or of an earlier one, handled after
+     * @param queueEpoch the epoch of the queue lost: a delivery of it, or of an earlier one, handled after
      *     this is of a queue that is gone
      */
-    void channelLost(long epoch);
+    void channelLost(long queueEpoch);
 
     /** Of no queue the transport names: the loss changes no epoch the actor knows. */
     default void channelLost() {
@@ -100,9 +102,9 @@ public interface SessionFacts {
      * this is posted, since what the feed sent would reach no queue. Post it when the transport says
      * so: {@code ChannelEvents.reopened(long)}.
      *
-     * @param epoch the epoch of the queue bound: a delivery of a later one is of its replacement
+     * @param queueEpoch the epoch of the queue bound: a delivery of a later one is of its replacement
      */
-    void channelReopened(long epoch);
+    void channelReopened(long queueEpoch);
 
     /** Of no queue the transport names: the bind changes no epoch the actor knows. */
     default void channelReopened() {
