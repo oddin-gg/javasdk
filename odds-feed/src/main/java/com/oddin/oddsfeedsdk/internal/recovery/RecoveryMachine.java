@@ -155,7 +155,8 @@ final class RecoveryMachine {
      * it: an alive delayed in transit makes the earliest clock of the minute ({@link #windowNow}) read early by its
      * delay, and a start at the window's very edge by that clock would lie before the API's window, and be refused.
      * A reissue after a refusal counts back from the latest clock of the minute instead ({@link #windowClock}), which
-     * an alive delayed in transit reads early only when it is the latest. The cost is up to a minute at the edge of a gap
+     * an alive delayed in transit reads early only when it is the latest, but no later than this margin past the
+     * earliest, which an alive stamped ahead would move on by its lead. The cost is up to a minute at the edge of a gap
      * that began before the window. A start inside the window is not moved: see {@link #after(Track, long)}. At most
      * a quarter of the window: see {@link #edge}.
      */
@@ -2095,10 +2096,20 @@ final class RecoveryMachine {
      * before the API's: asked for as it is again, it would be refused again while that alive is among those of the
      * minute. By the latest clock, such a start is clamped to the edge past the window's start. A first request
      * keeps the earliest, so an alive stamped ahead moves its start past nothing the producer sent; a reissue after a
-     * refusal gives that up, and asks from up to that alive's lead later.
+     * refusal gives that up, but by no more than the edge's margin: the latest clock counts no later than that margin
+     * past the earliest. The cost: an alive delayed in transit by more than twice the margin can still be refused, as
+     * the start asked from is then before the API's window, while it is among the alives of the minute.
      */
     private long windowClock(Track track) {
-        return track.refused ? latestNow(track) : windowNow(track);
+        long earliest = windowNow(track);
+        if (!track.refused) {
+            return earliest;
+        }
+        // an alive stamped ahead in the minute reads the latest clock ahead by its whole lead, near the end of time
+        // by a long's whole range: a start counted back from there would lie in the producer's future, and its
+        // snapshot_complete would close the gap over what was never asked for. The edge's margin past the earliest
+        // still covers an alive delayed in transit by up to it
+        return Math.min(latestNow(track), saturated(earliest, edge(window(track))));
     }
 
     /**

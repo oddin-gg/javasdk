@@ -345,6 +345,74 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * The first recovery's gap is ninety minutes old, the window an hour, the producer on time, and one alive of the
+     * minute is stamped two hours ahead. The first request asks from the window's start by the earliest clock and the
+     * edge's minute. Refused, its reissue counts the window back from the latest clock, which that alive reads two hours
+     * ahead: bounded to the edge's minute past the earliest, it asks from two edge minutes past the window's start
+     * by the producer's clock, inside the API's window and before the producer's now, not from an hour in its future.
+     */
+    @Test
+    @Timeout(60)
+    void aReissueAfterARefusalWithAnAliveStampedTwoHoursAheadAsksFromNoLaterThanTheEarliestClocksEdge() {
+        var feed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(90)), false, 60);
+        try (var alives = new AliveChannel(feed)) {
+            feed.open(1, MessageInterest.ALL);
+            feed.machine.start();
+            alives.alive(feed.now());
+            feed.advance(Duration.ofSeconds(10));
+            alives.alive(feed.now() + Duration.ofHours(2).toMillis());
+            feed.machine.connectionUp();
+
+            var first = feed.lastSnapshot(PRE);
+            assertThat(first.after())
+                    .as("the first request: the window's start by the earliest clock, and the edge's minute")
+                    .isEqualTo(Instant.ofEpochMilli(
+                            feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+
+            feed.refuse(first);
+            feed.advance(Duration.ofSeconds(5));
+            alives.alive(feed.now());
+            var again = feed.lastSnapshot(PRE);
+            assertThat(again.requestId()).as("asked for again").isNotEqualTo(first.requestId());
+            assertThat(again.after())
+                    .as("the earliest clock's window start and two edge minutes, not the latest clock's")
+                    .isEqualTo(Instant.ofEpochMilli(
+                            feed.now() - Duration.ofHours(1).toMillis() + 2 * EDGE.toMillis()));
+            assertThat(again.after()).as("never past the producer's now").isBefore(Instant.ofEpochMilli(feed.now()));
+        }
+    }
+
+    /**
+     * As above, with the alive of the minute stamped near the end of time, which the latest clock reads as the largest
+     * long: the reissue asks from the same start, not from the end of time.
+     */
+    @Test
+    @Timeout(60)
+    void aReissueAfterARefusalWithAnAliveStampedNearTheEndOfTimeAsksFromNoLaterThanTheEarliestClocksEdge() {
+        var feed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(90)), false, 60);
+        feed.open(1, MessageInterest.ALL);
+        feed.machine.start();
+        feed.alive(PRE);
+        feed.advance(Duration.ofSeconds(10));
+        feed.machine.alive(PRE, Long.MAX_VALUE - 1_000, feed.now(), feed.feedClock.stamp(), true);
+        feed.machine.connectionUp();
+
+        var first = feed.lastSnapshot(PRE);
+        assertThat(first.after())
+                .as("the first request: the window's start by the earliest clock, and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+
+        feed.refuse(first);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(first.requestId());
+        assertThat(again.after())
+                .as("the earliest clock's window start and two edge minutes, not the end of time")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + 2 * EDGE.toMillis()));
+    }
+
+    /**
      * The producer is steadily sixty minutes and ten seconds ahead of the SDK, the window an hour, and one alive was
      * thirty seconds in transit: the window's start by the earliest clock lies before the SDK's clock, the edge's
      * minute past it after. The recovery asks from the window's start and the edge's minute, after the SDK's clock,
