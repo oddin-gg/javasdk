@@ -912,19 +912,21 @@ class DelayGapInvariantTest {
 
         /**
          * The alives the alive dispatcher held hand over, as the actor hands them to the machine: each in the enable
-         * epoch its producer had as it was delivered, dropped when the producer was disabled then, or was disabled and
-         * enabled since, as by a blink of this second.
+         * epoch its producer had as it was delivered. One delivered when the producer was disabled, or that was
+         * disabled and enabled since, as by a blink of this second, gives its offset alone: a sample of the producer's
+         * clock, no alive, and no evidence of a lane's lateness.
          */
         private void handOverAlives() {
             for (HeldAlive alive : heldAlives) {
                 long p = alive.producer();
                 long epoch = h.producers.enableEpochAt(p, alive.stateChanges());
                 if (!h.producers.enabledIn(p, epoch)) {
-                    note("an alive of " + p + " delivered in a disabled enable epoch: dropped");
+                    note("an alive of " + p + " delivered in a disabled enable epoch: its offset alone");
+                    call(() -> m.offsetSeen(p, alive.gen(), alive.received()));
                     continue;
                 }
                 call(() -> {
-                    m.offsetSeen(p, alive.gen(), alive.received(), epoch);
+                    m.offsetSeen(p, alive.gen(), alive.received());
                     m.clockSeen(p, alive.gen(), alive.gen(), alive.received(), epoch);
                     m.alive(p, alive.gen(), alive.gen(), alive.received(), true, epoch);
                 });
