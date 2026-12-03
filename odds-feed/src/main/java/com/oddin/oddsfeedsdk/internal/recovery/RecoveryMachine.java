@@ -2759,7 +2759,9 @@ final class RecoveryMachine {
      * only in its queue - or, earlier, of where a completed recovery began that such a session may
      * still hold unprocessed, as {@link #heldFrom} says. A recovery in flight needs nothing of its
      * own: the gaps it covers are open until it completes. Unclamped, so a client that resumes from
-     * it misses nothing; {@link #NO_POINT} when no session receives the producer.
+     * it misses nothing; {@link #NO_POINT} when no session receives the producer. A producer disabled
+     * before its first alive holds it at the disable as well: a start ahead of its clock, which the
+     * sessions keep until that alive caps it, would let the point pass what they dropped meanwhile.
      */
     private long resumePoint(Track track) {
         long point = track.gap == null ? Long.MAX_VALUE : track.gap.from;
@@ -2772,7 +2774,11 @@ final class RecoveryMachine {
                 point = Math.min(point, lane.gap == null ? held : Math.min(lane.gap.from, held));
             }
         }
-        return any ? point : NO_POINT;
+        if (!any) {
+            return NO_POINT;
+        }
+        Stamp disabledClock = track.disabledClock;
+        return disabledClock == null ? point : Math.min(point, pointAt(track, disabledClock));
     }
 
     /**
