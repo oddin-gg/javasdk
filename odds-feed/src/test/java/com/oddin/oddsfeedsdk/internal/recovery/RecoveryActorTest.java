@@ -47,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -591,6 +592,35 @@ class RecoveryActorTest {
         }
         long requested = actor.counters().requested();
         assertThat(requested).as("the first and eight more").isEqualTo(9);
+
+        // a discard of a request this feed never asked for, on the same lane, which still owes the first's payload:
+        // the machine would ask for it again as for a forgotten one, so the actor marks nothing with it. An alive of
+        // the other session posted after an essential fact, as a discard and a completion are, shows when the actor
+        // has had it: the samples wait for the essential facts, and are not joined as the alives of the channel are
+        var discards = new CopyOnWriteArrayList<RecoveryActor.Fact.RecoveryDiscarded>();
+        var alivesHandled = new Semaphore(0);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.RecoveryDiscarded discard) {
+                discards.add(discard);
+            } else if (fact instanceof RecoveryActor.Fact.SessionAlive) {
+                alivesHandled.release();
+            }
+        };
+        long beforeDiscard = System.currentTimeMillis();
+        high.alive(PRE, beforeDiscard, Stamp.of(beforeDiscard), true);
+        assertThat(alivesHandled.tryAcquire(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the alive after the last completion handled")
+                .isTrue();
+        assertThat(producers.isProducerDown(PRE)).as("the producer up").isFalse();
+        low.recoveryDiscarded(PRE, first.requestId() + 1_000_000);
+        long afterDiscard = System.currentTimeMillis();
+        high.alive(PRE, afterDiscard, Stamp.of(afterDiscard), true);
+        assertThat(alivesHandled.tryAcquire(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("the alive after the discard handled")
+                .isTrue();
+        assertThat(actor.counters().requested()).as("nothing asked for").isEqualTo(requested);
+        assertThat(producers.isProducerDown(PRE)).as("the producer still up").isFalse();
+        assertThat(discards).as("no discard handled").isEmpty();
 
         low.recoveryDiscarded(PRE, first.requestId());
 
