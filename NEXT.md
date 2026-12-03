@@ -882,7 +882,10 @@ and REST workers post facts to it; it decides and posts work out.
   window (15 seconds of a one minute window): an alive delayed in transit
   makes the earliest clock read early by its delay, and a start at the window's very edge by
   that clock would lie before the API's window and be refused. The cost is up to that margin at
-  the edge of a gap that began before the window. Only a start before the window's start by the
+  the edge of a gap that began before the window, and no more: the clamped start goes no later
+  than the earliest start inside the window of the producer's gap or of any lane's gap, and of
+  the recoveries a lane's gap asks for again, so a gap that began inside the window keeps its
+  start beside one older than it. Only a start before the window's start by the
   earliest clock is clamped; one inside the window, in its first margin too, is asked for whole,
   since with the clocks in sync all of it can be recovered and moving it would lose what lies
   between for sure. Such a start within an alive's delay of the window's edge lies before the
@@ -891,8 +894,13 @@ and REST workers post facts to it; it decides and posts work out.
   of the minute instead, with the edge's margin on top: by it such a start lies before the
   window, and the reissue asks from the edge, inside the API's window. One refusal remains. The
   first request keeps the earliest clock, so an alive stamped ahead moves its start past nothing
-  the producer sent; a reissue after a refusal gives that up and can ask from up to that alive's
-  lead later. A completion, and a recovery that starts a new streak (after the cool-down, an
+  the producer sent; a reissue after a refusal gives that up, but by no more than the edge's
+  margin: the latest clock counts no later than that margin past the earliest, so an alive
+  stamped ahead in the minute, near the end of time too, cannot put the reissue's start in the
+  producer's future. The cost of the bound: an alive delayed in transit by more than twice the
+  margin can still be refused until it leaves the minute, and a failure with an alive stamped
+  ahead in the minute can lose at most about twice the margin of a gap that began before
+  the window. A completion, and a recovery that starts a new streak (after the cool-down, an
   alive after inactivity, or nothing missing), go back to the earliest clock. What the machine
   counts the recovery's messages from and the safety net's check are not changed by it. A
   start the cap at the producer's now moves back is raised again up to the
