@@ -693,9 +693,9 @@ class RecoveryActorTest {
     }
 
     /**
-     * An alive that came while the client had the producer disabled is dropped as it comes: handled once the client
-     * has enabled the producer again, it would be no alive read since the enabling. The producer, whose first
-     * recovery completed while it was disabled, stays down at the ticks after the enable, and comes up once the
+     * An alive that came while the client had the producer disabled tells the producer's clock alone: handed over
+     * after the client has enabled the producer again, it is no alive read since the enabling. The producer, whose
+     * first recovery completed while it was disabled, stays down at the ticks after the enable, and comes up once the
      * recovery of what it dropped while it was disabled completes.
      */
     @Test
@@ -727,7 +727,9 @@ class RecoveryActorTest {
         now = System.currentTimeMillis();
         actor.alive(PRE, now, Stamp.of(now), true);
         awaitIdle(actor);
-        assertThat(alivesHandled).as("dropped as it came").hasValue(0);
+        assertThat(alivesHandled)
+                .as("handed over for the producer's clock alone")
+                .hasValue(1);
         producers.setProducerState(PRE, true);
         released.set(true);
         assertThat(ticksAfter.await(WAIT_SECONDS, TimeUnit.SECONDS))
@@ -748,9 +750,9 @@ class RecoveryActorTest {
     /**
      * An alive the broker delivered while the client had the producer disabled, which the alive dispatcher decodes
      * and hands to the actor only once the client has enabled the producer again, counts in the enable epoch it was
-     * delivered in: it is dropped as it comes, so it is no alive read since the enabling. The producer, whose first
-     * recovery completed while it was disabled, stays down at the ticks after it, and comes up once the recovery of
-     * what it dropped while it was disabled completes.
+     * delivered in: it tells the producer's clock alone, so it is no alive read since the enabling. The producer,
+     * whose first recovery completed while it was disabled, stays down at the ticks after it, and comes up once the
+     * recovery of what it dropped while it was disabled completes.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -826,7 +828,9 @@ class RecoveryActorTest {
                     .as("ticks after the alive was handed over")
                     .isTrue();
         }
-        assertThat(alivesHandled).as("dropped as it came").hasValue(0);
+        assertThat(alivesHandled)
+                .as("handed over for the producer's clock alone")
+                .hasValue(1);
         assertThat(statuses).as("nothing told up").noneMatch(change -> change.producerId() == PRE && !change.down());
         assertThat(producers.isProducerDown(PRE)).isTrue();
 
@@ -1002,10 +1006,10 @@ class RecoveryActorTest {
     @Test
     void anAliveSlotKeepsTheNewestSixtyFourAlivesOfAFlood() {
         var first = new RecoveryActor.AliveSlot.Seen(1, 1, Stamp.of(1), true, 0);
-        var slot = new RecoveryActor.AliveSlot(first);
-        slot.add(first);
+        var slot = new RecoveryActor.AliveSlot();
+        slot.add(first, true);
         for (long stamp = 2; stamp <= 70; stamp++) {
-            slot.add(new RecoveryActor.AliveSlot.Seen(stamp, stamp, Stamp.of(stamp), true, 0));
+            slot.add(new RecoveryActor.AliveSlot.Seen(stamp, stamp, Stamp.of(stamp), true, 0), true);
         }
         assertThat(slot.all())
                 .as("the newest sixty-four, oldest first")
@@ -1031,8 +1035,8 @@ class RecoveryActorTest {
 
     /**
      * Alives of one producer the actor has not taken yet share a slot, which keeps only some of them. One the alive
-     * channel received while the client had the producer disabled is dropped as it arrives, so it takes no place in
-     * the slot of those received after the enable: the first unsubscribed alive since the enable is handed over and
+     * channel received while the client had the producer disabled tells the producer's clock alone, so it takes no
+     * place among those received after the enable: the first unsubscribed alive since the enable is handed over and
      * gives up the recovery the producer accepted before and lost, and the next is asked for.
      */
     @Test

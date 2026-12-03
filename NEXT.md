@@ -1136,10 +1136,12 @@ and REST workers post facts to it; it decides and posts work out.
   The inactivity counts from the enable, also for a producer disabled before `open()`: the alives
   the recovery ignored while the producer was disabled do not make it silent, and its request waits
   for an alive, as every request does. An alive that comes while the client has the producer
-  disabled is dropped as it comes, as its messages are, also when the actor would handle it only
-  after the enable: it neither gives up a recovery nor counts as the alive a request waits for, and
-  it takes no place among the alives of the producer the actor has not taken yet; nor do the alives
-  from before a disable and an enable since, which the recovery ignores. An alive that comes after
+  disabled counts for its offset alone, also when the actor would handle it only after the enable:
+  the offset is kept for the stateful recovery window's start, as the producer's clock runs whatever
+  the client's state of it, but the alive neither gives up a recovery nor counts as the alive a
+  request waits for, caps no session's start before the producer's first alive, and takes no place
+  among the alives of the producer the actor has not taken yet; nor do the alives from before a
+  disable and an enable since, which the recovery ignores but for their offsets. An alive that comes after
   a change the actor has not handled yet waits for that change's fact, whatever place the fact of
   its alives had in the queue, so the recovery hears of it after the change. A
   second disable before an enable keeps the first start and a second enable does nothing more; a

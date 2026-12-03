@@ -353,8 +353,8 @@ class OpenFeedTest {
      * The live feed's own alive dispatcher and actor, as {@code build} wires them, with the test's session on an
      * open channel. Prematch's first recovery completes on the session's marker while the client has it disabled.
      * An alive the broker delivered then, which the dispatcher decodes only once the client has enabled the producer
-     * again, counts in the enable epoch it was delivered in: it is dropped as it comes, so it is no alive read since
-     * the enabling. The producer stays down at the ticks after it, and comes up once the recovery of what it dropped
+     * again, counts in the enable epoch it was delivered in: it tells the producer's clock alone, so it is no alive
+     * read since the enabling. The producer stays down at the ticks after it, and comes up once the recovery of what it dropped
      * while it was disabled completes.
      */
     @Test
@@ -427,7 +427,7 @@ class OpenFeedTest {
 
                 // delivered while the producer is disabled; the dispatcher's thread, not started yet, decodes it later,
                 // and hands it to the actor before live's, delivered after the enabling: once the actor takes live's
-                // slot, it has taken prematch's too, had there been one
+                // slot, it has taken prematch's too
                 alives.accept(aliveDelivery(PRE, clock.stamp()));
                 producers.setProducerState(PRE, true);
                 alives.accept(aliveDelivery(LIVE, clock.stamp()));
@@ -435,7 +435,9 @@ class OpenFeedTest {
                 assertThat(ticksAfterTheAlive.await(WAIT_SECONDS, TimeUnit.SECONDS))
                         .as("ticks after the alives were handled")
                         .isTrue();
-                assertThat(prematchAlives).as("dropped as it came").hasValue(0);
+                assertThat(prematchAlives)
+                        .as("handed over for the producer's clock alone")
+                        .hasValue(1);
                 assertThat(producers.isProducerDown(PRE)).as("prematch down").isTrue();
 
                 var second = requireNonNull(
