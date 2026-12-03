@@ -516,6 +516,95 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
+     * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
+     * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
+     * still hold what both sent. Returns the two recoveries of prematch, in order.
+     */
+    private static Outbox.Call.Snapshot[] twoRecoveriesLowPriorityMayHold(Harness split) {
+        split.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        split.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        split.start();
+        split.bothUp(1);
+        // past what the first recoveries owe session 2
+        for (int i = 0; i < 3; i++) {
+            tenSeconds(split);
+        }
+        split.live(1, PRE, Duration.ZERO);
+        split.live(2, PRE, Duration.ZERO);
+        for (int i = 0; i < 3; i++) {
+            tenSeconds(split);
+        }
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        var older = split.lastSnapshot(PRE);
+        split.complete(older, 1);
+        split.complete(split.lastSnapshot(LIVE), 1);
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        var newer = split.lastSnapshot(PRE);
+        split.complete(newer, 1);
+        split.complete(split.lastSnapshot(LIVE), 1);
+        assertThat(newer.after())
+                .as("thirty seconds later")
+                .isEqualTo(requireNonNull(older.after()).plusSeconds(30));
+        return new Outbox.Call.Snapshot[] {older, newer};
+    }
+
+    /** The clock moved on, with alives on time every ten seconds, to {@code at}. */
+    private static void until(Harness feed, Instant at) {
+        while (feed.now() + Duration.ofSeconds(10).toMillis() <= at.toEpochMilli()) {
+            tenSeconds(feed);
+        }
+        feed.advance(Duration.ofMillis(at.toEpochMilli() - feed.now()));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+    }
+
+    /**
+     * As above, with session 2's queue lost once the older recovery's start is ten seconds before the window's start
+     * and the newer one's twenty seconds after it: the recovery that asks again asks from the newer one's start, not
+     * from the window's start and the edge's minute, which would skip forty seconds of what the newer one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aQueueLostWhileItMayHoldTwoRecoveriesAsksAgainFromTheEarliestStartStillInsideTheWindow() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var recoveries = twoRecoveriesLowPriorityMayHold(split);
+        until(
+                split,
+                requireNonNull(recoveries[0].after()).plus(Duration.ofHours(1)).plusSeconds(10));
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(recoveries[1].requestId());
+        assertThat(again.after())
+                .as("from where the newer recovery asked, still inside the window")
+                .isEqualTo(recoveries[1].after());
+    }
+
+    /** As above, once both starts lie before the window's start: the recovery asks from the edge. */
+    @Test
+    @Timeout(60)
+    void aQueueLostWhileItMayHoldTwoRecoveriesBothOutOfTheWindowAsksAgainFromTheEdge() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var recoveries = twoRecoveriesLowPriorityMayHold(split);
+        until(
+                split,
+                requireNonNull(recoveries[1].after()).plus(Duration.ofHours(1)).plusSeconds(10));
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        assertThat(split.lastSnapshot(PRE).after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(
+                        Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+    }
+
+    /**
      * As above, with eight more recoveries completed after the clamped one, so the machine no longer remembers it,
      * and session 2's discard of it told ten seconds later: the lane may still hold what it sent, and the recovery
      * that asks for it again asks from where it asked.
