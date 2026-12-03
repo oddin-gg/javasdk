@@ -6,13 +6,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.oddin.oddsfeed.fakes.FakeFeed;
 import com.oddin.oddsfeed.fakes.FakeRestServer;
+import com.oddin.oddsfeed.fakes.FeedMessages;
+import com.oddin.oddsfeed.fakes.RecordedRequest;
 import com.oddin.oddsfeed.fakes.TestTls;
 import com.oddin.oddsfeedsdk.OddsFeed;
 import com.oddin.oddsfeedsdk.OddsFeedSession;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent;
 import com.oddin.oddsfeedsdk.config.OddsFeedConfiguration;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
+import com.oddin.oddsfeedsdk.internal.amqp.Queues;
+import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
+import com.oddin.oddsfeedsdk.internal.amqp.SessionQueue;
+import com.oddin.oddsfeedsdk.internal.amqp.SessionTransport;
+import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
+import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.events.EventsDispatcher;
+import com.oddin.oddsfeedsdk.internal.recovery.Actors;
+import com.oddin.oddsfeedsdk.internal.recovery.SessionFacts;
+import com.oddin.oddsfeedsdk.internal.recovery.SessionInfo;
 import com.oddin.oddsfeedsdk.internal.session.SessionRegistry;
 import com.oddin.oddsfeedsdk.internal.session.Sessions;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
@@ -27,19 +38,32 @@ import com.oddin.oddsfeedsdk.mq.entities.RollbackBetSettlement;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
 import com.oddin.oddsfeedsdk.subscribe.GlobalEventsListener;
 import com.oddin.oddsfeedsdk.subscribe.OddsFeedListener;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.InstantSource;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /** What open() adds, closed before it starts: it then starts nothing. */
 class OpenFeedTest {
+
+    /** The prematch producer of the fake API's list. */
+    private static final long PRE = 1;
+
+    private static final long WAIT_SECONDS = 10;
 
     @Test
     void closedBeforeItStartsItStartsNoThreadAndConnectsNowhere() {
@@ -320,6 +344,152 @@ class OpenFeedTest {
                 core.close();
             }
         }
+    }
+
+    /**
+     * The live feed's own alive dispatcher and actor, as {@code build} wires them, with the test's session on an
+     * open channel. Prematch's first recovery completes on the session's marker while the client has it disabled.
+     * An alive the broker delivered then, which the dispatcher decodes only once the client has enabled the producer
+     * again, is no alive read since the enabling: the producer stays down at the ticks after it, and comes up after
+     * the next one.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveDeliveredWhileItsProducerWasDisabledBringsNothingUpWhenTheLiveFeedDecodesItAfterTheEnabling()
+            throws Exception {
+        try (var api = FakeRestServer.start()) {
+            var configuration = configuration(api);
+            var core = FeedCore.start(configuration, new EventsDispatcher(new Quiet(), null, id -> null), client -> {});
+            var recoveries = new LinkedBlockingQueue<RecordedRequest>();
+            api.respondWith(request -> {
+                if (request.path().endsWith("/pre/recovery/initiate_request")) {
+                    recoveries.add(request);
+                }
+                return null;
+            });
+            var clock = FeedClock.following(InstantSource.system());
+            var open = OpenFeed.build(
+                    core,
+                    new Sessions.Plan(List.of(), Set.of()),
+                    configuration,
+                    new HealthMonitor(core.events(), id -> null),
+                    () -> false,
+                    clock);
+            var producers = core.producers();
+            var actor = requireNonNull(open.actor());
+            var alives = requireNonNull(open.alives());
+            SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), new Open());
+            try {
+                var completeTaken = new AtomicBoolean();
+                var completeHandled = new CountDownLatch(1);
+                var aliveTaken = new AtomicBoolean();
+                var ticksAfterTheAlive = new CountDownLatch(3);
+                Actors.beforeEachFact(actor, fact -> {
+                    if (fact.equals("SnapshotComplete")) {
+                        completeTaken.set(true);
+                    } else if (fact.equals("Alives") && completeHandled.getCount() == 0) {
+                        aliveTaken.set(true);
+                    } else if (fact.equals("Tick")) {
+                        if (aliveTaken.get()) {
+                            ticksAfterTheAlive.countDown();
+                        } else if (completeTaken.get()) {
+                            // the actor's one thread took a tick after the snapshot complete: that is handled
+                            completeHandled.countDown();
+                        }
+                    }
+                });
+                actor.start();
+                actor.up();
+                var first = clock.stamp();
+                actor.alive(PRE, first.wall(), first.wall(), first, true);
+                var request = requireNonNull(
+                        recoveries.poll(WAIT_SECONDS, TimeUnit.SECONDS), "the first recovery within the wait");
+                var requestId = Pattern.compile("request_id=(\\d+)").matcher(request.query());
+                assertThat(requestId.find())
+                        .as("the request id in " + request.query())
+                        .isTrue();
+                // the marker was taken while the producer was enabled; the actor completes the recovery once it is
+                // disabled
+                producers.setProducerState(PRE, false);
+                session.snapshotComplete(PRE, Long.parseLong(requestId.group(1)));
+                assertThat(completeHandled.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                        .as("the snapshot complete handled")
+                        .isTrue();
+
+                // delivered while the producer is disabled; the dispatcher's thread, not started yet, decodes it later
+                alives.accept(aliveDelivery(clock.stamp()));
+                producers.setProducerState(PRE, true);
+                alives.start();
+                assertThat(ticksAfterTheAlive.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                        .as("ticks after the alive was handled")
+                        .isTrue();
+                assertThat(producers.isProducerDown(PRE)).as("prematch down").isTrue();
+
+                var upAfterTheNext = new CountDownLatch(1);
+                Actors.beforeTick(actor, () -> {
+                    if (!producers.isProducerDown(PRE)) {
+                        upAfterTheNext.countDown();
+                    }
+                });
+                alives.accept(aliveDelivery(clock.stamp()));
+                assertThat(upAfterTheNext.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                        .as("prematch up after an alive delivered since the enabling")
+                        .isTrue();
+            } finally {
+                // the dispatcher started and the session opened here, not by the feed's start: stopped and closed
+                // here too, or its close waits for them
+                alives.close();
+                session.closed();
+                open.close();
+                core.close();
+            }
+        }
+    }
+
+    /** A session's channel that is open and takes every reset. */
+    private static final class Open implements SessionTransport {
+        private final SessionQueue queue = Queues.holding(10, 3);
+
+        @Override
+        public void ack(RawDelivery delivery) {}
+
+        @Override
+        public void reset() {}
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public long epoch() {
+            return 0;
+        }
+
+        @Override
+        public long skippedAcks() {
+            return 0;
+        }
+
+        @Override
+        public SessionQueue queue() {
+            return queue;
+        }
+    }
+
+    /** A subscribed alive of prematch stamped as it is received, at {@code received}. */
+    private static RawDelivery aliveDelivery(Stamp received) {
+        byte[] body = FeedMessages.stampedAt(FeedMessages.alive((int) PRE, true), received.wall())
+                .getBytes(StandardCharsets.UTF_8);
+        return new RawDelivery(
+                body,
+                body.length,
+                "-.-.-.alive.-.-.-.-",
+                0,
+                0,
+                Instant.ofEpochMilli(received.wall()),
+                received.mono(),
+                null);
     }
 
     /** The feed's live non-daemon threads not among {@code before}. */

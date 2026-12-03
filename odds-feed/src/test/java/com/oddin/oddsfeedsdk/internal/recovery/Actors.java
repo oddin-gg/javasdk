@@ -1,5 +1,7 @@
 package com.oddin.oddsfeedsdk.internal.recovery;
 
+import java.util.function.Consumer;
+
 /** For tests in other packages: a hook into a recovery actor's turns. */
 public final class Actors {
 
@@ -8,6 +10,14 @@ public final class Actors {
     /** Runs {@code hook} on the actor's thread, inside the handling of each fact it takes from now on. */
     public static void beforeHandle(RecoveryActor actor, Runnable hook) {
         actor.beforeHandle = fact -> hook.run();
+    }
+
+    /**
+     * Runs {@code hook} on the actor's thread, inside the handling of each fact it takes from now on, before the fact
+     * is handled, with the fact's kind: its simple class name, {@code Tick} or {@code Answered} say.
+     */
+    public static void beforeEachFact(RecoveryActor actor, Consumer<String> hook) {
+        actor.beforeHandle = fact -> hook.accept(fact.getClass().getSimpleName());
     }
 
     /**
