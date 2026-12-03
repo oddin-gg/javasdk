@@ -931,12 +931,15 @@ final class RecoveryMachine {
      * The offset an alive shows, kept among those of the last minute that the stateful recovery window's start is
      * read by ({@link #windowNow}). The actor tells it of every alive of a slot before it hands any of them to
      * {@link #alive}, which gets only the few it needs: one on time joined with a later one stamped ahead holds the
-     * window's start at the producer's clock before a recovery can be asked for, as it would have alone. One that
-     * {@link #alive} would ignore is ignored here too; one of a producer the list does not have is counted there.
+     * window's start at the producer's clock before a recovery can be asked for, as it would have alone. One without a
+     * positive stamp is ignored, as {@link #alive} ignores it; one of a producer the list does not have is counted
+     * there. One of a disabled producer is kept, which {@link #alive} ignores: the offsets are of the producer's
+     * clock, which runs while the client has it disabled, and one alive stamped ahead after the enabling, alone, would
+     * move the window's start past the producer's clock.
      */
     void offsetSeen(long producerId, long generatedAt, Stamp received) {
         Track track = tracks.get(producerId);
-        if (track == null || !enabled(track) || generatedAt <= 0) {
+        if (track == null || generatedAt <= 0) {
             return;
         }
         keepOffset(track, ClockOffset.measured(generatedAt, received), received.mono());

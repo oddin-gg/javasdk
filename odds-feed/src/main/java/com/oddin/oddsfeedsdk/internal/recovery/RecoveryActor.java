@@ -174,6 +174,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Runnable beforeSamplePoll = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
+    /** A test's hook, run in the handling of a slot of alives once their offsets are told, before the rest. */
+    volatile Runnable afterOffsets = () -> {};
     /** A test's hook, run before each take from the event recovery requests. */
     volatile Runnable beforeRequestPoll = () -> {};
     /** A test's hook, run in start() once it has the start, before the thread starts. */
@@ -862,6 +864,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                         for (AliveSlot.Seen alive : slot.all()) {
                             machine.offsetSeen(producer, alive.generatedAt(), alive.received());
                         }
+                        afterOffsets.run();
                         AliveSlot.Seen first = slot.first();
                         machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received());
                         AliveSlot.Seen lowest = slot.lowest();
