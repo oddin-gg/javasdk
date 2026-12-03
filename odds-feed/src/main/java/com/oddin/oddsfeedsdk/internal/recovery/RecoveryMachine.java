@@ -498,8 +498,9 @@ final class RecoveryMachine {
 
     /**
      * Where an alive of the producer left unhandled at the close, received at {@code received} on the monotonic
-     * clock, would make each of its lanes late from were it handled now: a lane it makes quiet is late from where
-     * it held from at its last take ({@link #quietLanesAtClose}). The earliest goes into {@code backTo}.
+     * clock, would make each of its lanes late from were it handled now: a lane it makes quiet, silent for longer than
+     * the limit since {@link #silentFrom}, is late from where it held from at its last take ({@link
+     * #quietLanesAtClose}). The earliest goes into {@code backTo}.
      */
     void quietStartsWithAlive(long producerId, long received, Map<Long, Long> backTo) {
         Track track = known(producerId);
@@ -510,7 +511,7 @@ final class RecoveryMachine {
         }
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(producerId);
-            if (lane != null && bound(session) && lane.lastAt != 0 && mono - lane.lastAt > limit) {
+            if (lane != null && bound(session) && lane.lastAt != 0 && mono - silentFrom(track, lane) > limit) {
                 backTo.merge(producerId, startAt(lane, lane.lastAt), Math::min);
             }
         }
@@ -3992,11 +3993,13 @@ final class RecoveryMachine {
 
     /**
      * A quiet lane of a bound queue is late from where it held from at its last take. Genuine when the silence
-     * outlasts the limit with what the session spent on replayed messages meanwhile taken out.
+     * ({@link #silentFrom}) outlasts the limit with what the session spent on replayed messages meanwhile taken out:
+     * a replay taken since the producer's enable excuses a silence since then, whatever came before the disable.
      */
     private void lateWhileQuiet(SessionState session, Track track, Lane lane, long mono) {
         long limit = settings.maxInactivity().toMillis();
-        boolean genuine = mono - lane.lastAt - session.replayed.within(lane.lastAt, mono) > limit;
+        long silent = silentFrom(track, lane);
+        boolean genuine = mono - silent - session.replayed.within(silent, mono) > limit;
         lateFound(track, lane, startAt(lane, lane.lastAt), mono, genuine);
     }
 
@@ -4124,15 +4127,22 @@ final class RecoveryMachine {
     }
 
     /**
-     * Whether the lane has taken nothing of the producer for longer than the limit while its alives say it sends: since
-     * its last take, or since the producer's last enable when that is later, as the session dropped what it sent while
-     * the client had it disabled.
+     * Whether the lane has taken nothing of the producer for longer than the limit while its alives say it sends,
+     * since {@link #silentFrom}.
      */
     private boolean quiet(Track track, Lane lane, long mono) {
         return lane.lastAt != 0
-                && mono - Math.max(lane.lastAt, track.enabledAt)
-                        > settings.maxInactivity().toMillis()
+                && mono - silentFrom(track, lane) > settings.maxInactivity().toMillis()
                 && aliveRecent(track, mono);
+    }
+
+    /**
+     * Where a lane's silence counts from, on the monotonic clock: its last take, or the producer's last enable when
+     * that is later. The session dropped what the producer sent while the client had it disabled, which the enable's
+     * gap recovers, and is no more silent, nor late, for that.
+     */
+    private static long silentFrom(Track track, Lane lane) {
+        return Math.max(lane.lastAt, track.enabledAt);
     }
 
     /** Whether the session has a bound queue: not lost, not being replaced by a reset. */
