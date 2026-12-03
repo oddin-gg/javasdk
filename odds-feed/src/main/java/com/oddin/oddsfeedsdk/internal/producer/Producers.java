@@ -294,6 +294,20 @@ public final class Producers implements ProducerManager {
     }
 
     /**
+     * Whether the producer is enabled with {@code epoch} its enable epoch still: the state and the epoch from one
+     * reading, so a disable and an enable between two separate readings of them cannot pass for no change. False for
+     * a producer the list does not have.
+     */
+    public boolean enabledStillIn(long id, long epoch) {
+        AtomicReference<Epoch> epochs = enableEpochs.get(id);
+        if (epochs == null) {
+            return false;
+        }
+        Epoch now = epochs.get();
+        return now.epoch() == epoch && now.enabled();
+    }
+
+    /**
      * Where recovery of this producer starts, epoch millis, 0 for a full snapshot. The feed reads
      * it as it opens: a call either lands before {@link #opened}, and so before the feed reads it,
      * or, from then on, changes nothing and logs a warning. 0.0.x took it until the producer's

@@ -10,6 +10,7 @@ import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.mq.entities.ProducerStatusReason;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -344,7 +345,8 @@ class DisabledPeriodTest {
         Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
         feed.accept(inFlight);
         feed.producers.setProducerState(LIVE, false);
-        feed.machine.enabledView = id -> true;
+        feed.holdChanges();
+        feed.producers.setProducerState(LIVE, true);
         for (int second = 1; second <= 30; second++) {
             feed.advance(Duration.ofSeconds(1));
         }
@@ -356,7 +358,7 @@ class DisabledPeriodTest {
                 .as("its disabled start keeps it down")
                 .isTrue();
 
-        feed.machine.producerEnabled(LIVE);
+        feed.handOverChanges();
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         assertThat(feed.machine.gapFrom(1, LIVE)).isEqualTo(atDisable);
     }
@@ -502,6 +504,48 @@ class DisabledPeriodTest {
                 .extracting(ProducerStatusChange::down)
                 .as("down for the enable, then up once its recovery completed")
                 .containsExactly(true, false);
+    }
+
+    /**
+     * The client disables and enables the producer while the machine reads, for a recovery that completes, whether the
+     * producer is enabled as heard: the epoch and the state come from one reading, so the producer is not told up
+     * before the facts of both changes are handled, and the enable puts it down for what it dropped.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableAndAnEnableWhileACompletionReadsTheStateBringNothingUp() {
+        long atDisable = upWithACheckpoint();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        Outbox.Call.Snapshot inFlight = feed.lastSnapshot(LIVE);
+        feed.accept(inFlight);
+        int told = feed.statuses(LIVE).size();
+
+        feed.holdChanges();
+        var changed = new AtomicBoolean();
+        feed.machine.enabledView = id -> {
+            if (id == LIVE && readForABringUp() && changed.compareAndSet(false, true)) {
+                feed.producers.setProducerState(LIVE, false);
+                feed.producers.setProducerState(LIVE, true);
+            }
+            return feed.producers.isProducerEnabled(id);
+        };
+        feed.machine.snapshotComplete(1, LIVE, inFlight.requestId());
+        assertThat(changed).as("changed as the bring-up read the state").isTrue();
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("not up before the changes are handled")
+                .isTrue();
+        assertThat(feed.statuses(LIVE)).as("nothing told").hasSize(told);
+
+        feed.handOverChanges();
+        assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
+        assertThat(feed.lastSnapshot(LIVE).after()).isEqualTo(Instant.ofEpochMilli(atDisable));
+    }
+
+    /** Whether the machine's bring-up is what reads the producer's state now. */
+    private static boolean readForABringUp() {
+        return StackWalker.getInstance()
+                .walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("markUp")));
     }
 
     /**
