@@ -1955,7 +1955,8 @@ final class RecoveryMachine {
     /**
      * As above, with the window's start moved on by {@code margin}, in millis, instead of the edge's margin, and
      * the window counted back from {@code now}, the producer's clock: no margin for {@link Active#netAfter}, the
-     * safety net's own and the edge's for {@link #beyondWindow}.
+     * safety net's own and the edge's for {@link #beyondWindow}, which counts back from the latest clock of the
+     * minute.
      */
     private long after(Track track, long oldestGap, long margin, long now) {
         long after = oldestGap;
@@ -2008,6 +2009,22 @@ final class RecoveryMachine {
     }
 
     /**
+     * The producer's clock now as the latest of the alives of the last minute shows it, by the smallest of
+     * their offsets, the last alive's among them, as of this moment: what the safety net's window check
+     * counts back from ({@link #beyondWindow}), the counterpart of {@link #windowNow}. An alive late in
+     * transit, the last one too, reads the producer's clock early, and the window's start with it, which
+     * would let a reset through whose recovery asks from a later start once that alive no longer counts.
+     */
+    private long latestNow(Track track) {
+        var now = clock.stamp();
+        long smallest = offsetAt(track, now);
+        for (Measured measured : track.offsets) {
+            smallest = Math.min(smallest, measured.offset().at(now));
+        }
+        return now.wall() - smallest;
+    }
+
+    /**
      * Keeps the offset an alive shows among those of the last minute, as the alive dispatcher keeps them for
      * its marks: the newest one older than the minute stays, as the one before a lone alive.
      */
@@ -2034,8 +2051,8 @@ final class RecoveryMachine {
      * The producer's clock now as its last alive shows it: the SDK's wall clock less that alive's
      * offset, as of this moment. Two readings of one clock, for what is compared with the producer's
      * own timestamps: a message's age, whether a message was sent before a request, a checkpoint
-     * after the producer's clock. Points are placed by {@link #pointNow}, the stateful recovery
-     * window's start by {@link #windowNow}.
+     * after the producer's clock. Points are placed by {@link #pointNow}, the stateful recovery window's
+     * start of a request by {@link #windowNow}, that of the safety net's check by {@link #latestNow}.
      */
     private long producerNow(Track track) {
         var now = clock.stamp();
@@ -2776,6 +2793,12 @@ final class RecoveryMachine {
      * between the two would be dropped by the reset and skipped by the recovery. With a window of a
      * minute, a checkpoint is inside only when it is less than a quarter of a minute old.
      *
+     * <p>The window counts back from the latest of the producer's clocks the alives of the last minute
+     * show ({@link #latestNow}), not from the earliest, as a request's does: an alive late in transit,
+     * the last one too, makes a clock read early by its delay, and the window's start with it, until it
+     * is a minute old. The recovery after the reset may be asked once that alive no longer counts, from
+     * a start later by its delay. So each side errs safe: a request asks for more, the net resets less.
+     *
      * <p>The checkpoint is where what the queue may still hold begins, as {@link #heldFrom} says: a
      * completed recovery the session has not been seen to take, the reset drops too, and the
      * recovery after it asks from where that one began. When the window has moved past that start, as
@@ -2786,7 +2809,7 @@ final class RecoveryMachine {
         long window = window(track);
         long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis()) + edge(window);
         return checkpoint != 0
-                && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin, windowNow(track));
+                && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin, latestNow(track));
     }
 
     /**
