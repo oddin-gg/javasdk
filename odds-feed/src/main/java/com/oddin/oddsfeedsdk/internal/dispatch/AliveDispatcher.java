@@ -262,11 +262,13 @@ public final class AliveDispatcher implements Consumer<RawDelivery>, AutoCloseab
         }
         var received = new Stamp(delivery.receivedAt().toEpochMilli(), delivery.receivedMono());
         if (received.wall() - alive.getTimestamp() > FAR_BEHIND
-                && offsets.age(alive.getProduct(), alive.getTimestamp(), received) > FAR_BEHIND) {
+                && offsets.youngestAge(alive.getProduct(), alive.getTimestamp(), received) > FAR_BEHIND) {
             // a bad value, not a clock: as the most cautious offset of the minute it would put every mark of the
-            // minute, and the resume point with them, that far back. Against the producer's clock as well, its last
-            // offset corrected for a step of the SDK's clock since: a step forward by more than a day leaves the
-            // alives of producers on time a time. Before the producer's first alive the age is the SDK's clock's
+            // minute, and the resume point with them, that far back. Against the producer's clock as well, by each of
+            // the offsets of the minute corrected for a step of the SDK's clock since: a step forward by more than a
+            // day leaves the alives of producers on time a time, also after one alive stamped at the SDK's clock,
+            // which alone would read them two days behind. Before the producer's first alive the age is the SDK's
+            // clock's
             unreadable(
                     delivery,
                     new IllegalArgumentException("stamped " + alive.getTimestamp()
