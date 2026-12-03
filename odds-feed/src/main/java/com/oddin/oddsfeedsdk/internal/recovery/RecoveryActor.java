@@ -481,6 +481,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 if (joined == null) {
                     fresh[0] = true;
                     joined = new AliveSlot(alive);
+                } else if (!producers.enabledIn(producerId, joined.first().epoch())) {
+                    // the slot's alives came before a disable and an enable since, which the machine ignores: they
+                    // take no place among those after, the first unsubscribed one say, and the fact queued serves
+                    joined = new AliveSlot(alive);
                 }
                 joined.add(alive);
                 return joined;
@@ -1165,8 +1169,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * producer (see {@link RecoveryMachine#clockSeen}), the first, received earliest, and the one that
      * shows the producer's clock earliest at its own receipt. And every alive, the newest {@link
      * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by
-     * (see {@link RecoveryMachine#offsetSeen}). Guarded by its map's compute. Not private for a test: the machine
-     * keeps no more offsets either, so the slot's own cap, which bounds what a flood holds, shows nowhere else.
+     * (see {@link RecoveryMachine#offsetSeen}). Its alives came while the producer was enabled, in one period
+     * between a disable and the next: an alive after a disable and an enable starts the slot again. Guarded by its
+     * map's compute. Not private for a test: the machine keeps no more offsets either, so the slot's own cap, which
+     * bounds what a flood holds, shows nowhere else.
      */
     static final class AliveSlot {
         record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
