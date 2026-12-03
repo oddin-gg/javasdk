@@ -1120,7 +1120,10 @@ and REST workers post facts to it; it decides and posts work out.
     the producer's alives say it sends (a quiet lane). The silence counts from the lane's last take, or
     from the producer's last enable when that is later, at the tick, at the close and for an alive left
     at the close, and the replay excuse below takes out the replay since then: a session is not late
-    for what it dropped while the client had the producer disabled. The producer is down for
+    for what it dropped while the client had the producer disabled. An alive that came while the
+    client had the producer disabled gives its offset to the stateful recovery window's start and
+    nothing else: it does not say the producer sends, so it makes no lane quiet, neither at the tick
+    nor as an alive left at the close. The producer is down for
     `PROCESSING_QUEUE_DELAY_VIOLATION` while any session is late, as in 0.0.x, and `isDelayed()` reads
     true then; it reads false once every session is on time, though the producer stays down for the
     recovery below. The flag changes at the cause level only, so the 0.0.x status callback is told what
