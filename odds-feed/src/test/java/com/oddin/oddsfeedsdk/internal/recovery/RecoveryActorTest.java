@@ -2665,12 +2665,14 @@ class RecoveryActorTest {
      * checkpoint on is handled before it, as essential facts are; then the close comes, with the message taken off
      * the queue as it came, or still queued, and the session's closure queued after it. Neither is handled, which
      * would move the point; read before the closure takes the lane, the late delivery takes the point back to where
-     * the lane held from when it was taken, the completion accounted for.
+     * the lane held from when it was taken, the completion accounted for. The close that comes after the actor has
+     * decided to handle the message it holds does not lose it: it is handled, as the actor decided.
      */
     @ParameterizedTest
     @ValueSource(
             strings = {
                 "a message taken as the close came",
+                "a message the close came after the actor decided to handle",
                 "a message still queued",
                 "a message still queued, its session's closure after it",
                 "an alive still queued"
@@ -2715,6 +2717,8 @@ class RecoveryActorTest {
         };
         if (where.contains("still queued")) {
             actor.beforeRequestPoll = close;
+        } else if (where.contains("decided to handle")) {
+            actor.beforeSampleHandled = close;
         } else {
             actor.beforeSamplePoll = close;
         }
