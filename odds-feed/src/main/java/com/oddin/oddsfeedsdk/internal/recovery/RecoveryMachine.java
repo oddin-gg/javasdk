@@ -497,7 +497,7 @@ final class RecoveryMachine {
                 && requestId == 0
                 && generatedAt > 0
                 && current(session, queueEpoch)) {
-            observeLate(session, lane, track, generatedAt, taken, startAt(lane, taken.mono()));
+            observeLate(session, lane, track, generatedAt, taken, startAt(lane, taken.mono()), heldAsked(lane));
         }
     }
 
@@ -1390,9 +1390,10 @@ final class RecoveryMachine {
             // before the checkpoint moves: what the queue may have lost lies after where it held from before this
             // delivery
             long from = startAt(lane, taken.mono());
+            Starts asked = heldAsked(lane);
             took(lane, generatedAt, markAt, taken);
             if (current) {
-                observeLate(session, lane, track, generatedAt, taken, from);
+                observeLate(session, lane, track, generatedAt, taken, from, asked);
                 sample(session, lane, track, generatedAt, taken);
             }
         }
@@ -1442,11 +1443,12 @@ final class RecoveryMachine {
         heard(track, id, generatedAt, 0);
         // before the checkpoint moves, as for a message
         long from = startAt(lane, taken.mono());
+        Starts asked = heldAsked(lane);
         if (subscribed) {
             took(lane, generatedAt, markAt, taken);
         }
         if (current) {
-            observeLate(session, lane, track, generatedAt, taken, from);
+            observeLate(session, lane, track, generatedAt, taken, from, asked);
             sample(session, lane, track, generatedAt, taken);
         }
     }
@@ -3950,7 +3952,7 @@ final class RecoveryMachine {
             return;
         }
         lane.lateAsked = lane.lateAsked.with(gap.asked);
-        lateFound(track, lane, gap.lateFrom, lane.lateAt, true);
+        lateFound(track, lane, gap.lateFrom, heldAsked(lane), lane.lateAt, true);
     }
 
     // ---- producer status
@@ -4037,20 +4039,22 @@ final class RecoveryMachine {
         long limit = settings.maxInactivity().toMillis();
         long silent = silentFrom(track, lane);
         boolean genuine = mono - silent - session.replayed.within(silent, mono) > limit;
-        lateFound(track, lane, startAt(lane, lane.lastAt), mono, genuine);
+        lateFound(track, lane, startAt(lane, lane.lastAt), heldAsked(lane), mono, genuine);
     }
 
     /**
      * A live delivery or an alive the session took on its current queue, older than the maximum inactivity when it
      * was taken, by the producer's clock with its offset fresh, is late ({@link #judge}). Its start, {@code from}, is
      * where the lane's queue held from before the delivery moved the checkpoint ({@link #startAt}): what the session
-     * had finished before it.
+     * had finished before it. {@code asked} is what the recoveries it may still hold asked from ({@link #heldAsked}),
+     * read at the same time: the delivery itself may be the one that passes what they owe.
      */
-    private void observeLate(SessionState session, Lane lane, Track track, long generatedAt, Stamp taken, long from) {
+    private void observeLate(
+            SessionState session, Lane lane, Track track, long generatedAt, Stamp taken, long from, Starts asked) {
         if (!offsetFresh(track, mono())) {
             return;
         }
-        judge(session, lane, track, taken.wall() - generatedAt - offsetAt(track, taken), taken.mono(), from);
+        judge(session, lane, track, taken.wall() - generatedAt - offsetAt(track, taken), taken.mono(), from, asked);
     }
 
     /**
@@ -4058,15 +4062,16 @@ final class RecoveryMachine {
      * queue. Late, it is a possible start of what the queue may have dropped, {@code from}: where the lane's queue
      * held from when it was taken. It is genuine when the wait, less the time the session spent on replayed
      * messages in it, is still longer than the limit: the queue was behind on its own. Every replayed message
-     * counts, of whichever producer; nothing it is judged by is taken back later.
+     * counts, of whichever producer; nothing it is judged by is taken back later. {@code from} and {@code asked} are
+     * what the lane held before the delivery.
      */
-    private void judge(SessionState session, Lane lane, Track track, long age, long at, long from) {
+    private void judge(SessionState session, Lane lane, Track track, long age, long at, long from, Starts asked) {
         long limit = settings.maxInactivity().toMillis();
         if (age <= limit) {
             return;
         }
         boolean genuine = age - session.replayed.within(at - age, at) > limit;
-        lateFound(track, lane, from, at, genuine);
+        lateFound(track, lane, from, asked, at, genuine);
     }
 
     /**
@@ -4075,11 +4080,12 @@ final class RecoveryMachine {
      * {@code genuine} says the queue was behind on its own ({@link Lane#genuine}), and is never taken back. A lane
      * with a gap that only its lateness opened, and that no recovery in flight covers, takes it back into the
      * start: a recovery sent into the renewed backlog could be cut from the queue with it. That gap came of a
-     * genuine spell, and the start stays one. What the recoveries asked from whose messages the queue may hold then
-     * is kept with the start ({@link Lane#lateAsked}): a start that reaches back to them asks for them again from no
-     * later than the earliest still inside the window, as a lost queue's.
+     * genuine spell, and the start stays one. What the recoveries asked from whose messages the queue may hold then,
+     * {@code asked}, is kept with the start ({@link Lane#lateAsked}): a start that reaches back to them asks for them
+     * again from no later than the earliest still inside the window, as a lost queue's. The caller reads it with
+     * {@code from}, before a delivery moves the lane's stamp, which ends what the lane may hold.
      */
-    private static void lateFound(Track track, Lane lane, long from, long at, boolean genuine) {
+    private static void lateFound(Track track, Lane lane, long from, Starts asked, long at, boolean genuine) {
         Gap gap = lane.gap;
         if (gap != null && gap.onlyLate && !covered(track, gap)) {
             from = Math.min(from, gap.from);
@@ -4088,7 +4094,7 @@ final class RecoveryMachine {
             lane.lateAsked = lane.lateAsked.with(gap.asked);
         }
         lane.lateFrom = lane.lateSet ? Math.min(lane.lateFrom, from) : from;
-        lane.lateAsked = lane.lateAsked.with(heldAsked(lane));
+        lane.lateAsked = lane.lateAsked.with(asked);
         lane.lateSet = true;
         lane.genuine |= genuine;
         lane.lateAt = Math.max(lane.lateAt, at);
@@ -4107,7 +4113,7 @@ final class RecoveryMachine {
         Gap gap = lane.gap;
         if (gap != null && gap.onlyLate && !covered(track, gap)) {
             // taken back, genuine as it was
-            lateFound(track, lane, gap.from, at, false);
+            lateFound(track, lane, gap.from, heldAsked(lane), at, false);
         }
     }
 
