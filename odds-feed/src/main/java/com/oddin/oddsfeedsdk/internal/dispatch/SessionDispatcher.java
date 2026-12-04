@@ -414,7 +414,7 @@ public final class SessionDispatcher implements AutoCloseable {
         }
         SessionFacts told = facts;
         if (!pipeline.producers().isProducerEnabled(producerId)) {
-            discarded(message, producerId, told);
+            discarded(message, producerId, told, delivery.epoch());
             return;
         }
         var receipt = new Stamp(delivery.receivedAt().toEpochMilli(), delivery.receivedMono());
@@ -427,14 +427,20 @@ public final class SessionDispatcher implements AutoCloseable {
             case OFAlive alive -> {
                 admitControlFact();
                 if (told != null) {
-                    told.alive(producerId, alive.getTimestamp(), mark, taken, alive.getSubscribed() == 1);
+                    told.alive(
+                            producerId,
+                            alive.getTimestamp(),
+                            mark,
+                            taken,
+                            delivery.epoch(),
+                            alive.getSubscribed() == 1);
                 }
                 return;
             }
             case OFSnapshotComplete complete -> {
                 admitControlFact();
                 if (told != null) {
-                    told.snapshotComplete(producerId, complete.getRequestId());
+                    told.snapshotComplete(producerId, complete.getRequestId(), delivery.epoch());
                 }
                 return;
             }
@@ -449,8 +455,15 @@ public final class SessionDispatcher implements AutoCloseable {
         } finally {
             if (told != null && !dropped && !dropsOnClose()) {
                 Long requestId = requestId(message);
-                // a live message carries no request id
-                told.processed(producerId, message.getTimestamp(), mark, taken, requestId == null ? 0 : requestId);
+                // a live message carries no request id; its handling, the client's callback with it, ends now
+                told.processed(
+                        producerId,
+                        message.getTimestamp(),
+                        mark,
+                        taken,
+                        delivery.epoch(),
+                        requestId == null ? 0 : requestId,
+                        pipeline.clock().monoMillis());
             }
         }
     }
@@ -462,14 +475,14 @@ public final class SessionDispatcher implements AutoCloseable {
      * messages, and with every snapshot complete, which it then also hears as such. A live message carries no
      * request id and tells nothing.
      */
-    private void discarded(BasicMessage message, long producerId, @Nullable SessionFacts told) {
+    private void discarded(BasicMessage message, long producerId, @Nullable SessionFacts told, long epoch) {
         if (told == null) {
             return;
         }
         if (message instanceof OFSnapshotComplete complete) {
             admitControlFact();
             told.recoveryDiscarded(producerId, complete.getRequestId());
-            told.snapshotComplete(producerId, complete.getRequestId());
+            told.snapshotComplete(producerId, complete.getRequestId(), epoch);
             return;
         }
         Long requestId = requestId(message);

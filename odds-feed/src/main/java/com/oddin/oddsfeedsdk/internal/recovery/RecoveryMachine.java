@@ -98,7 +98,18 @@ import org.slf4j.LoggerFactory;
  * RecoverySettings#resets()} times per cool-down, with backoff between resets, counted over the
  * resets of the cool-down only; when spent the
  * session is lagging. Lagging takes no producer down, but a producer the session processes later
- * than the maximum inactivity stays down for that delay until the session is on time again.
+ * than the maximum inactivity stays down for that delay until the session is on time again, and
+ * until the recovery of what its queue may have dropped meanwhile completes.
+ *
+ * <p><b>The delay gap.</b> A queue's length limit drops the oldest ready messages of a session that
+ * falls behind, and nothing tells it so. A lane found later than the maximum inactivity keeps where it
+ * was late from, its late start, the earliest, and asks for nothing while it is late: a recovery would
+ * land behind the backlog, and could be dropped with it. Once it is on time again it opens a gap from
+ * there, unless every late delivery of the spell is explained by the time its session spent on replayed
+ * messages ({@link ReplayTime}), and at most one such recovery of a producer goes out per {@link
+ * #DELAY_RECOVERY_EVERY} maximum inactivities; a gap of any other cause takes it along at once. The late
+ * start holds the resume point back, and a lost queue, a lost connection and the safety net's reset
+ * start from it.
  * A window of stale samples that began before a recovery of the producer ended, or before an alive
  * made a stale clock offset fresh again, does not count that time: it starts again with the first
  * stale sample after it, and a sample taken before is not the net's.
@@ -192,6 +203,22 @@ final class RecoveryMachine {
 
     /** No sample of the producer's clock yet: see {@link Track#projection}. */
     private static final long NO_PROJECTION = Long.MIN_VALUE;
+
+    /**
+     * The queue epoch of a session's fact told without one: later than any queue, so the fact is
+     * always of the session's current queue, as every fact was before facts carried their queue's
+     * epoch. A loss, a bind or a reset told without epochs names none: 0, which changes nothing.
+     */
+    static final long NEWEST_QUEUE = Long.MAX_VALUE;
+
+    /**
+     * How many maximum inactivities apart a producer's recoveries of what lateness may have dropped go out at the
+     * most: one per interval, whatever became of the last.
+     */
+    static final long DELAY_RECOVERY_EVERY = 3;
+
+    /** The most completions' jumps a lane keeps while its session settles nothing: see {@link #jump}. */
+    static final int MAX_JUMPS = 8;
 
     /**
      * How many of a producer's recoveries, and as many of its event recoveries, that ended without
@@ -413,26 +440,130 @@ final class RecoveryMachine {
      * that closes takes its checkpoint out of the point; at shutdown that would move the point past
      * its unprocessed messages, and the point the client persists would depend on the order the
      * sessions close in. A gap opened meanwhile still takes the point back.
+     *
+     * <p>A lane that has turned quiet since the last look at the clock keeps where it was late from, as that look
+     * would have kept it ({@link #quietLanesAtClose}): the next look comes after the close, and a session's closure
+     * would take the lane, and its late start, with it.
      */
     void closing() {
         closing = true;
+        quietLanesAtClose();
+    }
+
+    /** Whether the feed has begun to close ({@link #closing}). */
+    boolean closingBegun() {
+        return closing;
+    }
+
+    /**
+     * Once the feed is closing, each lane that has turned quiet - it took nothing for longer than the maximum
+     * inactivity while its producer's alives say it sends - keeps where it was late from, as the tick's look would
+     * ({@link #checkDelay}). The actor looks again after each essential fact it handles from then on: a fresh alive
+     * among them makes a lane quiet that the stale alives before it did not, and a session's closure after it would
+     * take the lane away. Nothing while the feed runs: the tick looks then.
+     */
+    void quietLanesAtClose() {
+        if (!closing) {
+            return;
+        }
+        long mono = mono();
+        for (Track track : tracks.values()) {
+            if (!enabledAsHeard(track)) {
+                continue;
+            }
+            for (SessionState session : sessions.values()) {
+                Lane lane = session.lanes.get(track.id);
+                if (lane != null && bound(session) && quiet(track, lane, mono)) {
+                    lateWhileQuiet(session, track, lane, mono);
+                }
+            }
+        }
+    }
+
+    /**
+     * A sample the actor still held as it closed, not handled: a late live delivery or alive of the session's current
+     * queue is a start of its lane, judged as {@link #processed} and {@link #sessionAlive} judge it, so the point
+     * published does not pass what the queue may have dropped before it. It moves no checkpoint; where the lane held
+     * from when it was taken accounts for a completion handled ahead of it. A replayed message says nothing of the
+     * queue's delay.
+     */
+    void sampleAtClose(int id, long producerId, long generatedAt, Stamp taken, long queueEpoch, long requestId) {
+        SessionState session = sessions.get(id);
+        Track track = known(producerId);
+        Lane lane = session == null || track == null ? null : session.lanes.get(producerId);
+        if (session != null
+                && track != null
+                && lane != null
+                && requestId == 0
+                && generatedAt > 0
+                && current(session, queueEpoch)) {
+            observeLate(session, lane, track, generatedAt, taken, startAt(lane, taken.mono()), heldAsked(lane));
+        }
+    }
+
+    /**
+     * Where an alive of the producer left unhandled at the close, received at {@code received} on the monotonic
+     * clock, would make each of its lanes late from were it handled now: a lane it makes quiet, silent for longer than
+     * the limit since {@link #silentFrom}, is late from where it held from at its last take ({@link
+     * #quietLanesAtClose}). The earliest goes into {@code backTo}.
+     */
+    void quietStartsWithAlive(long producerId, long received, Map<Long, Long> backTo) {
+        Track track = known(producerId);
+        long mono = mono();
+        long limit = settings.maxInactivity().toMillis();
+        if (track == null || !enabledAsHeard(track) || mono - received > limit) {
+            return;
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(producerId);
+            if (lane != null && bound(session) && lane.lastAt != 0 && mono - silentFrom(track, lane) > limit) {
+                backTo.merge(producerId, startAt(lane, lane.lastAt), Math::min);
+            }
+        }
+    }
+
+    /**
+     * Where a loss of the session's queue left unhandled at the close would open each of its lanes' gaps ({@link
+     * #lostFrom}), into {@code backTo}: before the published point when a completion has moved a checkpoint past
+     * a delivery not handled yet, or a lane was late.
+     */
+    void lostAtClose(int id, Map<Long, Long> backTo) {
+        SessionState session = sessions.get(id);
+        if (session == null) {
+            return;
+        }
+        session.lanes.forEach(
+                (producerId, lane) -> backTo.merge(producerId, lostFrom(track(producerId), session, lane), Math::min));
+    }
+
+    /** {@link #lostAtClose} for every session: a lost connection left unhandled at the close lost every queue. */
+    void connectionLostAtClose(Map<Long, Long> backTo) {
+        for (int id : sessions.keySet()) {
+            lostAtClose(id, backTo);
+        }
     }
 
     /**
      * The actor closed with facts still queued, not handled: each published resume point goes back
-     * to its producer's last subscribed alive, or to 0, a full snapshot, without one. Of those facts
-     * only an unsubscribed alive could have taken a point further back, with the gap it opens from
-     * that alive - or, with none, from a time only the fact has - and a discard of a recovery's
-     * messages, which the actor hands to {@link #discardedAtClose} before this. A session opened
-     * among them starts from the point there is or that alive, a lost queue from a checkpoint; the
-     * rest move nothing back. So the point is never ahead of what a fact left could have needed; and
-     * it only goes back, as every point does once the feed is closing.
+     * to its producer's last subscribed alive, or to 0, a full snapshot, without one, and to where the
+     * facts left could have taken it further back ({@code backTo}, by producer): a lane an alive left
+     * makes quiet ({@link #quietStartsWithAlive}), and a lost queue or connection ({@link #lostAtClose}).
+     * An unsubscribed alive opens its gap from the last subscribed alive, or, with none, from a time only
+     * the fact has; a discard of a recovery's messages the actor hands to {@link #discardedAtClose} before
+     * this. A session opened among them starts from the point there is or that alive; a reset done opened
+     * its lanes' gaps from where its loss starts already as it was made, and its session took no completion
+     * since; the rest move nothing back. So the point is never ahead of what a fact left could have needed;
+     * and it only goes back, as every point does once the feed is closing.
      */
-    void unhandledAtClose() {
+    void unhandledAtClose(Map<Long, Long> backTo) {
         for (Track track : tracks.values()) {
             // NO_POINT is below any point, so a producer with nothing published - the feed never
             // started, or no session received it, and nothing was processed - keeps the client's start
             long floor = Math.min(track.published, track.safePoint);
+            Long back = backTo.get(track.id);
+            if (back != null) {
+                floor = Math.min(floor, back);
+            }
             if (floor != track.published) {
                 LOG.warn(
                         "The recovery actor closed with facts it could not handle: producer {} resumes from {}",
@@ -488,8 +619,10 @@ final class RecoveryMachine {
         }
         for (SessionState session : sessions.values()) {
             session.pending = null;
+            // every queue the session had is gone: the newest the machine was told bound is the last of them
+            session.deadQueueEpoch = Math.max(session.deadQueueEpoch, session.queueEpoch);
             for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
-                lose(track(entry.getKey()), session, entry.getValue());
+                lose(track(entry.getKey()), session, entry.getValue(), session.queueEpoch);
             }
         }
         giveUpEvents(null);
@@ -518,12 +651,17 @@ final class RecoveryMachine {
      * that waited for this session's snapshot complete loses it too. Nothing is asked for the
      * session's producers until {@link #channelReopened} says a new queue is bound: what the feed
      * sends before then reaches no queue, snapshot complete included.
+     *
+     * @param queueEpoch the epoch of the queue lost: a delivery of it or of an earlier one is of a queue
+     *     that is gone, whenever it is handled; one of a later epoch is of the replacement, also when
+     *     it is handled before {@link #channelReopened}
      */
-    void channelLost(int id) {
+    void channelLost(int id, long queueEpoch) {
         SessionState session = sessions.get(id);
         if (session == null) {
             return;
         }
+        session.deadQueueEpoch = Math.max(session.deadQueueEpoch, queueEpoch);
         session.pending = null;
         session.lost = true;
         long mono = mono();
@@ -534,7 +672,7 @@ final class RecoveryMachine {
                 cancelReset(other, mono, false);
             }
         }
-        queueLost(session, StatusCause.CHANNEL_LOST, mono, 0);
+        queueLost(session, StatusCause.CHANNEL_LOST, mono, 0, queueEpoch);
     }
 
     /** Whether both sessions receive a producer that is enabled. */
@@ -547,13 +685,25 @@ final class RecoveryMachine {
         return false;
     }
 
+    /** A loss told without the epoch of the queue lost: it changes no epoch. */
+    void channelLost(int id) {
+        channelLost(id, 0);
+    }
+
     /**
-     * A new channel replaced the one lost, by the transport's reopen, a reconnect or a reset: its
-     * queue is bound, and what the session misses is asked for now, or at the next alives.
+     * A channel's queue is bound: the session's first, a reconnect's, or one that replaced the one
+     * lost, by the transport's reopen, a reconnect or a reset. After a loss, what the session misses
+     * is asked for now, or at the next alives.
+     *
+     * @param queueEpoch the epoch of the queue bound
      */
-    void channelReopened(int id) {
+    void channelReopened(int id, long queueEpoch) {
         SessionState session = sessions.get(id);
-        if (session == null || !session.lost) {
+        if (session == null) {
+            return;
+        }
+        session.queueEpoch = Math.max(session.queueEpoch, queueEpoch);
+        if (!session.lost) {
             return;
         }
         session.lost = false;
@@ -562,6 +712,11 @@ final class RecoveryMachine {
             maybeRequest(track(producerId), mono);
         }
         releaseDeferred();
+    }
+
+    /** A bind told without the epoch of the queue bound: it changes no epoch. */
+    void channelReopened(int id) {
+        channelReopened(id, 0);
     }
 
     /**
@@ -576,15 +731,20 @@ final class RecoveryMachine {
      * @param number the reset's own number, so a report of no reset underway changes nothing
      * @param replaced whether the channel was replaced; it was not when the transport could not take
      *     the reset at all, and then nothing was dropped
+     * @param ended the epoch of the queue the reset closed
+     * @param queueEpoch the epoch of the queue the session reads now; {@code ended} when nothing was
+     *     replaced
      */
-    void resetDone(int id, long number, boolean replaced) {
+    void resetDone(int id, long number, boolean replaced, long ended, long queueEpoch) {
         SessionState session = sessions.get(id);
         if (session == null || session.underway == 0 || session.underway != number) {
             return;
         }
         session.underway = 0;
+        session.queueEpoch = Math.max(session.queueEpoch, queueEpoch);
         long mono = mono();
         if (replaced) {
+            session.deadQueueEpoch = Math.max(session.deadQueueEpoch, ended);
             // only a reset made counts against the cap and the backoff
             resetsWithinCooldown(session, mono);
             session.resets.addLast(mono);
@@ -595,7 +755,7 @@ final class RecoveryMachine {
                 session.lagging = false;
                 events.lagging(id, false);
             }
-            queueLost(session, StatusCause.SAFETY_NET_RESET, mono, session.underwaySeq);
+            queueLost(session, StatusCause.SAFETY_NET_RESET, mono, session.underwaySeq, ended);
         } else {
             // nothing was dropped, so the recoveries in flight stay, but the snapshot completes ignored
             // meanwhile are gone; the net waits as long as after the last reset made, and the backoff does
@@ -613,6 +773,23 @@ final class RecoveryMachine {
             notSeen(session, mono, 0);
         }
         releaseDeferred();
+    }
+
+    /** A reset done, told without epochs: it changes none. */
+    void resetDone(int id, long number, boolean replaced) {
+        resetDone(id, number, replaced, 0, 0);
+    }
+
+    /**
+     * Whether a delivery of the queue of {@code queueEpoch} is evidence of how the session reads its current queue: it
+     * is of a queue not known to be gone, and while a reset is under way of one later than the newest the machine was
+     * told bound, the replacement, since the one it knows is the queue being replaced. What a queue that is gone
+     * had in flight is handled all the same, for the checkpoint and for the recovery it is heard for, but it says
+     * nothing of the queue that took its place: it moves no last take and is no sample. The epoch says which queue
+     * a fact is of, in whatever order the facts are handled.
+     */
+    private static boolean current(SessionState session, long queueEpoch) {
+        return queueEpoch > session.deadQueueEpoch && (session.underway == 0 || queueEpoch > session.queueEpoch);
     }
 
     /**
@@ -638,11 +815,12 @@ final class RecoveryMachine {
     /**
      * The session's queue lost what it held: it misses everything after its checkpoints, or after
      * where a recovery began whose messages it may still have held, and a recovery or event recovery
-     * that waited for its snapshot complete will not see it.
+     * that waited for its snapshot complete will not see it. {@code ended} is the epoch of the queue
+     * lost, 0 for one not named.
      */
-    private void queueLost(SessionState session, StatusCause cause, long mono, long askedUpTo) {
+    private void queueLost(SessionState session, StatusCause cause, long mono, long askedUpTo, long ended) {
         for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
-            lose(track(entry.getKey()), session, entry.getValue());
+            lose(track(entry.getKey()), session, entry.getValue(), ended);
         }
         for (Long producerId : session.lanes.keySet()) {
             markDown(track(producerId), cause);
@@ -663,9 +841,11 @@ final class RecoveryMachine {
      * live message it took moved its checkpoint past that start, and says nothing of them. Once its
      * checkpoint has passed what the last of them owes, a loss starts at the checkpoint again.
      *
+     * <p>A lane that was late may have lost messages to the queue's limit from where it was late from
+     * already: the gap starts there when that is earlier ({@link #lossStart}).
      */
     private long lostFrom(Track track, SessionState session, Lane lane) {
-        long from = heldFrom(lane);
+        long from = lossStart(session, lane);
         Active active = track.active;
         if (active != null && !active.awaited.contains(session.info.id())) {
             from = Math.min(from, recoveryStart(track, active));
@@ -678,7 +858,7 @@ final class RecoveryMachine {
      * asks from no later than the earliest still inside the window.
      */
     private static Starts lostAsked(Track track, SessionState session, Lane lane) {
-        Starts asked = heldAsked(lane);
+        Starts asked = laneAsked(lane);
         Active active = track.active;
         if (active != null && !active.awaited.contains(session.info.id())) {
             asked = asked.with(active.after);
@@ -687,16 +867,53 @@ final class RecoveryMachine {
     }
 
     /**
+     * What the recoveries whose messages the lane's queue may hold asked from, each, the late start's included: one
+     * that asks for them again asks from no later than the earliest still inside the window.
+     */
+    private static Starts laneAsked(Lane lane) {
+        return lane.lateSet ? heldAsked(lane).with(lane.lateAsked) : heldAsked(lane);
+    }
+
+    /**
+     * Where a loss of the session's queue opens the lane's gap: the lane's start ({@link #laneStart}), where it was
+     * late from included, or earlier where what the loss drops itself starts ({@link #dropStart}).
+     */
+    private static long lossStart(SessionState session, Lane lane) {
+        return Math.min(laneStart(lane), dropStart(session, lane));
+    }
+
+    /**
+     * Where what a loss of the session's queue drops itself starts: where the lane's queue held from at the first
+     * delivery the session took and the machine has not handled yet, or at the lane's own last take, completions
+     * since accounted for ({@link #startAt}). A late start before it is where the queue's limit may have dropped
+     * messages already: they are gone, or were delivered, whatever happens to the queue now. The safety net checks
+     * its reset's window against this point ({@link #beyondWindow}), so that the recovery after the reset can repeat
+     * what the reset drops; the recovery starts at the lane's gap, clamped to the window, all the same.
+     */
+    private static long dropStart(SessionState session, Lane lane) {
+        long at = lane.lastAt != 0 ? Math.min(session.settled, lane.lastAt) : session.settled;
+        return startAt(lane, at);
+    }
+
+    /**
      * The lane's queue lost what it held: its gap joins one from {@link #lostFrom}. A recovery whose start the
      * gap now reaches back to - whether from this loss or from where a reset handed over earlier fixed it - counts
      * as discarded by the session, as when its dispatcher tells so: what it may have discarded of it from the queue
-     * that went, told only now, asks for nothing the gap does not already ask for.
+     * that went, told only now, asks for nothing the gap does not already ask for. The gap takes where the lane was
+     * late from with it; what the lane took, and how old, was of the queue that is gone - unless it took a delivery
+     * of a later queue already, handled before the loss - so the new one has none yet, and a lane that has taken
+     * nothing counts as on time.
+     *
+     * @param ended the epoch of the queue lost, 0 for one not named
      */
-    private void lose(Track track, SessionState session, Lane lane) {
+    private void lose(Track track, SessionState session, Lane lane, long ended) {
         Gap gap = openGap(lane.gap, lostFrom(track, session, lane), false);
         gap.asked = gap.asked.with(lostAsked(track, session, lane));
         lane.gap = gap;
         lane.above = false;
+        if (ended == 0 || lane.evidenceEpoch <= ended) {
+            forgetLateness(lane);
+        }
         int id = session.info.id();
         Active active = track.active;
         if (active != null && !active.awaited.contains(id) && gap.from <= recoveryStart(track, active)) {
@@ -707,6 +924,16 @@ final class RecoveryMachine {
                 finished.discarded().add(id);
             }
         }
+    }
+
+    /** The lane's queue is gone: where it was late from, its last take and its age were that queue's. */
+    private static void forgetLateness(Lane lane) {
+        lane.lateSet = false;
+        lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
+        lane.genuine = false;
+        lane.lastAt = 0;
+        lane.age = UNKNOWN_AGE;
     }
 
     /**
@@ -728,6 +955,57 @@ final class RecoveryMachine {
     private static Starts heldAsked(Lane lane) {
         Owed owed = lane.owed;
         return owed != null && owes(lane) ? owed.asked() : Starts.NONE;
+    }
+
+    /**
+     * Where the lane's queue held from when it took a delivery at {@code taken}, on the monotonic clock: the
+     * checkpoint it had then ({@link #checkpointAt}), or earlier where the completed recoveries began that it may
+     * still hold, while it may ({@link #heldFrom}): what a queue length limit drops of a late lane may be their
+     * messages too. Where a late lane is late from.
+     */
+    private static long startAt(Lane lane, long taken) {
+        long from = checkpointAt(lane, taken);
+        Owed owed = lane.owed;
+        return owed != null && owes(lane) ? Math.min(from, owed.from()) : from;
+    }
+
+    /**
+     * The checkpoint the lane had when it took a delivery at {@code taken}, on the monotonic clock, as far as the
+     * completions since moved it: the one the earliest completion not before {@code taken} moved on from, since a
+     * checkpoint only moves on. A completion in the same millisecond counts as after the take, which the clock cannot
+     * tell apart: the start is then the earlier one, which repeats what the lane had finished and skips nothing.
+     */
+    private static long checkpointAt(Lane lane, long taken) {
+        for (Jump jump : lane.jumps) {
+            if (taken <= jump.at()) {
+                return Math.min(lane.checkpoint, jump.from());
+            }
+        }
+        return lane.checkpoint;
+    }
+
+    /**
+     * A completion at {@code at}, on the monotonic clock, moves the lane's checkpoint on from where it is now: a
+     * delivery taken before it and handled after it started from there. Beyond {@link #MAX_JUMPS} the two oldest
+     * are joined, the earlier checkpoint with the later time: a delivery taken between them starts further back,
+     * which repeats what it had finished, and never skips what it had not.
+     */
+    private static void jump(Lane lane, long at) {
+        List<Jump> jumps = lane.jumps;
+        jumps.add(new Jump(at, lane.checkpoint));
+        if (jumps.size() > MAX_JUMPS) {
+            Jump first = jumps.removeFirst();
+            jumps.set(0, new Jump(jumps.getFirst().at(), first.from()));
+        }
+    }
+
+    /**
+     * Where a recovery would have to start for the lane to miss nothing: where its queue may still hold from
+     * ({@link #heldFrom}), or the earlier point it was late from and has not been recovered from yet, genuine or not.
+     */
+    private static long laneStart(Lane lane) {
+        long start = heldFrom(lane);
+        return lane.lateSet ? Math.min(start, lane.lateFrom) : start;
     }
 
     /** Whether the lane may still hold what a completed recovery sent: see {@link Lane#owed}. */
@@ -1069,17 +1347,38 @@ final class RecoveryMachine {
      * @param taken when the session's dispatcher took it: the wall reading is published and
      *     compared with the producer's clock, the monotonic one orders it against the recovery that
      *     ended and times the safety net's window
+     * @param queueEpoch the epoch of the queue it came from: one of a queue lost or replaced is handled the same, but
+     *     is no evidence of how late the session is now (see {@link #current})
      * @param requestId the recovery's request id a snapshot message carries, 0 for a live one
+     * @param done when its handling ended, the client's callback included, on the monotonic clock: a snapshot
+     *     message counts that long as the session's replay time, whatever its producer and its queue (see {@link
+     *     ReplayTime})
      */
-    void processed(int id, long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
-        Track track = known(producerId);
+    void processed(
+            int id,
+            long producerId,
+            long generatedAt,
+            long markAt,
+            Stamp taken,
+            long queueEpoch,
+            long requestId,
+            long done) {
         SessionState session = sessions.get(id);
+        if (session != null) {
+            // whatever its producer and its queue: the session spent the time on it
+            session.replayed.message(taken.mono(), requestId != 0, done);
+        }
+        Track track = known(producerId);
         Lane lane = session == null || track == null ? null : session.lanes.get(producerId);
         if (session == null || track == null || lane == null) {
             return;
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, taken.wall()));
-        lane.lastAt = taken.mono();
+        boolean current = current(session, queueEpoch);
+        if (current) {
+            tookOn(lane, taken, queueEpoch);
+        }
+        settle(session, taken.mono());
         sampled(track, generatedAt, taken);
         if (requestId != 0) {
             stillArriving(track, id, requestId);
@@ -1096,9 +1395,27 @@ final class RecoveryMachine {
         producers.setLastProcessedMessageGenTimestamp(producerId, generatedAt);
         heard(track, id, generatedAt, requestId);
         if (requestId == 0) {
+            // before the checkpoint moves: what the queue may have lost lies after where it held from before this
+            // delivery
+            long from = startAt(lane, taken.mono());
+            Starts asked = heldAsked(lane);
             took(lane, generatedAt, markAt, taken);
-            sample(session, lane, track, generatedAt, taken);
+            if (current) {
+                observeLate(session, lane, track, generatedAt, taken, from, asked);
+                sample(session, lane, track, generatedAt, taken);
+            }
         }
+    }
+
+    /** With no end of its handling known: it took the session no time. */
+    void processed(
+            int id, long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, long requestId) {
+        processed(id, producerId, generatedAt, markAt, taken, queueEpoch, requestId, taken.mono());
+    }
+
+    /** Of no queue the dispatcher names: taken for the session's current queue (see {@link #NEWEST_QUEUE}). */
+    void processed(int id, long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
+        processed(id, producerId, generatedAt, markAt, taken, NEWEST_QUEUE, requestId);
     }
 
     /** A message whose stamp is not ahead of the producer's now: its own stamp is its mark. */
@@ -1110,9 +1427,10 @@ final class RecoveryMachine {
      * A session has finished an alive from its own queue: everything the producer sent before it is
      * done, so a subscribed one moves the session's checkpoint. Both kinds are samples. One without
      * a positive timestamp is ignored, as {@link #alive} ignores it. The checkpoint is taken from
-     * {@code markAt}, as {@link #processed} takes it.
+     * {@code markAt}, and the epoch read, as {@link #processed} does.
      */
-    void sessionAlive(int id, long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
+    void sessionAlive(
+            int id, long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, boolean subscribed) {
         if (generatedAt <= 0) {
             // not a time: the alive dispatcher logs the same alive on the SDK's own channel
             return;
@@ -1124,13 +1442,60 @@ final class RecoveryMachine {
             return;
         }
         producers.setLastProcessedMessageGenTimestamp(producerId, generatedAt);
-        lane.lastAt = taken.mono();
+        boolean current = current(session, queueEpoch);
+        if (current) {
+            tookOn(lane, taken, queueEpoch);
+        }
+        settle(session, taken.mono());
         sampled(track, generatedAt, taken);
         heard(track, id, generatedAt, 0);
+        // before the checkpoint moves, as for a message
+        long from = startAt(lane, taken.mono());
+        Starts asked = heldAsked(lane);
         if (subscribed) {
             took(lane, generatedAt, markAt, taken);
         }
-        sample(session, lane, track, generatedAt, taken);
+        if (current) {
+            observeLate(session, lane, track, generatedAt, taken, from, asked);
+            sample(session, lane, track, generatedAt, taken);
+        }
+    }
+
+    /**
+     * The lane took a delivery of its session's current queue, of {@code queueEpoch}: its last take, and the evidence
+     * of that queue. An epoch the dispatcher did not name ({@link #NEWEST_QUEUE}) is evidence of no queue in
+     * particular, so a loss of any queue takes it.
+     */
+    private static void tookOn(Lane lane, Stamp taken, long queueEpoch) {
+        lane.lastAt = Math.max(lane.lastAt, taken.mono());
+        if (queueEpoch != NEWEST_QUEUE) {
+            lane.evidenceEpoch = Math.max(lane.evidenceEpoch, queueEpoch);
+        }
+    }
+
+    /**
+     * The machine has handled every delivery the session took up to {@code taken}, on the monotonic clock: the
+     * dispatcher hands the session's deliveries to the client one at a time and posts each once it is done, in the
+     * order it took them, into the one queue of the samples. A completion's jump that only an earlier delivery
+     * could need is forgotten; a quiet lane keeps the jumps after its own last take, whatever its session's other
+     * lanes take, as it is late from the checkpoint it had then. A jump in the millisecond of {@code taken} stays: a
+     * delivery taken in it may still come, and counts as taken before it ({@link #checkpointAt}). A sample the full
+     * queue dropped is never handled; this passes it all the same.
+     */
+    private static void settle(SessionState session, long taken) {
+        if (taken <= session.settled) {
+            return;
+        }
+        session.settled = taken;
+        for (Lane lane : session.lanes.values()) {
+            long bound = lane.lastAt != 0 ? Math.min(taken, lane.lastAt) : taken;
+            lane.jumps.removeIf(jump -> jump.at() < bound);
+        }
+    }
+
+    /** Of no queue the dispatcher names: taken for the session's current queue (see {@link #NEWEST_QUEUE}). */
+    void sessionAlive(int id, long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
+        sessionAlive(id, producerId, generatedAt, markAt, taken, NEWEST_QUEUE, subscribed);
     }
 
     /**
@@ -1242,7 +1607,17 @@ final class RecoveryMachine {
                 || askedBefore(track.endedEvents, requestId, active.seq);
     }
 
-    /** A session has seen a snapshot complete; an id the actor has not in flight is counted, and ignored. */
+    /**
+     * A session has seen a snapshot complete; an id the actor has not in flight is counted, and ignored. Its queue's
+     * epoch changes nothing: a loss gives up the recoveries that awaited the session, and the snapshot complete of
+     * one the loss gave up completes nothing; one taken while a reset is under way is ignored whichever queue it
+     * came from, as the reset gives up every recovery of the session's producers once done.
+     */
+    void snapshotComplete(int id, long producerId, long requestId, long queueEpoch) {
+        snapshotComplete(id, producerId, requestId);
+    }
+
+    /** A session has seen a snapshot complete, whatever its queue's epoch. */
     void snapshotComplete(int id, long producerId, long requestId) {
         Track track = known(producerId);
         SessionState session = sessions.get(id);
@@ -1638,7 +2013,8 @@ final class RecoveryMachine {
     /**
      * The client enabled the producer again: whatever it sent while it was disabled was dropped, also when the
      * period was too short for a message or a tick, so every session that remembered a disabled start has a gap
-     * from there, joined with the one it has. The producer is down for them, and a recovery from the earliest is
+     * from there, joined with the one it has, and with a genuine late start the lane kept through the disable
+     * ({@link #lateIntoEnableGap}). The producer is down for them, and a recovery from the earliest is
      * asked for through the usual path, with its limits, backoff and the window's clamp; it is up once a recovery
      * that covers them completes. Down with {@link StatusCause#ENABLED_AGAIN}, unless a gap of a stronger cause is
      * open, which keeps its own: a safety net reset's, as {@link #downWhileResetting} puts it, or the producer's
@@ -1673,6 +2049,9 @@ final class RecoveryMachine {
                     lane.gap = gap;
                     lane.disabledFrom = NOT_DISABLED;
                     lane.disabledAsked = Starts.NONE;
+                    if (lane.lateSet && lane.genuine) {
+                        lateIntoEnableGap(lane);
+                    }
                 }
             }
         }
@@ -1700,6 +2079,24 @@ final class RecoveryMachine {
     long stateEpoch(long producerId) {
         Track track = tracks.get(producerId);
         return track == null ? 0 : track.stateEpoch;
+    }
+
+    /**
+     * A genuine late start the lane kept through the disable joins the enable's gap, which starts no later, as its
+     * disabled start took it in ({@link #lostFrom}): the one recovery the enable asks for covers both, and counts as
+     * a delay recovery for the interval. A lane still late after the enable shows it again, and keeps a new late
+     * start; one that is not genuine stays, and is dropped once the lane is on time, as any.
+     */
+    private void lateIntoEnableGap(Lane lane) {
+        Gap gap = requireNonNull(lane.gap);
+        gap.from = Math.min(gap.from, gapStart(lane.lateFrom));
+        gap.lateFrom = gap.fromLate ? Math.min(gap.lateFrom, lane.lateFrom) : lane.lateFrom;
+        gap.fromLate = true;
+        gap.asked = gap.asked.with(lane.lateAsked);
+        lane.lateSet = false;
+        lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
+        lane.genuine = false;
     }
 
     /** The client disabled the producer just now: the change of the epoch the producer has now. */
@@ -2029,13 +2426,49 @@ final class RecoveryMachine {
 
     /** Asks for a recovery when the producer misses something and nothing holds the request back. */
     private void maybeRequest(Track track, long mono) {
-        if (hasGaps(track) && canRequest(track, mono)) {
+        if (hasGaps(track) && canRequest(track, mono) && !delayHeld(track, mono)) {
             if (track.capSpentAt != 0) {
                 LOG.info("Recovery of producer {} re-armed after the cool-down", track.id);
                 rearm(track);
             }
             request(track, mono);
         }
+    }
+
+    /**
+     * Whether the only gaps the producer has are those that lateness alone opened, and either the last recovery of
+     * such a gap went out less than {@link #DELAY_RECOVERY_EVERY} maximum inactivities ago ({@link
+     * Track#delayNotBefore}) or a lane of the producer is late now: at most one recovery of what lateness may have
+     * dropped goes out in that time, whatever became of the last, so a retry after a refusal waits for it too; and
+     * none goes out while a lane that receives it has taken nothing for longer than the limit since the last look at
+     * the clock, or keeps a late start. The recovery goes to every session that receives the producer, and would land
+     * behind the backlog of a late one, whose snapshot complete the queue's limit could drop with it: a lane with a
+     * gap takes the gap back into its late start at the next look, and one without waits for its own gap, which the
+     * same recovery then covers. A gap of any other cause, the producer's own included, is asked for as soon as the
+     * ordinary rules allow, and takes the delay gap with it.
+     */
+    private boolean delayHeld(Track track, long mono) {
+        if (track.gap != null) {
+            return false;
+        }
+        boolean delayOnly = false;
+        boolean late = false;
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane == null) {
+                continue;
+            }
+            if (lane.gap != null) {
+                if (!lane.gap.onlyLate) {
+                    return false;
+                }
+                delayOnly = true;
+            }
+            // quiet now, or keeping a late start: late again since its gap opened (a recovery that covered it ended
+            // meanwhile), or still late while another lane caught up
+            late |= quiet(track, lane, mono) || lane.lateSet;
+        }
+        return delayOnly && (mono < track.delayNotBefore || late);
     }
 
     /**
@@ -2112,6 +2545,19 @@ final class RecoveryMachine {
     private void request(Track track, long mono) {
         downWhileResetting(track);
         downWhileDropped(track);
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && onTimeAgain(track, lane, mono)) {
+                // a recovery goes out for another reason: it covers what the lane's lateness may have dropped too,
+                // the lane being on time on evidence; a start that is not genuine is dropped, as the delay check
+                // drops it
+                if (lane.genuine) {
+                    lateAgain(track, lane);
+                } else {
+                    dropLateStart(lane);
+                }
+            }
+        }
         long wall = wall();
         long gapStart = oldestGap(track);
         long after = after(track, gapStart);
@@ -2129,6 +2575,15 @@ final class RecoveryMachine {
                 pointNow(track),
                 gapSeq,
                 awaited(track));
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && lane.gap != null && lane.gap.fromLate && lane.gap.seq <= active.covers) {
+                // at most one recovery of what lateness may have dropped in the interval from when it goes out,
+                // whatever becomes of it
+                track.delayNotBefore =
+                        mono + DELAY_RECOVERY_EVERY * settings.maxInactivity().toMillis();
+            }
+        }
         active.causes.add(track.cause);
         track.active = active;
         track.lastRequestId = requestId;
@@ -2499,6 +2954,7 @@ final class RecoveryMachine {
             }
             if (lane != null && active.seen.contains(session.info.id())) {
                 // the snapshot is as of the request, and what came after was in the queue before it
+                jump(lane, mono);
                 lane.checkpoint = Math.max(lane.checkpoint, active.pointAt);
                 // and so was everything an earlier recovery sent
                 lane.owed = null;
@@ -2781,6 +3237,8 @@ final class RecoveryMachine {
         open.from = Math.min(open.from, from);
         open.seq = ++gapSeq;
         open.pendingReset &= pendingReset;
+        // joined with another, it is no longer only a late lane's
+        open.onlyLate = false;
         return open;
     }
 
@@ -2820,7 +3278,8 @@ final class RecoveryMachine {
      * the oldest of the open gaps' starts, the producer's and the sessions', and of the checkpoints
      * of the sessions that receive it - a session with no gap still has what it has not processed
      * only in its queue - or, earlier, of where a completed recovery began that such a session may
-     * still hold unprocessed, as {@link #heldFrom} says. A recovery in flight needs nothing of its
+     * still hold unprocessed, as {@link #heldFrom} says, or where a lane was late from and has not
+     * been recovered from yet ({@link #laneStart}). A recovery in flight needs nothing of its
      * own: the gaps it covers are open until it completes. Unclamped, so a client that resumes from
      * it misses nothing; {@link #NO_POINT} when no session receives the producer. A producer disabled
      * before its first alive holds it at the disable as well: a start ahead of its clock, which the
@@ -2864,7 +3323,7 @@ final class RecoveryMachine {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
                 any = true;
-                long held = Math.min(heldFrom(lane), lane.disabledFrom);
+                long held = Math.min(laneStart(lane), lane.disabledFrom);
                 point = Math.min(point, lane.gap == null ? held : Math.min(lane.gap.from, held));
             }
         }
@@ -2916,7 +3375,8 @@ final class RecoveryMachine {
 
     /**
      * The producer's first alive has told its now, {@code now}, as it showed it at its receipt: what the
-     * sessions took of the client's start before it, their checkpoints and the starts of their gaps, is
+     * sessions took of the client's start before it, their checkpoints, the starts of their gaps and where they
+     * were late from, is
      * capped at that now, or at the start an initial snapshot interval counts back from it ({@link
      * #unrecoveredStart}), as {@link #seed} caps it from then on. A mark a session took before, by the SDK's
      * clock as the dispatchers read it then, is capped the same: lowered, it only makes a recovery larger.
@@ -2928,8 +3388,15 @@ final class RecoveryMachine {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
                 lane.checkpoint = Math.min(lane.checkpoint, now);
-                if (lane.gap != null) {
-                    lane.gap.from = Math.min(lane.gap.from, now);
+                Gap gap = lane.gap;
+                if (gap != null) {
+                    gap.from = Math.min(gap.from, now);
+                    if (gap.fromLate) {
+                        gap.lateFrom = Math.min(gap.lateFrom, now);
+                    }
+                }
+                if (lane.lateSet) {
+                    lane.lateFrom = Math.min(lane.lateFrom, now);
                 }
             }
         }
@@ -2987,6 +3454,7 @@ final class RecoveryMachine {
         long mono = mono();
         if (!offsetFresh(track, mono)) {
             lane.age = UNKNOWN_AGE;
+            lane.sampledAt = Math.max(lane.sampledAt, taken.mono());
             lane.above = false;
             return;
         }
@@ -2997,6 +3465,10 @@ final class RecoveryMachine {
             return;
         }
         lane.age = age;
+        lane.sampledAt = Math.max(lane.sampledAt, taken.mono());
+        if (age > settings.maxInactivity().toMillis()) {
+            seenLate(track, lane, taken.mono());
+        }
         if (track.active != null
                 || hasGaps(track)
                 || session.pending != null
@@ -3096,7 +3568,7 @@ final class RecoveryMachine {
         }
         for (Map.Entry<Long, Lane> entry : lanes) {
             Track other = track(entry.getKey());
-            if (beyondWindow(other, entry.getValue())) {
+            if (beyondWindow(other, session, entry.getValue())) {
                 laggingBeyondWindow(session, other, age, track);
                 return;
             }
@@ -3104,7 +3576,12 @@ final class RecoveryMachine {
         var unaccepted = new LinkedHashSet<Long>();
         for (Map.Entry<Long, Lane> entry : lanes) {
             Lane lane = entry.getValue();
-            lane.gap = openGap(lane.gap, lane.checkpoint, true);
+            // from where the lane may have lost messages while it was late, when it was
+            long from = lane.lateSet ? Math.min(lane.checkpoint, lane.lateFrom) : lane.checkpoint;
+            lane.gap = openGap(lane.gap, from, true);
+            if (lane.lateSet) {
+                lane.gap.asked = lane.gap.asked.with(lane.lateAsked);
+            }
             unaccepted.add(entry.getKey());
         }
         var pending = new PendingReset(unaccepted, track.id, age, ++resetSeq);
@@ -3184,13 +3661,17 @@ final class RecoveryMachine {
      * is a minute old. The recovery after the reset may be asked once that alive no longer counts, from
      * a start later by its delay. So each side errs safe: a request asks for more, the net resets less.
      *
-     * <p>The checkpoint is where what the queue may still hold begins, as {@link #heldFrom} says: a
-     * completed recovery the session has not been seen to take, the reset drops too, and the
-     * recovery after it asks from where that one began. When the window has moved past that start, as
-     * it has for a recovery the window clamped, the reset would drop what no recovery repeats.
+     * <p>The checkpoint is where what the reset drops itself starts, as {@link #dropStart} says: where
+     * what the queue may still hold begins ({@link #heldFrom}) - a completed recovery the session has
+     * not been seen to take, the reset drops too, and the recovery after it asks from where that one
+     * began - completions since a delivery not handled yet accounted for. When the window has moved
+     * past that start, as it has for a recovery the window clamped, the reset would drop what no
+     * recovery repeats. Where a late lane was late from is not read: what the queue's limit dropped from
+     * there is gone, or was delivered, whether the queue is reset or not, and the recovery after the reset
+     * asks from there, clamped to the window.
      */
-    private boolean beyondWindow(Track track, Lane lane) {
-        long checkpoint = heldFrom(lane);
+    private boolean beyondWindow(Track track, SessionState session, Lane lane) {
+        long checkpoint = dropStart(session, lane);
         long window = window(track);
         long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis()) + edge(window);
         return checkpoint != 0
@@ -3342,7 +3823,7 @@ final class RecoveryMachine {
                                 + " lies after the producer's clock, which a recovery is not asked from");
                 return;
             }
-            if (beyondWindow(other, entry.getValue())) {
+            if (beyondWindow(other, session, entry.getValue())) {
                 resetNotMadeAtAcceptance(
                         session,
                         producerId,
@@ -3383,8 +3864,14 @@ final class RecoveryMachine {
             Gap gap = lane.gap;
             // what the reset drops starts here, before any sample of the new channel moves the checkpoint or
             // passes the mark of a recovery the old queue held: what the session takes from now on may be the new
-            // queue's
-            long held = heldFrom(lane);
+            // queue's. Where a late lane was late from goes into the gap: the queue with its backlog is going
+            long held = lossStart(session, lane);
+            // the queue with what the recoveries it may hold sent goes too: the recovery after the reset asks for
+            // them again from where they asked, as after a loss
+            Starts asked = laneAsked(lane);
+            if (lane.evidenceEpoch <= session.queueEpoch) {
+                forgetLateness(lane);
+            }
             if (gap != null) {
                 gap.pendingReset = false;
                 // not renumbered: the recoveries the net asked for still cover it, should the reset not be made
@@ -3393,6 +3880,7 @@ final class RecoveryMachine {
                 gap = openGap(null, held, false);
                 lane.gap = gap;
             }
+            gap.asked = gap.asked.with(asked);
             if (!gap.afterReset) {
                 gap.afterReset = true;
                 session.resetMarked.add(gap);
@@ -3447,45 +3935,296 @@ final class RecoveryMachine {
         if (backoff) {
             session.nextResetAt = mono + backoff(settings.firstResetBackoff(), resetsWithinCooldown(session, mono) + 1);
         }
-        for (Lane lane : session.lanes.values()) {
+        for (Map.Entry<Long, Lane> entry : session.lanes.entrySet()) {
+            Lane lane = entry.getValue();
             Gap gap = lane.gap;
             if (gap != null && gap.pendingReset) {
                 lane.gap = null;
                 // a gap opened and closed with no recovery of this lane between: the window's time was not its own
                 lane.above = false;
+                if (gap.fromLate) {
+                    giveBackLateStart(track(entry.getKey()), lane, gap);
+                }
             }
         }
+    }
+
+    /**
+     * A genuine late start the lane folded into the net's gap ({@link #lateAgain}) is evidence of its own, which a
+     * reset not made does not take back. While the net's recovery that covers it is in flight - a snapshot complete
+     * of it cancelled the reset, say - it stays that recovery's gap, which its completion closes; else it goes back
+     * into the lane's late start, the earliest kept, asked for as any once the lane is on time (the lane may be late
+     * again meanwhile, and a gap would go out into its backlog).
+     */
+    private static void giveBackLateStart(Track track, Lane lane, Gap gap) {
+        if (covered(track, gap)) {
+            gap.pendingReset = false;
+            gap.onlyLate = true;
+            lane.gap = gap;
+            return;
+        }
+        lane.lateAsked = lane.lateAsked.with(gap.asked);
+        lateFound(track, lane, gap.lateFrom, heldAsked(lane), lane.lateAt, true);
     }
 
     // ---- producer status
 
     /**
-     * Whether a session processes the producer late: its last sample older than the maximum
-     * inactivity, or nothing taken for that long while alives say the producer sends. A session
-     * that has taken nothing yet counts as on time, and the silence counts from the producer's last
-     * enable when that is later: the session dropped what it sent while the client had it disabled,
-     * which is recovered as such, and is no more silent for that. Late takes an up producer down, without a
-     * recovery, as in 0.0.x; on time again brings it back.
+     * Whether a session processes the producer late: its last sample older than the maximum inactivity, or nothing
+     * taken for that long while alives say the producer sends. Each session is judged by what it took itself. A
+     * session that has taken nothing yet counts as on time, and the silence counts from the producer's last enable
+     * when that is later: the session dropped what it sent while the client had it disabled, which is recovered as
+     * such, and is no more silent for that. Late takes an up producer down for the processing delay,
+     * as in 0.0.x; that is the producer's status, on every sample, a recovery's replay included.
+     *
+     * <p>Where a lane was late from is kept by {@link #observeLate}, from the deliveries that prove it, and here by a
+     * lane that takes nothing while alives flow on a bound queue for longer than the limit since its last take: from
+     * the checkpoint it had then. That silence is genuine when it outlasts the limit with the time the session spent
+     * on replayed messages taken out. No gap opens, and nothing is asked, while it is late: a recovery then would
+     * land behind the backlog, and could be dropped from the queue with it. The lane opens a gap from there when it
+     * is on time again ({@link #onTimeAgain}), if the start is genuine and the producer's last delay recovery went
+     * out {@link #DELAY_RECOVERY_EVERY} maximum inactivities ago or more; one that is not genuine, every late
+     * delivery of it explained by replay traffic, is dropped then, and the producer comes up as in 0.0.x. The
+     * producer stays down for the processing delay until the recovery of a genuine start completes.
+     *
+     * <p>A change of the delayed flag that no change of the producer's state carries is told at the cause level
+     * only, so 0.0.x's callback hears the same as before, and the status the client reads keeps the flag it was
+     * told with.
      */
     private void checkDelay(Track track, long mono) {
-        long max = settings.maxInactivity().toMillis();
+        long limit = settings.maxInactivity().toMillis();
         boolean delayed = false;
+        boolean opened = false;
+        boolean held = false;
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
-            if (lane != null
-                    && ((lane.age != UNKNOWN_AGE && lane.age > max && offsetFresh(track, mono))
-                            || (lane.lastAt != 0
-                                    && mono - Math.max(lane.lastAt, track.enabledAt) > max
-                                    && aliveRecent(track, mono)))) {
+            if (lane == null) {
+                continue;
+            }
+            boolean quiet = quiet(track, lane, mono);
+            boolean late = (lane.age != UNKNOWN_AGE && lane.age > limit && offsetFresh(track, mono)) || quiet;
+            if (late) {
+                seenLate(track, lane, mono);
+            }
+            if (quiet && bound(session)) {
+                lateWhileQuiet(session, track, lane, mono);
+            }
+            if (late) {
                 delayed = true;
+            } else if (onTimeAgain(track, lane, mono)) {
+                if (!lane.genuine) {
+                    // every late delivery of the spell was explained by replay traffic
+                    dropLateStart(lane);
+                } else if (mono >= track.delayNotBefore) {
+                    lateAgain(track, lane);
+                    opened = true;
+                } else {
+                    // on time, but the last recovery of what lateness may have dropped went out less than the
+                    // interval ago: the lane keeps its late start, and the producer stays down for the delay
+                    held = true;
+                }
             }
         }
         track.delayed = delayed;
-        if (delayed && !track.down) {
+        if ((delayed || held || anyLateStart(track)) && !track.down) {
+            // a late start kept needs on-time evidence and its own recovery, whatever the current measurement
+            // says (the offset may have lapsed): the producer is down for it
             markDown(track, StatusCause.PROCESSING_DELAY);
-        } else if (!delayed && track.down && track.cause == StatusCause.PROCESSING_DELAY) {
+        } else if (!delayed
+                && track.down
+                && track.cause == StatusCause.PROCESSING_DELAY
+                && !(opened || hasDownGaps(track) || anyLateStart(track))) {
             markUp(track, StatusCause.DELAY_STABILIZED);
         }
+        if (track.told && track.toldDelayed != track.delayed && enabledAsHeard(track)) {
+            // the flag flipped with no change of the producer's state to carry it: told at the cause level
+            tell(track, new ProducerStatusChange(track.id, track.down, track.delayed, track.cause, wall()), false);
+        }
+    }
+
+    /**
+     * A quiet lane of a bound queue is late from where it held from at its last take. Genuine when the silence
+     * ({@link #silentFrom}) outlasts the limit with what the session spent on replayed messages meanwhile taken out:
+     * a replay taken since the producer's enable excuses a silence since then, whatever came before the disable.
+     */
+    private void lateWhileQuiet(SessionState session, Track track, Lane lane, long mono) {
+        long limit = settings.maxInactivity().toMillis();
+        long silent = silentFrom(track, lane);
+        boolean genuine = mono - silent - session.replayed.within(silent, mono) > limit;
+        lateFound(track, lane, startAt(lane, lane.lastAt), heldAsked(lane), mono, genuine);
+    }
+
+    /**
+     * A live delivery or an alive the session took on its current queue, older than the maximum inactivity when it
+     * was taken, by the producer's clock with its offset fresh, is late ({@link #judge}). Its start, {@code from}, is
+     * where the lane's queue held from before the delivery moved the checkpoint ({@link #startAt}): what the session
+     * had finished before it. {@code asked} is what the recoveries it may still hold asked from ({@link #heldAsked}),
+     * read at the same time: the delivery itself may be the one that passes what they owe.
+     */
+    private void observeLate(
+            SessionState session, Lane lane, Track track, long generatedAt, Stamp taken, long from, Starts asked) {
+        if (!offsetFresh(track, mono())) {
+            return;
+        }
+        judge(session, lane, track, taken.wall() - generatedAt - offsetAt(track, taken), taken.mono(), from, asked);
+    }
+
+    /**
+     * What a delivery the session took at {@code at}, on the monotonic clock, {@code age} old, tells of the lane's
+     * queue. Late, it is a possible start of what the queue may have dropped, {@code from}: where the lane's queue
+     * held from when it was taken. It is genuine when the wait, less the time the session spent on replayed
+     * messages in it, is still longer than the limit: the queue was behind on its own. Every replayed message
+     * counts, of whichever producer; nothing it is judged by is taken back later. {@code from} and {@code asked} are
+     * what the lane held before the delivery.
+     */
+    private void judge(SessionState session, Lane lane, Track track, long age, long at, long from, Starts asked) {
+        long limit = settings.maxInactivity().toMillis();
+        if (age <= limit) {
+            return;
+        }
+        boolean genuine = age - session.replayed.within(at - age, at) > limit;
+        lateFound(track, lane, from, asked, at, genuine);
+    }
+
+    /**
+     * The lane is late where its queue may have lost messages to a queue length limit: it keeps {@code from}, the
+     * earliest while it stays late, or turns late again before it was used; at {@code at}, on the monotonic clock;
+     * {@code genuine} says the queue was behind on its own ({@link Lane#genuine}), and is never taken back. A lane
+     * with a gap that only its lateness opened, and that no recovery in flight covers, takes it back into the
+     * start: a recovery sent into the renewed backlog could be cut from the queue with it. That gap came of a
+     * genuine spell, and the start stays one. What the recoveries asked from whose messages the queue may hold then,
+     * {@code asked}, is kept with the start ({@link Lane#lateAsked}): a start that reaches back to them asks for them
+     * again from no later than the earliest still inside the window, as a lost queue's. The caller reads it with
+     * {@code from}, before a delivery moves the lane's stamp, which ends what the lane may hold.
+     */
+    private static void lateFound(Track track, Lane lane, long from, Starts asked, long at, boolean genuine) {
+        Gap gap = lane.gap;
+        if (gap != null && gap.onlyLate && !covered(track, gap)) {
+            from = Math.min(from, gap.from);
+            lane.gap = null;
+            genuine = true;
+            lane.lateAsked = lane.lateAsked.with(gap.asked);
+        }
+        lane.lateFrom = lane.lateSet ? Math.min(lane.lateFrom, from) : from;
+        lane.lateAsked = lane.lateAsked.with(asked);
+        lane.lateSet = true;
+        lane.genuine |= genuine;
+        lane.lateAt = Math.max(lane.lateAt, at);
+    }
+
+    /**
+     * The lane's last sample shows it late, at {@code at} on the monotonic clock, whether or not that sample may set
+     * a new start (it may have queued behind a replay): a gap that only its lateness opened, and that nothing asked
+     * for, goes back into the late start, as a request for it would reach the backlog the lane has just shown.
+     */
+    private static void seenLate(Track track, Lane lane, long at) {
+        if (lane.lateSet) {
+            // a late start kept is released only by a sample taken after the lane was last found late
+            lane.lateAt = Math.max(lane.lateAt, at);
+        }
+        Gap gap = lane.gap;
+        if (gap != null && gap.onlyLate && !covered(track, gap)) {
+            // taken back, genuine as it was
+            lateFound(track, lane, gap.from, heldAsked(lane), at, false);
+        }
+    }
+
+    /** Whether the producer's recovery in flight covers the gap. */
+    private static boolean covered(Track track, Gap gap) {
+        Active active = track.active;
+        return active != null && gap.seq <= active.covers;
+    }
+
+    /**
+     * Whether a lane that keeps where it was late from is on time on evidence: a sample on its queue taken after it
+     * was last found late, within the limit, with the producer's clock offset fresh, the lane not quiet, and the
+     * feed not closing.
+     */
+    private boolean onTimeAgain(Track track, Lane lane, long mono) {
+        return lane.lateSet
+                && lane.age != UNKNOWN_AGE
+                && lane.age <= settings.maxInactivity().toMillis()
+                && !quiet(track, lane, mono)
+                && lane.sampledAt >= lane.lateAt
+                && offsetFresh(track, mono)
+                && !closing;
+    }
+
+    /**
+     * A lane that was late is on time: what its queue may have lost meanwhile is asked for, from its late start.
+     * The gap is joined with the one open, with a new number, so a recovery in flight does not cover it. It is
+     * opened only when the producer's last delay recovery went out the interval ago or more ({@link #checkDelay}),
+     * or when a recovery goes out for another reason and covers it ({@link #request}). A gap the safety net opened
+     * for its reset starts at the lane's start already, the late start with it: joined, it stays the net's, or the
+     * net's own request would cancel the reset.
+     */
+    private void lateAgain(Track track, Lane lane) {
+        Gap open = lane.gap;
+        boolean alone = open == null || open.onlyLate;
+        long lateFrom = open != null && open.fromLate ? Math.min(lane.lateFrom, open.lateFrom) : lane.lateFrom;
+        boolean netsOwn = open != null && open.pendingReset && open.from <= lane.lateFrom;
+        Gap gap = openGap(open, lane.lateFrom, netsOwn);
+        gap.fromLate = true;
+        gap.lateFrom = lateFrom;
+        gap.onlyLate = alone;
+        gap.asked = gap.asked.with(lane.lateAsked);
+        lane.gap = gap;
+        lane.lateSet = false;
+        lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
+        lane.genuine = false;
+        LOG.info(
+                "Producer {}: a session is on time again; it asks for what it may have missed while it was late",
+                track.id);
+        if (!track.down) {
+            markDown(track, StatusCause.PROCESSING_DELAY);
+        }
+    }
+
+    /** Forgets a late start that is not genuine, the lane being on time again: its spell waited behind replays. */
+    private static void dropLateStart(Lane lane) {
+        lane.lateSet = false;
+        lane.lateFrom = 0;
+        lane.lateAsked = Starts.NONE;
+    }
+
+    /**
+     * Whether the lane has taken nothing of the producer for longer than the limit while its alives say it sends,
+     * since {@link #silentFrom}.
+     */
+    private boolean quiet(Track track, Lane lane, long mono) {
+        return lane.lastAt != 0
+                && mono - silentFrom(track, lane) > settings.maxInactivity().toMillis()
+                && aliveRecent(track, mono);
+    }
+
+    /**
+     * Where a lane's silence counts from, on the monotonic clock: its last take, or the producer's last enable when
+     * that is later. The session dropped what the producer sent while the client had it disabled, which the enable's
+     * gap recovers, and is no more silent, nor late, for that.
+     */
+    private static long silentFrom(Track track, Lane lane) {
+        return Math.max(lane.lastAt, track.enabledAt);
+    }
+
+    /** Whether the session has a bound queue: not lost, not being replaced by a reset. */
+    private static boolean bound(SessionState session) {
+        return !session.lost && session.underway == 0;
+    }
+
+    /**
+     * Whether a lane of the producer keeps where it was late from: a late start, or a genuine one folded into a gap
+     * the safety net opened for a reset it has not made, which keeps no producer down by itself. Each keeps the
+     * producer down for the processing delay.
+     */
+    private boolean anyLateStart(Track track) {
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && (lane.lateSet || (lane.gap != null && lane.gap.pendingReset && lane.gap.fromLate))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -3537,11 +4276,13 @@ final class RecoveryMachine {
     }
 
     /**
-     * Nothing is missing any more: the producer is up, unless a session processes it late, which
-     * keeps it down for that until the session catches up.
+     * Nothing is missing any more: the producer is up, unless a session processes it late, or keeps where it was
+     * late from (a late delivery since the last tick, a clock offset that lapsed), which holds it down for that until
+     * the session is on time again and what its queue may have lost is recovered. Every way up but the delay
+     * check's own, which reads the same, comes through here.
      */
     private void bringUp(Track track, StatusCause cause) {
-        if (track.delayed) {
+        if (track.delayed || anyLateStart(track)) {
             markDown(track, StatusCause.PROCESSING_DELAY);
         } else {
             markUp(track, cause);
@@ -3566,7 +4307,7 @@ final class RecoveryMachine {
         track.cause = cause;
         producers.setDown(track.id, true);
         LOG.info("Producer {} down: {}", track.id, cause.description());
-        tell(new ProducerStatusChange(track.id, true, track.delayed, cause, wall()), publicChange);
+        tell(track, new ProducerStatusChange(track.id, true, track.delayed, cause, wall()), publicChange);
     }
 
     /**
@@ -3583,11 +4324,13 @@ final class RecoveryMachine {
         track.cause = cause;
         producers.setDown(track.id, false);
         LOG.info("Producer {} up: {}", track.id, cause.description());
-        tell(new ProducerStatusChange(track.id, false, track.delayed, cause, wall()), true);
+        tell(track, new ProducerStatusChange(track.id, false, track.delayed, cause, wall()), true);
     }
 
     /** A status change: the cause-level event always, the public one when the flag or reason changed. */
-    private void tell(ProducerStatusChange change, boolean publicChange) {
+    private void tell(Track track, ProducerStatusChange change, boolean publicChange) {
+        track.told = true;
+        track.toldDelayed = change.delayed();
         if (publicChange) {
             producers.statusTold(
                     change.producerId(), change.down(), change.delayed(), change.reason(), change.timestamp());
@@ -3795,6 +4538,55 @@ final class RecoveryMachine {
         return lane != null && lane.gap != null && lane.gap.dropped;
     }
 
+    /**
+     * Where the session's lane of the producer was late from, epoch millis, or null when it keeps no late start or
+     * does not receive the producer.
+     */
+    @Nullable
+    Long lateFrom(int id, long producerId) {
+        Lane lane = lane(id, producerId);
+        return lane == null || !lane.lateSet ? null : lane.lateFrom;
+    }
+
+    /** Whether the session's lane of the producer keeps a late start that is genuine: see {@link Lane#genuine}. */
+    boolean genuinelyLate(int id, long producerId) {
+        Lane lane = lane(id, producerId);
+        return lane != null && lane.lateSet && lane.genuine;
+    }
+
+    /** Whether the session's lane of the producer has a gap that nothing but its lateness opened. */
+    boolean delayGapOnly(int id, long producerId) {
+        Lane lane = lane(id, producerId);
+        return lane != null && lane.gap != null && lane.gap.onlyLate;
+    }
+
+    /** Whether the session's lane of the producer has a gap that a lane on time again opened or joined. */
+    boolean delayGap(int id, long producerId) {
+        Lane lane = lane(id, producerId);
+        return lane != null && lane.gap != null && lane.gap.fromLate;
+    }
+
+    /** Whether a session processes the producer late, as the last look at the clock found. */
+    boolean delayed(long producerId) {
+        return track(producerId).delayed;
+    }
+
+    /** The monotonic time before which no delay recovery of the producer goes out; 0 for none. */
+    long delayNotBefore(long producerId) {
+        return track(producerId).delayNotBefore;
+    }
+
+    /** How many episodes of replay time the session keeps. */
+    int replayEpisodes(int id) {
+        SessionState session = sessions.get(id);
+        return session == null ? 0 : session.replayed.episodes();
+    }
+
+    private @Nullable Lane lane(int id, long producerId) {
+        SessionState session = sessions.get(id);
+        return session == null ? null : session.lanes.get(producerId);
+    }
+
     // ---- the state
 
     /** One producer, as the actor tracks it. */
@@ -3944,6 +4736,16 @@ final class RecoveryMachine {
          * latest clock of the minute ({@link #windowClock}). A completion, and a streak that ends, clear it.
          */
         boolean refused;
+        /**
+         * The monotonic time before which no recovery of what a lane's lateness may have dropped goes out: one at
+         * most per {@link #DELAY_RECOVERY_EVERY} maximum inactivities, from when the last went out, whatever became of
+         * it. 0 for none.
+         */
+        long delayNotBefore;
+        /** Whether a status of the producer was told; {@link #toldDelayed} the delayed flag the last one carried. */
+        boolean told;
+
+        boolean toldDelayed;
 
         long retryAt;
         /** When the cap was spent, 0 while it is not. */
@@ -3973,6 +4775,14 @@ final class RecoveryMachine {
         long underway;
         /** Whether its channel was lost and no new one is bound yet. */
         boolean lost;
+        /**
+         * The epoch of the newest queue the machine was told bound, 0 for none; {@link #deadQueueEpoch} that of the
+         * newest it was told gone. A delivery is evidence of the current queue by its epoch against them: see {@link
+         * RecoveryMachine#current}. Not a producer's enable epoch, which {@link Track#stateEpoch} follows.
+         */
+        long queueEpoch;
+
+        long deadQueueEpoch;
         /** The producer whose messages were too old, and how old, for the reset underway. */
         long underwayProducer;
 
@@ -3981,6 +4791,13 @@ final class RecoveryMachine {
         long underwaySeq;
         /** The gaps the reset underway marked as its own, which a reset not made unmarks again. */
         final List<Gap> resetMarked = new ArrayList<>();
+        /** The time it spent on replayed messages: what excuses a late delivery for the part of its wait it explains. */
+        final ReplayTime replayed = new ReplayTime();
+        /**
+         * The newest take, on the monotonic clock, up to which the machine has handled every delivery the session
+         * took: see {@link RecoveryMachine#settle}.
+         */
+        long settled;
 
         SessionState(SessionInfo info) {
             this.info = info;
@@ -4048,8 +4865,55 @@ final class RecoveryMachine {
         final ArrayDeque<Long> forgottenDiscards = new ArrayDeque<>();
         /** The last sample's age, or {@link #UNKNOWN_AGE}. */
         long age = UNKNOWN_AGE;
-        /** When the session last took a message or an alive of the producer, monotonic; 0 before the first. */
+        /** The newest take time, on the monotonic clock, a sample of the lane was judged at; 0 for none. */
+        long sampledAt;
+        /**
+         * When the session last took a message or an alive of the producer from its current queue, monotonic; 0
+         * before the first, and again once that queue is lost.
+         */
         long lastAt;
+        /**
+         * The newest epoch of a queue the lane took a delivery from as evidence: what a queue that ended earlier
+         * than that loses says nothing of it. 0 for none, or none the dispatcher named.
+         */
+        long evidenceEpoch;
+        /**
+         * Whether {@link #lateFrom} is set: where the lane's queue may have lost messages to a queue length limit
+         * while it was late - where it held from before the first delivery it took late, a live message or an alive
+         * older than the maximum inactivity, or that a quiet lane on a bound queue held from at its last take. The
+         * earliest is kept. No gap is open for it, and nothing is asked, until the lane is on time again, on the
+         * evidence of a sample.
+         */
+        boolean lateSet;
+
+        long lateFrom;
+        /**
+         * What each recovery asked from whose messages the lane's queue may have held while it was late, and a queue
+         * length limit may have dropped with the rest: see {@link Gap#asked}. Kept with {@link #lateFrom}, and
+         * cleared with it.
+         */
+        Starts lateAsked = Starts.NONE;
+        /**
+         * Whether a delivery of the spell waited longer than the limit with the time the session spent on replayed
+         * messages taken out, or a quiet spell outlasted the limit so: the queue was behind on its own, and may have
+         * dropped what a recovery from {@link #lateFrom} brings back. Without it every late delivery of the spell
+         * was explained by replay traffic, and the start is dropped once the lane is on time again. Cleared only with
+         * the start, when the start goes into a gap or with the queue.
+         */
+        boolean genuine;
+        /**
+         * When, on the monotonic clock, the lane was last found late: an on-time sample taken after it is the
+         * evidence that it is on time again, one taken before it is not.
+         */
+        long lateAt;
+        /**
+         * The checkpoints the completions of the lane's recoveries moved, oldest first, each with when it moved:
+         * a delivery taken before a completion and handled after it, after several perhaps, started from the
+         * checkpoint the earliest of them moved on from ({@link RecoveryMachine#checkpointAt}). One is kept until
+         * the session has handled every delivery it took before it ({@link SessionState#settled}) and the lane has
+         * taken something after it: a quiet lane starts at the checkpoint of its last take.
+         */
+        final List<Jump> jumps = new ArrayList<>();
         /** When the newest sample the stale window was judged by was taken, monotonic; 0 before the first. */
         long judgedAt;
         /** When the lane's stale state was last forgotten, because its producer was disabled; 0 for never. */
@@ -4072,12 +4936,26 @@ final class RecoveryMachine {
         /** Whether it stands for a recovery whose messages the session discarded, with the producer disabled. */
         boolean dropped;
         /**
-         * What each recovery whose messages the session discarded, lost or dropped while the producer was disabled
-         * asked from: the recovery that asks for them again asks from no later than the earliest that lies inside the
-         * window, as the window's clamp would move it past the start of what that recovery sent. See {@link
-         * #after(Track, long)}.
+         * What each recovery whose messages the session discarded, lost, dropped while the producer was disabled, or
+         * may have lost to a queue length limit while it was late asked from: the recovery that asks for them again
+         * asks from no later than the earliest that lies inside the window, as the window's clamp would move it past
+         * the start of what that recovery sent. See {@link #after(Track, long)}.
          */
         Starts asked = Starts.NONE;
+        /**
+         * Whether a lane that was late and is on time again opened it, or joined it: the recovery that covers it
+         * recovers what a queue length limit may have dropped while the lane was late, from {@link #lateFrom}, the
+         * earliest late start it took.
+         */
+        boolean fromLate;
+
+        long lateFrom;
+        /**
+         * Whether nothing but a lane that was late and is on time again opened it: a lane that turns late again
+         * before it is asked for takes it back into its late start, since a recovery sent into the renewed backlog
+         * could be cut from the queue with it. A gap joined with any other is not, and is asked for as it is.
+         */
+        boolean onlyLate;
 
         Gap(long from, long seq, boolean pendingReset) {
             this.from = from;
@@ -4283,6 +5161,9 @@ final class RecoveryMachine {
             return Long.MAX_VALUE;
         }
     }
+
+    /** A checkpoint a completion moved on from, and when, on the monotonic clock: see {@link Lane#jumps}. */
+    private record Jump(long at, long from) {}
 
     /** The offset an alive showed, and when the SDK received it, on the monotonic clock. */
     private record Measured(ClockOffset offset, long mono) {}

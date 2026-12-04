@@ -109,6 +109,9 @@ class RecoveryWindowStartTest {
                 .isEqualTo(10_000);
 
         int before = shortWindow.snapshots(PRE).size();
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        shortWindow.machine.sessionAlive(1, PRE, shortWindow.now(), Stamp.of(shortWindow.now()), false);
         shortWindow.machine.channelLost(1);
         shortWindow.machine.channelReopened(1);
 
@@ -141,6 +144,9 @@ class RecoveryWindowStartTest {
                 .isEqualTo(50_000);
 
         int before = shortWindow.snapshots(PRE).size();
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        shortWindow.machine.sessionAlive(1, PRE, shortWindow.now(), Stamp.of(shortWindow.now()), false);
         shortWindow.machine.channelLost(1);
         shortWindow.machine.channelReopened(1);
 
@@ -294,8 +300,11 @@ class RecoveryWindowStartTest {
                     .as("up once it completes")
                     .isFalse();
 
-            // the late alive is still among those of the minute
+            // the late alive is still among those of the minute. Session 1 has handled an alive it took a moment after
+            // the completion, which moves no checkpoint: the loss starts where the completion moved it
             long checkpoint = feed.machine.checkpoint(1, PRE);
+            feed.advance(Duration.ofMillis(10));
+            feed.machine.sessionAlive(1, PRE, feed.now(), Stamp.of(feed.now()), false);
             int before = feed.snapshots(PRE).size();
             feed.machine.channelLost(1);
             feed.advance(Duration.ofSeconds(10));
@@ -533,6 +542,9 @@ class RecoveryWindowStartTest {
         lost.open(1, MessageInterest.ALL);
         lost.start();
         lost.bothUp(1);
+        // the message is taken after the first recovery's completion, not in its millisecond: a take the clock cannot
+        // tell from a completion counts as before it, and the gap would start at the checkpoint from before
+        tenSeconds(lost);
         lost.live(1, PRE, Duration.ZERO);
         long checkpoint = lost.machine.checkpoint(1, PRE);
         lost.machine.channelLost(1);
@@ -627,6 +639,9 @@ class RecoveryWindowStartTest {
             split.alive(LIVE);
         }
         split.live(2, PRE, Duration.ZERO);
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        split.machine.sessionAlive(1, PRE, split.now(), Stamp.of(split.now()), false);
 
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
@@ -675,9 +690,10 @@ class RecoveryWindowStartTest {
 
     /**
      * A high priority session 1 and a low priority session 2, which sees no snapshot complete, and a window of an
-     * hour. Session 1's queue is lost with its checkpoint an hour and a half old, and the recovery of prematch, clamped
-     * to the window, asks from the window's start and the edge's minute; session 2 took a message just before, so the
-     * recovery's messages may reach it. Returns that recovery, asked for and not completed.
+     * hour. Session 1's queue is lost with its checkpoint an hour and a half old, after it handled an alive it took
+     * just then, and the recovery of prematch, clamped to the window, asks from the window's start and the edge's
+     * minute; session 2 took a message just before, so the recovery's messages may reach it. Returns that recovery,
+     * asked for and not completed.
      */
     private static Outbox.Call.Snapshot clampedRecoveryLowPriorityMayHold(Harness split) {
         split.open(1, MessageInterest.HI_PRIORITY_ONLY);
@@ -690,6 +706,9 @@ class RecoveryWindowStartTest {
             split.alive(LIVE);
         }
         split.live(2, PRE, Duration.ZERO);
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        split.machine.sessionAlive(1, PRE, split.now(), Stamp.of(split.now()), false);
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
         var clamped = split.lastSnapshot(PRE);
@@ -861,6 +880,108 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with session 2 taking nothing for half a minute after the clamped recovery completed, while it may
+     * still hold what the recovery sent, and then a message on time, as session 1 does: a queue length limit may have
+     * dropped what the lane held meanwhile, the clamped recovery's messages with it. The delay recovery asks from
+     * where the clamped one asked, still inside the window, not from the window's start and the edge's minute as they
+     * are then, which would skip the first half minute of what the clamped one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aLaneLateWhileItMayHoldARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        for (int i = 0; i < 3; i++) {
+            tenSeconds(split);
+        }
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+
+        split.live(1, PRE, Duration.ZERO);
+        split.live(2, PRE, Duration.ZERO);
+        split.advance(Duration.ofMillis(10));
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the delay recovery").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * As above, but session 2 is not quiet when its first late delivery comes, forty-five seconds after the
+     * completion, stamped past what the completion owes it: that delivery is the first evidence of its lateness, and
+     * it also settles what the recovery sent. The delay recovery still asks from where the
+     * clamped one asked, not from the window's start and the edge's minute as they are then, which would skip the first
+     * forty-five seconds of what the clamped one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aFirstLateDeliveryPastWhatARecoveryClampedToTheWindowOwedStillAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        sessionTwoTakesOnTimeEveryFifteenSeconds(split);
+
+        // stamped 23 s ago, past the 20 s the completion owes
+        split.live(2, PRE, Duration.ofSeconds(23));
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+        onTimeAgainAndAskedAgain(split, clamped);
+    }
+
+    /** As above, with the first late sample of session 2 an alive its queue delivered, which the producer sent. */
+    @Test
+    @Timeout(60)
+    void aFirstLateAliveOfTheSessionPastWhatARecoveryClampedToTheWindowOwedStillAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        sessionTwoTakesOnTimeEveryFifteenSeconds(split);
+
+        long stamped = split.now() - Duration.ofSeconds(23).toMillis();
+        split.machine.sessionAlive(2, PRE, stamped, Stamp.of(split.now()), true);
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+        onTimeAgainAndAskedAgain(split, clamped);
+    }
+
+    /**
+     * Session 2 takes a message every fifteen seconds after the completion, on time and stamped before the twenty
+     * seconds the completion owes it, so its lane is never quiet; the last comes thirty seconds after the completion,
+     * and the clock stands fifteen seconds past it.
+     */
+    private static void sessionTwoTakesOnTimeEveryFifteenSeconds(Harness split) {
+        tenSeconds(split);
+        split.advance(Duration.ofSeconds(5));
+        split.live(2, PRE, Duration.ofSeconds(5));
+        tenSeconds(split);
+        split.advance(Duration.ofSeconds(5));
+        split.live(2, PRE, Duration.ofSeconds(15));
+        tenSeconds(split);
+        split.advance(Duration.ofSeconds(5));
+    }
+
+    private static void onTimeAgainAndAskedAgain(Harness split, Outbox.Call.Snapshot clamped) {
+        split.live(1, PRE, Duration.ZERO);
+        split.live(2, PRE, Duration.ZERO);
+        split.advance(Duration.ofMillis(10));
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the delay recovery").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
@@ -885,6 +1006,10 @@ class RecoveryWindowStartTest {
         var older = split.lastSnapshot(PRE);
         split.complete(older, 1);
         split.complete(split.lastSnapshot(LIVE), 1);
+        // session 1 has handled an alive it took a moment after the completions, which moves no checkpoint: the second
+        // loss starts where they moved it, not where its queue held from at its last take
+        split.advance(Duration.ofMillis(10));
+        split.machine.sessionAlive(1, PRE, split.now(), Stamp.of(split.now()), false);
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
         var newer = split.lastSnapshot(PRE);
@@ -1024,6 +1149,9 @@ class RecoveryWindowStartTest {
         }
 
         int before = feed.snapshots(PRE).size();
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        feed.machine.sessionAlive(1, PRE, feed.now() + ahead, Stamp.of(feed.now()), false);
         feed.machine.channelLost(1);
         feed.machine.channelReopened(1);
 
@@ -1053,6 +1181,9 @@ class RecoveryWindowStartTest {
             channel.alive(i == 20 ? feed.now() : feed.now() + ahead);
         }
         assertThat(feed.machine.offsetsKept(PRE)).as("the offsets kept").isEqualTo(64);
+        // session 1 has handled an alive it took just now, which moves no checkpoint: nothing it took before its
+        // snapshot complete is still on its way to the machine, so the loss starts where the completion moved it
+        feed.machine.sessionAlive(1, PRE, feed.now() + ahead, Stamp.of(feed.now()), false);
 
         feed.machine.channelLost(1);
         feed.machine.channelReopened(1);

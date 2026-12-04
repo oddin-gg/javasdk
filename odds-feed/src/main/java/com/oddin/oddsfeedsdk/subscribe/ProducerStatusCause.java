@@ -18,7 +18,9 @@ public enum ProducerStatusCause {
     RECOVERY_COMPLETED,
     /**
      * Up: the sessions process the producer's messages on time again, after it was down for {@link
-     * #PROCESSING_QUEUE_DELAY_VIOLATION}. Reason {@code RETURNED_FROM_INACTIVITY}, as in 0.0.x.
+     * #PROCESSING_QUEUE_DELAY_VIOLATION}, with no recovery due for what their queues may have dropped, as
+     * when the delay was only the time spent on a replay; otherwise the producer comes up with {@link
+     * #RECOVERY_COMPLETED} when that recovery completes. Reason {@code RETURNED_FROM_INACTIVITY}, as in 0.0.x.
      */
     PROCESSING_QUEUE_DELAY_STABILIZED,
     /** Down: an alive said the feed is not subscribed to the producer. Reason {@code OTHER}. */
@@ -27,7 +29,8 @@ public enum ProducerStatusCause {
     ALIVE_INTERVAL_VIOLATION,
     /**
      * Down: a session processes the producer's messages later than the maximum inactivity. Reason
-     * {@code PROCESSING_QUEUE_DELAY_VIOLATION}.
+     * {@code PROCESSING_QUEUE_DELAY_VIOLATION}. The producer stays down with this cause after the session
+     * is on time again, until the recovery of what its queue may have dropped meanwhile has completed.
      */
     PROCESSING_QUEUE_DELAY_VIOLATION,
     /** Down: the broker connection was lost, and what the sessions' queues held with it. Reason {@code OTHER}. */

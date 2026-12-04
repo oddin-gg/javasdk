@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
@@ -606,6 +607,29 @@ class SafetyNetTest {
         return feed;
     }
 
+    /**
+     * A reset that replaced the session's queue, left unhandled at the close, needs nothing taken back for itself:
+     * the gaps of its lanes were opened from where the loss starts as the reset was made, and a session whose reset
+     * is under way takes no completion that could move its checkpoint on meanwhile. The point is no later than
+     * handling the reset makes it.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aReplacedResetLeftUnhandledAtTheCloseLeavesThePointNoLaterThanHandlingIt() {
+        Harness handled = resetUnderWay();
+        handled.machine.closing();
+        handled.resetDone();
+        Harness left = resetUnderWay();
+        left.machine.closing();
+        left.machine.unhandledAtClose(Map.of());
+
+        for (long producer : List.of(PRE, LIVE)) {
+            assertThat(left.timestampForRecovery(producer))
+                    .as("producer " + producer)
+                    .isBeforeOrEqualTo(requireNonNull(handled.timestampForRecovery(producer)));
+        }
+    }
+
     @Test
     void aDeferredEventRecoveryExpiresAsOneAskedForWould() throws ExecutionException, InterruptedException {
         Harness feed = resetUnderWay();
@@ -843,7 +867,7 @@ class SafetyNetTest {
 
     @Test
     void aRequestTheApiDidNotAcceptMeansNoResetAndTheNetBacksOff() {
-        Harness feed = Harness.upWith(MessageInterest.ALL);
+        Harness feed = upWithNoDelayGap();
         int before = feed.calls.size();
         stale(feed, 1, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
         Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
@@ -1543,7 +1567,7 @@ class SafetyNetTest {
 
     @Test
     void theBackoffAfterACancelledResetCountsOnlyTheResetsWithinTheCooldown() {
-        Harness feed = Harness.upWith(MessageInterest.ALL);
+        Harness feed = upWithNoDelayGap();
         twoResetsThenAThirdThatOutlastsTheFirst(feed, false);
         feed.refuse(feed.lastSnapshot(PRE));
         feed.accept(feed.lastSnapshot(LIVE));
@@ -1987,7 +2011,7 @@ class SafetyNetTest {
         feed.bothUp(1);
         feed.runWithAlives(Duration.ofSeconds(30));
         int before = feed.calls.size();
-        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        staleWhileLiveFlows(feed, 2, () -> feed.calls.size() > before);
         Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
         assertThat(feed.machine.inFlightRecovery(LIVE))
                 .as("the net's recovery, asked from session 2's checkpoint, not accepted yet")
@@ -2092,7 +2116,7 @@ class SafetyNetTest {
 
         // session 2 lags, with the recovery's payload still in its queue, and is reset
         int before = feed.calls.size();
-        stale(feed, 2, OLD, Duration.ofMinutes(5), () -> feed.calls.size() > before);
+        staleWhileLiveFlows(feed, 2, () -> feed.calls.size() > before);
         Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
         Outbox.Call.Snapshot live = feed.lastSnapshot(LIVE);
         assertThat(live.after()).isEqualTo(Instant.ofEpochMilli(feed.machine.checkpoint(2, LIVE)));
@@ -2879,7 +2903,7 @@ class SafetyNetTest {
 
     @Test
     void aSampleTakenBeforeTheNewestJudgedOneDoesNotStartTheStaleWindowAtItsEarlierTime() {
-        Harness feed = Harness.upWith(MessageInterest.ALL);
+        Harness feed = upWithNoDelayGap();
         int before = feed.calls.size();
         feed.machine.processed(1, PRE, feed.now() - OLD.toMillis(), feed.feedClock.stamp(), 0);
         quiet(feed, 10);
@@ -3109,7 +3133,7 @@ class SafetyNetTest {
 
     @Test
     void anOlderOnTimeSampleDoesNotMoveTheJudgedTimeBackSoAStaleOneTakenBetweenStartsNoWindow() {
-        Harness feed = Harness.upWith(MessageInterest.ALL);
+        Harness feed = upWithNoDelayGap();
         int before = feed.calls.size();
         feed.machine.processed(1, PRE, feed.now() - OLD.toMillis(), feed.feedClock.stamp(), 0);
         quiet(feed, 10);
@@ -3317,7 +3341,7 @@ class SafetyNetTest {
 
     @Test
     void theNetResetsASessionThreeTimesPerCooldownWithBackoffThenTheSessionLags() {
-        Harness feed = Harness.upWith(MessageInterest.ALL);
+        Harness feed = upWithNoDelayGap();
         long start = feed.now();
         List<Long> resetAt = resetUntilTheSessionLags(feed, start);
         assertThat(resetAt)
@@ -3356,13 +3380,18 @@ class SafetyNetTest {
         assertThat(feed.machine.lagging(1)).isTrue();
         assertThat(feed.statuses(PRE)).as("down all the while it lags").hasSize(changes);
 
-        // on time again: the lag clears and the producer is back
+        // on time again: the lag clears, and what the queue may have dropped while the session was late is asked for
+        int asked = feed.snapshots(PRE).size();
         stale(feed, 1, FRESH, Duration.ofSeconds(1), () -> false);
         assertThat(feed.machine.lagging(1)).isFalse();
+        assertThat(feed.snapshots(PRE)).hasSize(asked + 1);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause())
+                .as("down for the delay until that recovery completes")
+                .isEqualTo(StatusCause.PROCESSING_DELAY);
+        feed.complete(feed.lastSnapshot(PRE), 1);
         ProducerStatusChange back = requireNonNull(feed.lastStatus(PRE));
         assertThat(back.down()).isFalse();
-        assertThat(back.cause()).isEqualTo(StatusCause.DELAY_STABILIZED);
-        assertThat(feed.statuses(PRE)).hasSize(changes + 1);
+        assertThat(back.cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
     }
 
     @Test
@@ -4454,6 +4483,53 @@ class SafetyNetTest {
             }
             feed.machine.tick();
         }
+    }
+
+    /**
+     * A maximum inactivity longer than the samples of these tests are old, or than they go without one: no lane is
+     * late, so none keeps a late start that a delay recovery asks for once it is on time again (see {@code
+     * DelayGapTest}). For the tests of the net's window and backoff, whose requests that would mix with the net's.
+     * Not for a session that takes no snapshot completes: the maximum inactivity is also how long it may still hold
+     * a completed recovery's replay.
+     */
+    private static final Duration NO_DELAY_GAP = Duration.ofMinutes(5);
+
+    /**
+     * As {@link #stale(Harness, int, Duration, Duration, BooleanSupplier)} with producer 1's messages {@link #OLD},
+     * for five minutes at most, while the session takes producer 2's alives on time, unsubscribed, and every other
+     * session both producers' alives so: no lane but the stale one is quiet, so none keeps a late start, and no
+     * other checkpoint moves.
+     */
+    private long staleWhileLiveFlows(Harness feed, int session, BooleanSupplier until) {
+        for (long second = 1; second <= 300; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                aliveBoth(feed);
+            }
+            long now = feed.now();
+            feed.machine.processed(session, PRE, now - OLD.toMillis(), Stamp.of(now), 0);
+            feed.machine.sessionAlive(session, LIVE, now, Stamp.of(now), false);
+            for (int other : feed.sessions) {
+                if (other != session) {
+                    feed.machine.sessionAlive(other, PRE, now, Stamp.of(now), false);
+                    feed.machine.sessionAlive(other, LIVE, now, Stamp.of(now), false);
+                }
+            }
+            feed.machine.tick();
+            if (until.getAsBoolean()) {
+                return second;
+            }
+        }
+        return 0;
+    }
+
+    /** One session of every producer, both up, with no delay gap: see {@link #NO_DELAY_GAP}. */
+    private static Harness upWithNoDelayGap() {
+        var feed = new Harness(Harness.settings(NO_DELAY_GAP));
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        return feed;
     }
 
     /** The design's numbers, but ten minutes before the net tries again after a reset it did not make. */

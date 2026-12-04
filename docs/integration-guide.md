@@ -186,6 +186,9 @@ Things to know:
   shutdown to read it in. An older point is safe: it only makes the next recovery bigger.
 - Resuming can repeat messages that were processed just before the stop, and misses none while the
   producer's clock only moves forward. Make your handling idempotent.
+- The point can go back while the feed runs: while a session is late, it goes back to where that session
+  was late from ([a slow listener](#a-slow-listener-and-the-processing-delay)). Do not assume it only
+  moves forward: save what you read last, not the largest value you have seen.
 - Setting 0 asks for a full recovery. If you also set `setInitialSnapshotRecoveryInterval`, 0 means
   that interval instead: how far back a start with no resume point asks for. A start is also
   clamped to the producer's stateful recovery window.
@@ -229,7 +232,9 @@ Before you take the feed to production:
 - [ ] **Your IP address and token allowed by Oddin**, for the API and the broker.
 - [ ] **Resume points saved and restored** ([above](#resuming-after-a-restart)).
 - [ ] **Listeners that do not block.** A callback holds its session; watch `getHealth()` and
-      `onHealthEvent` for a stalled one ([Health and logging](health-and-logging.md)).
+      `onHealthEvent` for a stalled one ([Health and logging](health-and-logging.md)). A session that
+      falls more than the maximum inactivity behind takes its producers down until what the broker may
+      have dropped meanwhile is recovered ([a slow listener](#a-slow-listener-and-the-processing-delay)).
 - [ ] **Metrics and logs.** Export `getHealth().counters()` and keep the SDK's WARN and ERROR
       lines. The access token is the AMQP user name; see [the logging page](health-and-logging.md#logging).
 - [ ] **A plan for `close()`.** After a fatal error (`onFatalError`) the client closes the feed
@@ -243,8 +248,8 @@ callback returns, which gives backpressure (a slow listener slows its own queue 
 your heap) but not at-least-once.
 
 The gap is closed by recovery. When a connection or a session's channel is lost, or a session is
-reset by the safety net, or a producer goes silent, the SDK asks the API for a recovery of what the
-producer sent since the point the sessions had reached. Recovery messages arrive on the sessions
+reset by the safety net, or a producer goes silent, or a session that fell behind is on time again, the
+SDK asks the API for a recovery of what the producer sent since the point the sessions had reached. Recovery messages arrive on the sessions
 like any others, and the producer is reported up again once the snapshot is complete. A message
 that arrives after `close()` has begun is dropped unacknowledged, and the resume point covers it.
 
@@ -256,6 +261,54 @@ id and change timestamp) is delivered once per feed, whichever session it comes 
 the feed remembers it: an hour, and no more than 100 000 changes at a time. A change forgotten for
 room before its hour is up is delivered again if it comes again (`caches.dedup_evictions` in
 `getHealth().counters()` counts them), so handle a repeated fixture change as harmless.
+
+## A slow listener and the processing delay
+
+A producer is **delayed** for a session when the session takes one of its messages, or an alive, more
+than the maximum inactivity (20 s by default, `setMaxInactivitySeconds`) after the producer generated it,
+or takes nothing for that long while the producer's alives say it sends. Then the producer is down, with
+`onProducerStatusChange` reason `PROCESSING_QUEUE_DELAY_VIOLATION` and `ProducerStatus.isDelayed()` true,
+as in 0.0.x.
+
+What 1.0 adds is what happens when the session is on time again. While it fell behind, the broker may have
+dropped the oldest messages of its queue, if the operator set a queue length limit (the
+[checklist](#onboarding-checklist) item on the broker's queue length limit), and nothing tells the
+session. So the SDK asks for a recovery from where the session was late from, and **the producer stays
+down until that recovery completes**; it is then up again, reason `RETURNED_FROM_INACTIVITY`. The usual
+rule holds: down means messages may be missing, up means they have been recovered. Three things are new
+for a client that watched 0.0.x:
+
+- The producer comes up later than the delay itself, by the time the recovery takes, and
+  `getTimestampForRecovery()` goes back to where the session was late from while it is late
+  ([resuming](#resuming-after-a-restart)).
+- At most one such recovery is asked for per producer in three times the maximum inactivity (a minute by
+  default), whatever became of the last, so a listener that keeps slowing down and recovering costs one
+  recovery in that time, not one per spell. It goes to every session that receives the producer, so it
+  also waits until none of them is late: one recovery then covers them all.
+- `ProducerStatus.isDelayed()` turns false at the cause level only: `onProducerCauseChange` hears
+  `delayed()` false once every session is on time, while the producer is still down for the recovery.
+  `onProducerStatusChange` is not called for it, as in 0.0.x, and `getProducerStatus()` gives the status
+  that callback was last told, so it reads delayed until the recovery completes.
+
+The time a session spends on the messages of a recovery's own replay does not count as delay, up to a
+second for each replayed message, measured to the end of your callback: a recovery's snapshot, which your
+listener works through at its own speed, is no delay by itself, and a delay that was only that asks for no
+recovery. A listener that needs much more than a second for one replayed message is counted as slow for the
+rest.
+
+**To avoid it, keep listeners fast.** The callback of a session is a place to hand the message on, not to
+work: put it on a queue of your own and return, and do the slow work (a database, a call to your own
+services) on your own threads, with your own bound. Preload the entities your callbacks read, since a
+getter on a cold cache calls the API on your thread
+([the FAQ](faq.md#matchgetname-is-slow-inside-my-callback)). Watch `getHealth()` for a session that lags.
+
+What is not covered:
+
+- A session steadily behind by less than the maximum inactivity is not late, so what the broker drops from
+  it is not recovered or noticed. Keep the broker's queue length limit larger than the backlog your slowest
+  listener can build in that time.
+- A replay larger than the queue's length limit and the prefetch together is cut by the broker as it is
+  sent, and no recovery refills that.
 
 ## Replay
 

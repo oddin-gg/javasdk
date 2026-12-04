@@ -240,24 +240,25 @@ class DispatchOverABrokerTest {
 
     private final class Facts implements SessionFacts {
         @Override
-        public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {}
+        public void processed(
+                long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId, long done) {}
 
         @Override
-        public void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
+        public void alive(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
             heard.add("alive " + producerId + " " + Thread.currentThread().getName());
         }
 
         @Override
-        public void snapshotComplete(long producerId, long requestId) {}
+        public void snapshotComplete(long producerId, long requestId, long epoch) {}
 
         @Override
         public void recoveryDiscarded(long producerId, long requestId) {}
 
         @Override
-        public void channelLost() {}
+        public void channelLost(long epoch) {}
 
         @Override
-        public void channelReopened() {}
+        public void channelReopened(long epoch) {}
 
         @Override
         public void closed() {}

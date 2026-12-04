@@ -16,6 +16,7 @@ import java.time.InstantSource;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -184,6 +185,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     private volatile @Nullable String endedBy;
     /** A test's hook, run before each take from the samples, after the look at the essential facts. */
     volatile Runnable beforeSamplePoll = () -> {};
+    /** A test's hook, run once the actor has decided to handle the sample it holds, before it takes it from its slot. */
+    volatile Runnable beforeSampleHandled = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
     /** A test's hook, run before each take from the event recovery requests. */
@@ -204,6 +207,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Duration finishWait = FINISH_WAIT;
     /** A test's hook, run as the machine closes, on the thread that closes it. */
     volatile Runnable beforeMachineClose = () -> {};
+    /**
+     * The sample the actor has taken off its queue and not handled: held while it yields to the essential facts, or
+     * taken as the close came; read at the close ({@link #readSamplesAtClose}), or before its session's closure
+     * ({@link #readSamplesBeforeClosure}). The actor's thread only.
+     */
+    private @Nullable Fact heldSample;
     /** The turns the actor has taken; for the watchdog and a test. */
     private final AtomicLong turns = new AtomicLong();
     /** The facts that failed, one line each in a thousand; the rest are debug. */
@@ -376,17 +385,29 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         int id = info.id();
         return new SessionFacts() {
             @Override
-            public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
-                post(samples, new Fact.Processed(id, producerId, generatedAt, markAt, taken, requestId));
+            public void processed(
+                    long producerId,
+                    long generatedAt,
+                    long markAt,
+                    Stamp taken,
+                    long queueEpoch,
+                    long requestId,
+                    long done) {
+                post(
+                        samples,
+                        new Fact.Processed(id, producerId, generatedAt, markAt, taken, queueEpoch, requestId, done));
             }
 
             @Override
-            public void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
-                post(samples, new Fact.SessionAlive(id, producerId, generatedAt, markAt, taken, subscribed));
+            public void alive(
+                    long producerId, long generatedAt, long markAt, Stamp taken, long queueEpoch, boolean subscribed) {
+                post(
+                        samples,
+                        new Fact.SessionAlive(id, producerId, generatedAt, markAt, taken, queueEpoch, subscribed));
             }
 
             @Override
-            public void snapshotComplete(long producerId, long requestId) {
+            public void snapshotComplete(long producerId, long requestId, long queueEpoch) {
                 // essential facts are never dropped, so a flood of them is stopped here: one of a
                 // request this feed never asked for completes nothing, and one queued already is
                 // all the actor needs of it
@@ -394,7 +415,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     strayComplete(requestId, counters.unknownCompletions.incrementAndGet());
                     return;
                 }
-                var complete = new Fact.SnapshotComplete(id, producerId, requestId);
+                var complete = new Fact.SnapshotComplete(id, producerId, requestId, queueEpoch);
                 if (completesQueued.add(complete) && !postEssential(complete)) {
                     completesQueued.remove(complete);
                 }
@@ -415,13 +436,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             }
 
             @Override
-            public void channelLost() {
-                postEssential(new Fact.ChannelLost(id));
+            public void channelLost(long queueEpoch) {
+                postEssential(new Fact.ChannelLost(id, queueEpoch));
             }
 
             @Override
-            public void channelReopened() {
-                postEssential(new Fact.ChannelReopened(id));
+            public void channelReopened(long queueEpoch) {
+                postEssential(new Fact.ChannelReopened(id, queueEpoch));
             }
 
             @Override
@@ -489,12 +510,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             // had the producer disabled tells its offset alone, however long it waited in the alive dispatcher or
             // here, so it takes no place in the slot of those that come after the enable; one that came before a
             // change counts in its epoch
-            long epoch = producers.enableEpochAt(producerId, stateChanges);
-            boolean counts = producers.enabledIn(producerId, epoch);
+            long enableEpoch = producers.enableEpochAt(producerId, stateChanges);
+            boolean counts = producers.enabledIn(producerId, enableEpoch);
             // one that came while the producer was enabled, and no longer counts after a disable and an enable since,
             // still tells the machine the producer had stopped sending
-            boolean held = !counts && !subscribed && producers.wasEnabledAt(producerId, epoch);
-            var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
+            boolean held = !counts && !subscribed && producers.wasEnabledAt(producerId, enableEpoch);
+            var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, enableEpoch);
             var queued = new long[] {NO_SLOT};
             alives.compute(producerId, (id, slot) -> {
                 AliveSlot joined = slot;
@@ -503,7 +524,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     queued[0] = joined.id();
                 } else if (counts) {
                     AliveSlot.Seen first = joined.first();
-                    if (first == null || !producers.enabledIn(producerId, first.epoch())) {
+                    if (first == null || !producers.enabledIn(producerId, first.enableEpoch())) {
                         // the first alive that counts, in a slot whose fact was queued for alives of the disabled time
                         // or for alives from before a disable and an enable since, which the machine ignores: those
                         // take no place among the ones after, the first unsubscribed one say, and their offsets are
@@ -726,8 +747,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 turnedAt = BusySince.now();
                 turns.incrementAndGet();
                 boolean worked = drainEssential();
-                worked |= drainLesser(control, REQUESTS_PER_TURN, beforeRequestPoll);
-                worked |= drainLesser(samples, SAMPLES_PER_TURN, beforeSamplePoll);
+                worked |= drainLesser(control, false, REQUESTS_PER_TURN, beforeRequestPoll);
+                worked |= drainLesser(samples, true, SAMPLES_PER_TURN, beforeSamplePoll);
                 long now = nanos.getAsLong();
                 if (now - nextTick >= 0) {
                     handle(new Fact.Tick());
@@ -746,19 +767,88 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             // however the loop ended: nothing posts to a queue nobody takes from
             closed = true;
             if (ran) {
-                // a close() that waits for this thread: what is queued is handled before it returns,
-                // never after
-                machine.closing();
-                if (!finishEssential()) {
-                    // a discard left, queued or with its post under way, takes the point back to where its
-                    // recovery began
-                    for (Fact.RecoveryDiscarded discard : discardsQueued) {
-                        machine.discardedAtClose(discard.producerId(), discard.requestId());
-                    }
-                    machine.unhandledAtClose();
-                }
+                finish();
             }
             closeMachine();
+        }
+    }
+
+    /**
+     * The actor's end, on its thread, once its loop has run: a close() that waits for this thread finds what is
+     * queued handled before it returns, never after. The machine is told the feed is closing, and keeps where each
+     * lane that has turned quiet was late from ({@link RecoveryMachine#closing}). The samples the actor holds - the
+     * one it took off the queue as the close came, and those still queued - are read for a late one, which takes a
+     * point back without moving any forward ({@link #readSamplesAtClose}): before the essential facts, since a
+     * session's closure among them takes its lane. Then the essential facts queued when the close came are handled
+     * ({@link #finishEssential}), each followed by a look at the lanes it made quiet.
+     *
+     * <p>Every way out passes those looks:
+     *
+     * <ul>
+     *   <li>every fact handled: the last look follows the last fact, and none follows the close;
+     *   <li>the time up part way: each fact handled was followed by its look, and those left take the points back
+     *       ({@link #takeBack});
+     *   <li>the time up before the first, or a post still under way at the deadline: the look as the close began is
+     *       the one, and every fact queued is left;
+     *   <li>a fact or a step the machine fails on: counted and logged, and the close goes on with the next;
+     *   <li>the loop ended by a failure: the same, as the close.
+     * </ul>
+     *
+     * <p>A loss whose post was still under way at the deadline is not in the queue, and takes nothing back beyond
+     * the last subscribed alive. Without a run of the loop - closed before it, or never started - nothing was handled,
+     * and {@link #closeMachine} alone ends the machine.
+     */
+    private void finish() {
+        handle(new Fact.Closing());
+        readSamplesAtClose();
+        if (!finishEssential()) {
+            takeBack();
+        }
+    }
+
+    /**
+     * The essential facts left at the close take the points back to where they could have taken them, at the
+     * furthest: a discard left, queued or with its post under way, to where its recovery began; an alive left, queued
+     * or under way, to where a lane it makes quiet was late from; a lost channel or connection to where the loss
+     * would open its lanes' gaps; and every point to its producer's last subscribed alive.
+     */
+    private void takeBack() {
+        atClose("the discards left at the close", () -> {
+            for (Fact.RecoveryDiscarded discard : discardsQueued) {
+                machine.discardedAtClose(discard.producerId(), discard.requestId());
+            }
+        });
+        // what a step that fails part way gathered still counts
+        var backTo = new HashMap<Long, Long>();
+        atClose("the alives left at the close", () -> {
+            for (Long producer : alives.keySet()) {
+                var received = new ArrayList<Long>(3);
+                alives.computeIfPresent(producer, (id, slot) -> {
+                    slot.inOrder()
+                            .forEach(alive -> received.add(alive.received().mono()));
+                    return slot;
+                });
+                received.forEach(mono -> machine.quietStartsWithAlive(producer, mono, backTo));
+            }
+        });
+        atClose("the losses left at the close", () -> {
+            for (Fact fact : essential) {
+                switch (fact) {
+                    case Fact.ChannelLost(var session, var queueEpoch) -> machine.lostAtClose(session, backTo);
+                    case Fact.Connection(var up) when !up -> machine.connectionLostAtClose(backTo);
+                    default -> {}
+                }
+            }
+        });
+        atClose("the points taken back at the close", () -> machine.unhandledAtClose(backTo));
+    }
+
+    /** A step of the close on the machine: one that fails is counted and logged as a fact would be, and the close goes on. */
+    private void atClose(String step, Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable e) {
+            failed(step, e);
         }
     }
 
@@ -780,9 +870,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * facts queued when the close came are handled, and the resume points they move published - a
      * session's close among them moves none forward. One of them can open a gap - an unsubscribed
      * alive, say - that takes the point back, and a client reads the point at shutdown to resume
-     * from. Within {@link #FINISH_WAIT}, and the close's deadline; nothing goes out to the workers any more, and nothing posted
-     * after the close is taken, since posting is refused once closed. The samples are dropped: one
-     * could only move a point forward.
+     * from. Each is followed by a look at the lanes it made quiet, published before the next can close
+     * their session. Within {@link #FINISH_WAIT}, and the close's deadline; nothing goes out to the workers any more, and nothing posted
+     * after the close is taken, since posting is refused once closed. The samples are not handled, which
+     * could move a point forward; {@link #readSamplesAtClose} reads them for one that takes it back.
      *
      * <p>It first waits for the essential posts under way to be queued: a fact posted before the
      * close is then in the queue, and every later one has seen the close.
@@ -807,17 +898,91 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         }
         Fact fact;
         while (System.nanoTime() - deadline < 0 && (fact = essential.poll()) != null) {
-            handle(fact);
+            handle(fact, true);
         }
         if (!essential.isEmpty()) {
             return false;
         }
-        // a slot that still waits waits for a change posted after the close, which the actor will not hear of
+        // a slot that still waits waits for a change posted after the close, which the actor will not hear of. No
+        // look at the quiet lanes follows: the machine has not heard the producer's state as it is now, and the look
+        // passes over a producer not enabled as heard (RecoveryMachine#quietLanesAtClose)
         finishing = true;
         for (var slot : List.copyOf(alives.entrySet())) {
             handle(new Fact.Alives(slot.getKey(), slot.getValue().id()));
         }
         return true;
+    }
+
+    /**
+     * Reads the samples the actor holds as it closes, not handled - the one it took off the queue, as the close came
+     * or before the essential facts it yields to, then those still queued - for a late one that takes its lane's
+     * point back ({@link RecoveryMachine#sampleAtClose}), and publishes the points.
+     */
+    private void readSamplesAtClose() {
+        Fact taken = heldSample;
+        heldSample = null;
+        if (taken != null) {
+            sampleAtClose(taken);
+        }
+        Fact fact;
+        while ((fact = samples.poll()) != null) {
+            sampleAtClose(fact);
+        }
+        publishResumePoints("the samples read at the close", false);
+    }
+
+    /**
+     * Before a session's closure once the feed is closing, while the actor still runs: reads the samples of that
+     * session the actor holds, not handled - the one it took off the queue before the essential facts it yields to,
+     * then those still queued - as {@link #readSamplesAtClose} reads them at the close, and publishes the points. The
+     * closure takes the session's lanes, and with them where a late one would take the point back to. The other
+     * sessions' samples stay queued, to be handled.
+     */
+    private void readSamplesBeforeClosure(int session) {
+        Fact held = heldSample;
+        if (held != null && ofSession(held, session)) {
+            heldSample = null;
+            sampleAtClose(held);
+        }
+        // in the order they were queued; the queue's lock is held only to take them out
+        var queued = new ArrayList<Fact>();
+        samples.removeIf(fact -> ofSession(fact, session) && queued.add(fact));
+        queued.forEach(this::sampleAtClose);
+        publishResumePoints("the samples read before a session's closure", false);
+    }
+
+    private static boolean ofSession(Fact fact, int session) {
+        return switch (fact) {
+            case Fact.Processed message -> message.session() == session;
+            case Fact.SessionAlive alive -> alive.session() == session;
+            default -> false;
+        };
+    }
+
+    private void sampleAtClose(Fact fact) {
+        try {
+            switch (fact) {
+                case Fact.Processed message ->
+                    machine.sampleAtClose(
+                            message.session(),
+                            message.producerId(),
+                            message.generatedAt(),
+                            message.taken(),
+                            message.queueEpoch(),
+                            message.requestId());
+                case Fact.SessionAlive alive ->
+                    machine.sampleAtClose(
+                            alive.session(),
+                            alive.producerId(),
+                            alive.generatedAt(),
+                            alive.taken(),
+                            alive.queueEpoch(),
+                            0);
+                default -> {}
+            }
+        } catch (Throwable e) {
+            failed(fact, e);
+        }
     }
 
     /** Whether the closing actor has waited for an essential post under way, for a test. */
@@ -832,7 +997,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
     /**
      * Ends the machine. Taken one by one, so a fact posted meanwhile is either taken here or found
-     * by its poster, who sees the close and takes it back.
+     * by its poster, who sees the close and takes it back. A sample taken here is read for a late
+     * one first, as {@link #finish} reads those held when the close came.
      */
     private void closeMachine() {
         beforeMachineClose.run();
@@ -843,19 +1009,20 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             }
         }
         essential.clear();
-        samples.clear();
+        readSamplesAtClose();
         alives.clear();
         machine.close();
     }
 
     /**
-     * Takes the essential facts there are.
+     * Takes the essential facts there are, each followed, once the feed is closing, by a look at the
+     * lanes it made quiet: the feed tells the actor it is closing before it closes the sessions.
      */
     private boolean drainEssential() {
         boolean taken = false;
         Fact fact;
         while (!closed && (fact = essential.poll()) != null) {
-            handle(fact);
+            handle(fact, true);
             taken = true;
         }
         return taken;
@@ -868,9 +1035,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * fact is taken, not only before: whoever posted the essential fact and then this one put the
      * essential fact in first, so once this one is taken, that one is there to see.
      *
+     * @param sample whether the queue is the samples': one taken is held while the actor yields ({@link #heldSample})
      * @param beforePoll a test's hook, run between the look at the essential queue and the take
      */
-    private boolean drainLesser(Queue<Fact> queue, int most, Runnable beforePoll) {
+    private boolean drainLesser(Queue<Fact> queue, boolean sample, int most, Runnable beforePoll) {
         int taken = 0;
         while (taken < most && !closed && essential.isEmpty()) {
             beforePoll.run();
@@ -878,14 +1046,29 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             if (fact == null) {
                 break;
             }
+            taken++;
+            if (sample) {
+                // held while the actor yields: its session's closure among the essential facts reads it first
+                heldSample = fact;
+            }
             drainEssential();
-            if (!closed) {
+            // one look at the close decides for the fact: handled here, or left in its slot for the close to read
+            boolean open = !closed;
+            if (sample) {
+                fact = heldSample;
+                if (fact == null || !open) {
+                    // read at a closure already; or taken as the close came, and read at the close, not handled
+                    continue;
+                }
+                beforeSampleHandled.run();
+                heldSample = null;
+            }
+            if (open) {
                 handle(fact);
             } else if (fact instanceof Fact.RecoverEvent recover) {
                 // taken from the queue the close drains: answered here instead
                 Replies.complete(recover.reply(), null);
             }
-            taken++;
         }
         return taken > 0;
     }
@@ -896,6 +1079,15 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * the actor goes on: one bad fact must not end the recovery of every producer.
      */
     private void handle(Fact fact) {
+        handle(fact, false);
+    }
+
+    /**
+     * @param essential whether it is an essential fact: once the feed is closing, the lanes it made
+     *     quiet keep where they were late from ({@link RecoveryMachine#quietLanesAtClose}), published
+     *     with it, before the next fact can close their session
+     */
+    private void handle(Fact fact, boolean essential) {
         boolean failed = false;
         try {
             beforeHandle.accept(fact);
@@ -906,24 +1098,44 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 }
                 case Fact.Closed(var session) -> {
                     transports.remove(session);
+                    if (machine.closingBegun()) {
+                        // the feed closes its sessions once it is closing, while the actor still runs: a late
+                        // sample of this one, held or queued, is read before its lanes go
+                        readSamplesBeforeClosure(session);
+                    }
                     machine.sessionClosed(session);
                 }
                 case Fact.Start(var at) -> machine.start(at);
                 case Fact.Alives(var producer, var slot) -> handOverAlives(producer, slot, finishing);
-                case Fact.Processed(var session, var producer, var generated, var mark, var taken, var requestId) ->
-                    machine.processed(session, producer, generated, mark, taken, requestId);
-                case Fact.SessionAlive(var session, var producer, var generated, var mark, var taken, var subscribed) ->
-                    machine.sessionAlive(session, producer, generated, mark, taken, subscribed);
-                case Fact.SnapshotComplete(var session, var producer, var requestId) -> {
+                case Fact.Processed(
+                        var session,
+                        var producer,
+                        var generated,
+                        var mark,
+                        var taken,
+                        var queueEpoch,
+                        var requestId,
+                        var done) ->
+                    machine.processed(session, producer, generated, mark, taken, queueEpoch, requestId, done);
+                case Fact.SessionAlive(
+                        var session,
+                        var producer,
+                        var generated,
+                        var mark,
+                        var taken,
+                        var queueEpoch,
+                        var subscribed) ->
+                    machine.sessionAlive(session, producer, generated, mark, taken, queueEpoch, subscribed);
+                case Fact.SnapshotComplete(var session, var producer, var requestId, var queueEpoch) -> {
                     completesQueued.remove(fact);
-                    machine.snapshotComplete(session, producer, requestId);
+                    machine.snapshotComplete(session, producer, requestId, queueEpoch);
                 }
                 case Fact.RecoveryDiscarded(var session, var producer, var requestId, var event) -> {
                     discardsQueued.remove(fact);
                     machine.recoveryDiscarded(session, producer, requestId, event);
                 }
-                case Fact.ChannelLost(var session) -> machine.channelLost(session);
-                case Fact.ChannelReopened(var session) -> machine.channelReopened(session);
+                case Fact.ChannelLost(var session, var queueEpoch) -> machine.channelLost(session, queueEpoch);
+                case Fact.ChannelReopened(var session, var queueEpoch) -> machine.channelReopened(session, queueEpoch);
                 case Fact.Connection(var up) -> {
                     if (up) {
                         machine.connectionUp();
@@ -932,16 +1144,16 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     }
                 }
                 case Fact.Answered(var requestId, var failure) -> machine.answered(requestId, failure);
-                case Fact.ResetDone(var session, var number, var replaced) ->
-                    machine.resetDone(session, number, replaced);
+                case Fact.ResetDone(var session, var number, var replaced, var ended, var queueEpoch) ->
+                    machine.resetDone(session, number, replaced, ended, queueEpoch);
                 case Fact.RecoverEvent(var producer, var event, var stateful, var reply) ->
                     machine.recoverEvent(producer, event, stateful, reply);
-                case Fact.StateChanged(var producer, var enabled, var epoch, var at) -> {
+                case Fact.StateChanged(var producer, var enabled, var enableEpoch, var at) -> {
                     try {
                         if (enabled) {
-                            machine.producerEnabled(producer, epoch, at);
+                            machine.producerEnabled(producer, enableEpoch, at);
                         } else {
-                            machine.producerDisabled(producer, epoch, at);
+                            machine.producerDisabled(producer, enableEpoch, at);
                         }
                     } finally {
                         // alives that came after this change, whose slot's fact came before it and found it unheard;
@@ -953,15 +1165,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 case Fact.Tick() -> machine.tick();
                 case Fact.Closing() -> machine.closing();
             }
+            if (essential) {
+                machine.quietLanesAtClose();
+            }
         } catch (Throwable e) {
             failed = true;
-            counters.factsFailed.incrementAndGet();
-            long count = factFailures.count();
-            if (Throttle.due(count)) {
-                LOG.error("The recovery actor failed on {}; it goes on with the next, {} so far", fact, count, e);
-            } else {
-                LOG.debug("The recovery actor failed on {}; it goes on with the next", fact, e);
-            }
+            failed(fact, e);
         } finally {
             // whatever the fact moved, even one that failed part way, the client reads it from the
             // producer at once
@@ -992,7 +1201,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 return false;
             }
             AliveSlot.Seen first = slot.first();
-            if (!closing && first != null && producers.arrivedAfterUnheardChange(producer, first.epoch(), heard)) {
+            if (!closing
+                    && first != null
+                    && producers.arrivedAfterUnheardChange(producer, first.enableEpoch(), heard)) {
                 slot.waits();
                 return false;
             }
@@ -1010,7 +1221,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         handOver(producer, slot -> {
             AliveSlot.Seen first = slot.first();
             return slot.waiting()
-                    && (first == null || !producers.arrivedAfterUnheardChange(producer, first.epoch(), heard));
+                    && (first == null || !producers.arrivedAfterUnheardChange(producer, first.enableEpoch(), heard));
         });
     }
 
@@ -1042,26 +1253,47 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         }
         AliveSlot.Seen first = slot.first();
         if (first != null) {
-            machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received(), first.epoch());
+            machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received(), first.enableEpoch());
         }
         AliveSlot.Seen lowest = slot.lowest();
         if (lowest != null && !lowest.equals(first)) {
-            machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received(), lowest.epoch());
+            machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received(), lowest.enableEpoch());
         }
         AliveSlot.Seen held = slot.heldUnsubscribed();
         if (held != null) {
             // from before the change, so before the alives that came after it
             machine.alive(
-                    producer, held.generatedAt(), held.markAt(), held.received(), held.subscribed(), held.epoch());
+                    producer,
+                    held.generatedAt(),
+                    held.markAt(),
+                    held.received(),
+                    held.subscribed(),
+                    held.enableEpoch());
         }
         for (AliveSlot.Seen alive : slot.inOrder()) {
             machine.alive(
-                    producer, alive.generatedAt(), alive.markAt(), alive.received(), alive.subscribed(), alive.epoch());
+                    producer,
+                    alive.generatedAt(),
+                    alive.markAt(),
+                    alive.received(),
+                    alive.subscribed(),
+                    alive.enableEpoch());
+        }
+    }
+
+    /** A fact, or a step of the close, the machine failed on: counted, and logged in a thousand. */
+    private void failed(Object what, Throwable e) {
+        counters.factsFailed.incrementAndGet();
+        long count = factFailures.count();
+        if (Throttle.due(count)) {
+            LOG.error("The recovery actor failed on {}; it goes on with the next, {} so far", what, count, e);
+        } else {
+            LOG.debug("The recovery actor failed on {}; it goes on with the next", what, e);
         }
     }
 
     /** The points {@code fact} moved published; a failure fails the fact, counted once. */
-    private void publishResumePoints(Fact fact, boolean counted) {
+    private void publishResumePoints(Object fact, boolean counted) {
         try {
             machine.publishResumePoints();
         } catch (Throwable e) {
@@ -1198,7 +1430,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 workers.execute(() -> {
                     // the transport moves the epoch as it takes the old channel's deliveries out:
                     // the old queue is gone exactly when it moved, whatever came of the new one
-                    long before = transport == null ? 0 : transport.epoch();
+                    long before = epochOf(transport);
                     int dropped = transport == null ? 0 : transport.queue().size();
                     try {
                         if (transport != null) {
@@ -1213,13 +1445,20 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                             counters.resetDropped.addAndGet(dropped);
                             awaitOpen(session, transport);
                         }
-                        postEssential(new Fact.ResetDone(session, number, replaced));
+                        // the queue it reads now, once open: the reconnect's, should one have come meanwhile
+                        postEssential(new Fact.ResetDone(session, number, replaced, before, epochOf(transport)));
                     }
                 });
             } catch (RuntimeException | Error e) {
                 LOG.warn("The safety net could not reset session {}: the workers turned it away", session, e);
-                postEssential(new Fact.ResetDone(session, number, false));
+                long now = epochOf(transport);
+                postEssential(new Fact.ResetDone(session, number, false, now, now));
             }
+        }
+
+        /** The epoch of the queue the session reads, 0 for a session the actor has no transport of. */
+        private static long epochOf(@Nullable SessionTransport transport) {
+            return transport == null ? 0 : transport.epoch();
         }
 
         /**
@@ -1285,7 +1524,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * which bounds what a flood holds, shows nowhere else.
      */
     static final class AliveSlot {
-        record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
+        record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long enableEpoch) {
             /** The producer's clock as this alive shows it at its receipt, as the machine places a point. */
             long point() {
                 return Math.min(markAt, received.wall());
@@ -1555,14 +1794,32 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         /** A producer's alive slot of id {@code slot} has something in it. */
         record Alives(long producerId, long slot) implements Fact {}
 
-        record Processed(int session, long producerId, long generatedAt, long markAt, Stamp taken, long requestId)
+        /**
+         * {@code queueEpoch} is the epoch of the queue each session fact came from, its delivery's; {@code done} when
+         * the message's handling ended, on the monotonic clock.
+         */
+        record Processed(
+                int session,
+                long producerId,
+                long generatedAt,
+                long markAt,
+                Stamp taken,
+                long queueEpoch,
+                long requestId,
+                long done)
                 implements Fact {}
 
         record SessionAlive(
-                int session, long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed)
+                int session,
+                long producerId,
+                long generatedAt,
+                long markAt,
+                Stamp taken,
+                long queueEpoch,
+                boolean subscribed)
                 implements Fact {}
 
-        record SnapshotComplete(int session, long producerId, long requestId) implements Fact {}
+        record SnapshotComplete(int session, long producerId, long requestId, long queueEpoch) implements Fact {}
 
         /**
          * A session discarded what the request sent.
@@ -1571,25 +1828,31 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
          */
         record RecoveryDiscarded(int session, long producerId, long requestId, boolean eventRecovery) implements Fact {}
 
-        record ChannelLost(int session) implements Fact {}
+        /** {@code queueEpoch} is the epoch of the queue lost. */
+        record ChannelLost(int session, long queueEpoch) implements Fact {}
 
-        record ChannelReopened(int session) implements Fact {}
+        /** {@code queueEpoch} is the epoch of the queue bound. */
+        record ChannelReopened(int session, long queueEpoch) implements Fact {}
 
         record Connection(boolean up) implements Fact {}
 
         record Answered(long requestId, @Nullable Exception failure) implements Fact {}
 
-        /** A reset done; {@code replaced} false when the workers would not take it. */
-        record ResetDone(int session, long number, boolean replaced) implements Fact {}
+        /**
+         * A reset done; {@code replaced} false when the workers would not take it. {@code ended} is the
+         * epoch of the queue the reset closed and {@code queueEpoch} that of the queue read now: the same
+         * when nothing was replaced.
+         */
+        record ResetDone(int session, long number, boolean replaced, long ended, long queueEpoch) implements Fact {}
 
         record RecoverEvent(long producerId, URN eventId, boolean stateful, CompletableFuture<@Nullable Long> reply)
                 implements Fact {}
 
         /**
-         * The client enabled the producer, or disabled it, raising its enable epoch to {@code epoch}, at {@code at} by
-         * the SDK's clock, read on the client's thread as it made the change, however late the actor handles it.
+         * The client enabled the producer, or disabled it, raising its enable epoch to {@code enableEpoch}, at {@code
+         * at} by the SDK's clock, read on the client's thread as it made the change, however late the actor handles it.
          */
-        record StateChanged(long producerId, boolean enabled, long epoch, Stamp at) implements Fact {}
+        record StateChanged(long producerId, boolean enabled, long enableEpoch, Stamp at) implements Fact {}
 
         record Tick() implements Fact {}
 

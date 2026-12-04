@@ -101,6 +101,9 @@ class SessionDispatcherTest {
     private final OddsFeedSession session = new OddsFeedSession() {};
     private FeedClock clock = FeedClock.system();
     private long tag;
+    /** The epoch of the channel the next delivery comes from. */
+    private long epoch;
+
     private Instant lastReceived = Instant.EPOCH;
 
     SessionDispatcherTest() {
@@ -218,6 +221,35 @@ class SessionDispatcherTest {
     }
 
     @Test
+    void everyFactCarriesTheEpochOfTheQueueItsDeliveryCameFrom() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        epoch = 3;
+        handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+        handle(dispatcher, FeedMessages.alive(2, false));
+        // a delivery of the channel that replaced it, and then one the old channel had in flight
+        epoch = 4;
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        handle(dispatcher, FeedMessages.snapshotComplete(2, 712));
+        epoch = 3;
+        handle(dispatcher, FeedMessages.alive(2, true));
+        // a disabled producer's snapshot complete is still a snapshot complete of its queue
+        world.producers.setProducerState(2, false);
+        epoch = 5;
+        handle(dispatcher, FeedMessages.snapshotComplete(2, 713));
+
+        assertThat(facts.facts)
+                .containsExactly(
+                        "processed 2 1777832981632 request=2049987833",
+                        "alive 2 1777832981632 subscribed=false",
+                        "processed 2 1777832981632 request=0",
+                        "snapshotComplete 2 712",
+                        "alive 2 1777832981632 subscribed=true",
+                        "recoveryDiscarded 2 713",
+                        "snapshotComplete 2 713");
+        assertThat(facts.epochs).containsExactly(3L, 3L, 4L, 4L, 3L, 5L);
+    }
+
+    @Test
     void everyFactCarriesBothReadingsOfTheFeedClockFromWhenTheDispatcherTookTheDelivery() {
         var wall = new AtomicLong(5_000);
         var nanos = new AtomicLong(-3_000_000_000L);
@@ -237,6 +269,23 @@ class SessionDispatcherTest {
         handle(dispatcher, FeedMessages.alive(2, true));
 
         assertThat(facts.taken).containsExactly(new Stamp(5_000, 2_001), new Stamp(9_000, 13_001));
+    }
+
+    /** The time a session spends on a replayed message excuses what queued behind it: the end is the callback's. */
+    @Test
+    void aMessageSaysWhenItsHandlingEndedTheClientsCallbackIncluded() {
+        var nanos = new AtomicLong(1_000_000_000L);
+        clock = FeedClock.of(() -> Instant.ofEpochMilli(5_000), nanos::get);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        // the client spends 700 ms in its callback
+        listener.onOdds = message -> nanos.addAndGet(700_000_000L);
+
+        handle(dispatcher, Fixtures.read(ODDS_CHANGE));
+
+        assertThat(facts.done).hasSize(1);
+        assertThat(facts.done.getFirst() - facts.taken.getFirst().mono())
+                .as("from the take to the end of the callback")
+                .isEqualTo(700);
     }
 
     /** The marks are the SDK's: the client's message keeps the stamp the producer gave it. */
@@ -1436,7 +1485,7 @@ class SessionDispatcherTest {
                 body.length,
                 routingKey,
                 ++tag,
-                0,
+                epoch,
                 receivedAt,
                 receivedAt.toEpochMilli(),
                 receivedAt.minusMillis(500));
@@ -1572,28 +1621,37 @@ class SessionDispatcherTest {
         final List<Stamp> taken = new CopyOnWriteArrayList<>();
         /** The stamp each fact's checkpoint is taken from, in the order of the facts. */
         final List<Long> marks = new CopyOnWriteArrayList<>();
+        /** The queue epoch each message, alive and snapshot complete came with, in the order of the facts. */
+        final List<Long> epochs = new CopyOnWriteArrayList<>();
+        /** When each message's handling ended, on the monotonic clock, in the order of the messages. */
+        final List<Long> done = new CopyOnWriteArrayList<>();
         /** Runs as a fact is posted, before it is recorded. */
         volatile Runnable beforePost = () -> {};
 
         @Override
-        public void processed(long producerId, long generatedAt, long markAt, Stamp taken, long requestId) {
+        public void processed(
+                long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId, long done) {
             beforePost.run();
             marks.add(markAt);
+            epochs.add(epoch);
+            this.done.add(done);
             facts.add("processed " + producerId + " " + generatedAt + " request=" + requestId);
             this.taken.add(taken);
         }
 
         @Override
-        public void alive(long producerId, long generatedAt, long markAt, Stamp taken, boolean subscribed) {
+        public void alive(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
             beforePost.run();
             marks.add(markAt);
+            epochs.add(epoch);
             facts.add("alive " + producerId + " " + generatedAt + " subscribed=" + subscribed);
             this.taken.add(taken);
         }
 
         @Override
-        public void snapshotComplete(long producerId, long requestId) {
+        public void snapshotComplete(long producerId, long requestId, long epoch) {
             beforePost.run();
+            epochs.add(epoch);
             facts.add("snapshotComplete " + producerId + " " + requestId);
         }
 
@@ -1604,12 +1662,12 @@ class SessionDispatcherTest {
         }
 
         @Override
-        public void channelLost() {
+        public void channelLost(long epoch) {
             facts.add("channelLost");
         }
 
         @Override
-        public void channelReopened() {
+        public void channelReopened(long epoch) {
             facts.add("channelReopened");
         }
 

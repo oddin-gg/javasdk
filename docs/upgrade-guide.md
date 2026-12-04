@@ -108,7 +108,7 @@ Differences that stop compilation or change a type, from [`odds-feed/src/test/re
 
 ## 5. Check the behaviour
 
-The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system-tests/KNOWN-DIFFERENCES.md) (KD-1 to KD-46; KD-8 and KD-10 were withdrawn), summarized in each release's notes and, one line each, in the table below. The ones most clients meet:
+The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system-tests/KNOWN-DIFFERENCES.md) (KD-1 to KD-47; KD-8 and KD-10 were withdrawn), summarized in each release's notes and, one line each, in the table below. The ones most clients meet:
 
 - **Start with the API down (KD-36).** 0.0.x's start fetched whoami once and failed within seconds when the API was down. 1.0's start fetches whoami and the producer list, and tries again, a second apart, until both answered or the startup deadline passed: three HTTP timeouts, **90 seconds by default**. A first manager call or a readiness check that failed fast now waits up to 90 s, and so does each retry, because a failed start keeps nothing. If you want a quick failure, set `setStartupTimeout(Duration.ofSeconds(10))`; it also rides out only an outage that short. A feed you give up on must be closed: its events thread and watchdog stay until `close()`.
 - **`open()` is one-shot (KD-34).** After a failure, `close()` and build a new `OddsFeed`.
@@ -118,6 +118,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 - **Unparsable messages (KD-9, KD-41).** A callback that throws and an SDK failure after decoding go to `onCallbackFailure`, not `onUnparsableMessage`; bodies over 1 MiB are unparsable.
 - **Fixture changes** are delivered once per feed within an hour, as in 0.0.x; a replay run again within the hour has them dropped.
 - **Recovery** is stricter and visible: the stale-message safety net, backoff, a status per event recovery. Producers can come up later than in 0.0.x (KD-37).
+- **A processing delay is followed by a recovery (KD-47).** A producer a slow session took down with `PROCESSING_QUEUE_DELAY_VIOLATION` stays down after the session is on time again until a recovery of what the broker may have dropped meanwhile completes; 0.0.x asks for none and brings it up at once. Expect the up later than the delay, and keep listeners fast; see the [integration guide](integration-guide.md#a-slow-listener-and-the-processing-delay).
 - **A negative initial snapshot interval (KD-44).** `setInitialSnapshotRecoveryInterval` throws `IllegalArgumentException` for a negative `Duration` and keeps its old value; 0.0.x took it and asked from a time in the future. If you compute the interval, check it is not negative. Zero is as before.
 - **An access token that is not visible ASCII only (KD-45).** `setAccessToken` throws `IllegalArgumentException` unless the token is visible ASCII only, so a trailing newline from a secret file or an environment value is refused when you set it, with a message that does not quote the token; 0.0.x took it and failed at the start with an exception that did. The token is never trimmed for you: trim it where you read it. A configuration built with the public constructor and such a token, or an empty one, now fails the start at once; 0.0.x started with a token that HTTP can carry but that is not visible ASCII, such as one with an inner space, a tab or a character from U+0080 to U+00FF.
 - **A step of the wall clock (KD-43).** A host clock corrected by more than the maximum inactivity, or a virtual machine that resumes, took every producer down in 0.0.x. In 1.0 it takes none down. Do not rely on either.
@@ -170,6 +171,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 | 44 | A negative initial snapshot interval is refused. | Do not pass one. |
 | 45 | A token that is not visible ASCII (a trailing newline, a space, a control or non-ASCII character) is refused by `setAccessToken`. | Trim what you read from a file or the environment. |
 | 46 | A producer enabled again with `setProducerState` is down with `ENABLED_AGAIN` until a recovery of what it sent while disabled completes, however short the disable. | Expect a down and an up at each enable. |
+| 47 | A producer taken down for a processing delay stays down after the session is on time again until a recovery of what the broker may have dropped meanwhile completes (0.0.x asks for none), and `getTimestampForRecovery()` goes back while a session is late. | Keep listeners fast; expect the up later than the delay. |
 
 Then use the new things: node ids and the other [onboarding checklist](integration-guide.md#onboarding-checklist) items, `getHealth()` (it has a part for the API, which reads `STALLED` when the API refuses the access token), `onHealthEvent`, the eager preload, `Tournament.getIconPath()`, `Tournament.getCompetitorIds()` and `Sport.getTournamentIds()`, and the [examples](../examples/odds-feed-1.0).
 
