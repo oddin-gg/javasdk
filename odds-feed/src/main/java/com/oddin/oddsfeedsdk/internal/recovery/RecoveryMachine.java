@@ -180,6 +180,9 @@ final class RecoveryMachine {
     /** No resume point: no session receives the producer, or none was published yet. */
     private static final long NO_POINT = -1;
 
+    /** No disabled start: the lane's producer is not disabled, as far as the machine was told. */
+    private static final long NOT_DISABLED = Long.MAX_VALUE;
+
     /**
      * How far past the SDK's clock a stamp may lie and still count as a sample of the producer's clock, or pass the
      * mark of a completed recovery: a day. Beyond, it is a bad value, not a clock: as a sample it would lengthen
@@ -272,9 +275,10 @@ final class RecoveryMachine {
         this.statuses = statuses;
         this.ids = new RequestIds(random);
         for (Producer producer : producers.getAvailableProducers().values()) {
-            tracks.put(
-                    producer.getId(),
-                    new Track(producer, settings.aliveInterval().toMillis()));
+            var track = new Track(producer, settings.aliveInterval().toMillis());
+            // the changes made before are in it; the actor posts each one made from now on
+            track.stateEpoch = producers.enableEpoch(producer.getId());
+            tracks.put(producer.getId(), track);
         }
     }
 
@@ -360,12 +364,18 @@ final class RecoveryMachine {
      * client set, or from nothing - a full snapshot. Each producer asks at its first alive, as in
      * 0.0.x, once the transport has reported its first {@link #connectionUp}.
      *
+     * <p>What a producer the client has disabled by then sends from now on is dropped until the enable,
+     * and before its first alive its clock is not known: that alive caps the sessions' starts at the
+     * start as well, as at a {@link #producerDisabled disable} before its first alive. A producer the
+     * client disabled and enabled since, whose facts come after this, counts as disabled here: {@code at}
+     * is earlier than that disable, which keeps it.
+     *
      * <p>A gap a session's lane got before - the connection down or its channel lost, told before
      * the start - is replaced, not joined: nothing was received before the start, so there is
      * nothing more to miss than the seed says, and joining it at the checkpoint 0 it started from
      * would ask for a full snapshot.
      */
-    void start() {
+    void start(Stamp at) {
         if (started) {
             return;
         }
@@ -381,6 +391,21 @@ final class RecoveryMachine {
                 lane.checkpoint = gap.from;
             }
         }
+        for (Track track : tracks.values()) {
+            track.coldStart = gapStart(0);
+            if (track.lastAliveAt == 0 && !producers.enabledIn(track.id, track.stateEpoch)) {
+                // disabled before the start, as far as the machine was told, or since, with the fact to come: what
+                // it sends from the start is dropped until the enable, and its first alive, which comes after,
+                // places the start on its clock. The start as the feed made it, before its transport opened, not
+                // as the actor handles it: the actor may be far behind, and the sessions dropping meanwhile
+                track.disabledClock = at;
+            }
+        }
+    }
+
+    /** The feed is open now: see {@link #start(Stamp)}. */
+    void start() {
+        start(clock.stamp());
     }
 
     /**
@@ -837,15 +862,22 @@ final class RecoveryMachine {
      *     clock and published, the monotonic one measures the alive interval and orders it against
      *     the recovery's acceptance
      * @param epoch the producer's enable epoch when the alive was delivered, {@link
-     *     Producers#enableEpochAt}: an alive that came while the client had the producer disabled, and is
-     *     handled once it is enabled again, is no alive read since the enabling
+     *     Producers#enableEpochAt}: an alive that came while the client had the producer disabled is ignored, as
+     *     the dispatchers drop its messages, also when it is handled once the producer is enabled again; and one
+     *     that came before the client disabled it is no alive read since the enabling
      *
      * <p>Its offset for the stateful recovery window's start is told with {@link #offsetSeen} before, with those of
      * the alives the actor joined with it.
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
         Track track = known(producerId);
-        if (track == null || !enabled(track)) {
+        if (track == null) {
+            return;
+        }
+        if (!enabled(track) || !producers.enabledIn(producerId, epoch)) {
+            if (!subscribed && generatedAt > 0 && producers.wasEnabledAt(producerId, epoch)) {
+                unsubscribedBeforeAChange(track, Math.min(markAt, received.wall()));
+            }
             return;
         }
         if (generatedAt <= 0) {
@@ -889,6 +921,14 @@ final class RecoveryMachine {
             long at = Math.min(point, pointAt(track, firstClock));
             track.firstPoint = Math.min(track.firstPoint, at);
             capSeeds(track, at);
+            Stamp disabledClock = track.disabledClock;
+            if (disabledClock != null) {
+                // disabled before this alive told the producer's clock: what it dropped came after the disable, which
+                // a start ahead of that clock, kept as the disabled start, must not pass
+                track.disabledClock = null;
+                track.revisableDisable = disabledClock;
+                capSeeds(track, pointAt(track, disabledClock));
+            }
         } else if (!track.everRecovered && track.active == null) {
             // no recovery completed nor in flight: an alive that places the producer's clock at the first alive's
             // receipt earlier than it was placed - the first stamped ahead, say - takes the sessions' starts back
@@ -898,7 +938,15 @@ final class RecoveryMachine {
             if (at < track.firstPoint) {
                 track.firstPoint = at;
                 capSeeds(track, at);
+                Stamp disabled = track.revisableDisable;
+                if (disabled != null) {
+                    // the disable on the corrected clock, which lies before the first alive's receipt
+                    capSeeds(track, pointAt(track, disabled));
+                }
             }
+        } else {
+            // a later alive can no longer correct the clock: the disable stays where it was placed
+            track.revisableDisable = null;
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, received.wall()));
         if (track.inactive) {
@@ -923,12 +971,28 @@ final class RecoveryMachine {
     }
 
     /**
+     * An unsubscribed alive that came while the producer was enabled and is handled after the client disabled it, or
+     * disabled and enabled it again: it is no alive of the producer as it is now, so it sets no status, brings
+     * nothing up and gives no recovery up, but the producer had stopped sending after the last subscribed alive, and a
+     * session may have taken a message after that, so the checkpoint at the disable lies past it. The producer's gap
+     * opens from there, as the alive would have opened it handled in its place, and is joined by what the enable
+     * opens; a recovery in flight does not cover it, and one more follows.
+     *
+     * @param point the producer's clock as the alive shows it, where a gap starts when no subscribed alive came before
+     */
+    private void unsubscribedBeforeAChange(Track track, long point) {
+        openProducerGap(track, point);
+        maybeRequest(track, mono());
+    }
+
+    /**
      * An alive received now and handed over alone: its offset is kept, and its epoch is the producer's now, taken
      * before its state is read.
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
+        long epoch = producers.enableEpoch(producerId);
         offsetSeen(producerId, generatedAt, received);
-        alive(producerId, generatedAt, markAt, received, subscribed, producers.enableEpoch(producerId));
+        alive(producerId, generatedAt, markAt, received, subscribed, epoch);
     }
 
     /**
@@ -937,9 +1001,10 @@ final class RecoveryMachine {
      * {@link #alive}, which gets only the few it needs: one on time joined with a later one stamped ahead holds the
      * window's start at the producer's clock before a recovery can be asked for, as it would have alone. One without a
      * positive stamp is ignored, as {@link #alive} ignores it; one of a producer the list does not have is counted
-     * there. One of a disabled producer is kept, which {@link #alive} ignores: the offsets are of the producer's
-     * clock, which runs while the client has it disabled, and one alive stamped ahead after the enabling, alone, would
-     * move the window's start past the producer's clock.
+     * there. One of a disabled producer is kept, which {@link #alive} ignores, also one that came in an enable epoch
+     * the producer was disabled in: the offsets are of the producer's clock, which runs while the client has it
+     * disabled, and one alive stamped ahead after the enabling, alone, would move the window's start past the
+     * producer's clock.
      */
     void offsetSeen(long producerId, long generatedAt, Stamp received) {
         Track track = tracks.get(producerId);
@@ -960,13 +1025,22 @@ final class RecoveryMachine {
      * one shows it at its own receipt, as {@link #alive} would have capped them had it been handled on its
      * own, not at the receipt of the later one it does hand over. Only lowered, so the earliest wins. The
      * earliest receipt told is the first alive's, which a later alive places again until the producer has a
-     * recovery in flight or completed. One {@link #alive} would ignore is ignored here too; after the first alive it changes nothing.
+     * recovery in flight or completed. One {@link #alive} would ignore is ignored here too, also for the enable epoch
+     * it came in; after the first alive it changes nothing. Unlike its offset ({@link #offsetSeen}), an alive of the
+     * disabled time caps nothing: a disable before the first alive is placed by the SDK's clock until an alive that
+     * counts places it on the producer's ({@link #publishedPoint}), and a start capped meanwhile at the clock of an
+     * alive that came after the disable would let the published point pass what the sessions dropped since.
      *
      * @param markAt as for {@link #alive}
+     * @param epoch as for {@link #alive}
      */
-    void clockSeen(long producerId, long generatedAt, long markAt, Stamp received) {
+    void clockSeen(long producerId, long generatedAt, long markAt, Stamp received, long epoch) {
         Track track = known(producerId);
-        if (track == null || !enabled(track) || generatedAt <= 0 || track.lastAliveAt != 0) {
+        if (track == null
+                || !enabled(track)
+                || !producers.enabledIn(producerId, epoch)
+                || generatedAt <= 0
+                || track.lastAliveAt != 0) {
             return;
         }
         long point = Math.min(markAt, received.wall());
@@ -1511,6 +1585,133 @@ final class RecoveryMachine {
         }
     }
 
+    // ---- the client's producer manager
+
+    /**
+     * The client disabled the producer: from now on the sessions' dispatchers drop its messages, a live one with no
+     * word to the machine. Each session that receives it remembers where it had got to, its disabled start: where
+     * its queue's loss would start now ({@link #lostFrom}), or where its open gap starts if that is earlier. The
+     * disabled start holds the resume point back and keeps the producer from coming up, and once the producer is
+     * {@link #producerEnabled enabled again} it is a gap. A second disable before an enable changes nothing: the
+     * first start is kept. Before the start nothing is remembered: every session starts from the seed then, which
+     * the disabled time comes after. Before the producer's first alive its clock is not known, and a start ahead of
+     * it, which the first alive caps, is no start for the disabled time: the first alive caps the starts at the
+     * disable as well. A first alive received after the disable, handled before its fact, capped the starts at its
+     * own receipt: the disable is placed on the producer's clock it showed, and the disabled starts are capped there.
+     * A disabled start that reaches back to where recoveries' messages began, which the session may still hold and
+     * now drops, is asked again from no later than the earliest of their starts still inside the window ({@link
+     * #lostAsked}), as a lost queue's.
+     *
+     * @param epoch the producer's {@link Producers#enableEpoch} this change raised it to
+     * @param at when the client made the change, by the SDK's clock: the actor may handle it much later
+     */
+    void producerDisabled(long producerId, long epoch, Stamp at) {
+        Track track = known(producerId);
+        if (track == null) {
+            return;
+        }
+        // first, so the machine counts the change as heard whatever follows
+        track.stateEpoch = Math.max(track.stateEpoch, epoch);
+        if (!started || track.disabled) {
+            return;
+        }
+        track.disabled = true;
+        long cap = Long.MAX_VALUE;
+        if (track.lastAliveAt == 0) {
+            if (track.disabledClock == null) {
+                track.disabledClock = at;
+            }
+        } else if (track.firstClock != null && track.firstClock.mono() > at.mono()) {
+            cap = pointAt(track, at);
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null) {
+                long from = lostFrom(track, session, lane);
+                from = lane.gap == null ? from : Math.min(from, lane.gap.from);
+                lane.disabledFrom = Math.min(from, cap);
+                lane.disabledAsked = lostAsked(track, session, lane);
+            }
+        }
+    }
+
+    /**
+     * The client enabled the producer again: whatever it sent while it was disabled was dropped, also when the
+     * period was too short for a message or a tick, so every session that remembered a disabled start has a gap
+     * from there, joined with the one it has. The producer is down for them, and a recovery from the earliest is
+     * asked for through the usual path, with its limits, backoff and the window's clamp; it is up once a recovery
+     * that covers them completes. Down with {@link StatusCause#ENABLED_AGAIN}, unless a gap of a stronger cause is
+     * open, which keeps its own: a safety net reset's, as {@link #downWhileResetting} puts it, or the producer's
+     * own gap, which keeps the cause the producer is down for. A lost queue's gap and a discarded recovery's are
+     * no stronger: what the sessions dropped is what is recovered now. A recovery in flight was asked for before the disable, so it covers none of them.
+     * The inactivity counts from now, at every enable, also of a producer disabled before the start: its alives
+     * were dropped meanwhile, and a producer disabled longer than the maximum inactivity is not silent for that. An
+     * enable with no disable remembered before it changes nothing more, but what waited for the machine to hear of
+     * it may go now.
+     *
+     * @param epoch the producer's {@link Producers#enableEpoch} this change raised it to
+     * @param at when the client made the change, by the SDK's clock: the silence counts from there, not from when the
+     *     actor handles it
+     */
+    void producerEnabled(long producerId, long epoch, Stamp at) {
+        Track track = known(producerId);
+        if (track == null) {
+            return;
+        }
+        // first, so the machine counts the change as heard whatever follows
+        track.stateEpoch = Math.max(track.stateEpoch, epoch);
+        boolean wasDisabled = track.disabled;
+        if (wasDisabled) {
+            // before the clock is read, which can fail: the gaps are the enable's whatever follows, and the next
+            // alive asks for them
+            track.disabled = false;
+            for (SessionState session : sessions.values()) {
+                Lane lane = session.lanes.get(track.id);
+                if (lane != null && lane.disabledFrom != NOT_DISABLED) {
+                    Gap gap = openGap(lane.gap, lane.disabledFrom, false);
+                    gap.asked = gap.asked.with(lane.disabledAsked);
+                    lane.gap = gap;
+                    lane.disabledFrom = NOT_DISABLED;
+                    lane.disabledAsked = Starts.NONE;
+                }
+            }
+        }
+        long mono = mono();
+        track.enabledAt = Math.min(at.mono(), mono);
+        if (!wasDisabled) {
+            maybeRequest(track, mono);
+            return;
+        }
+        if (hasAfterResetGap(track)) {
+            markDown(track, StatusCause.SAFETY_NET_RESET);
+        } else if (track.gap != null && track.down) {
+            // an unsubscribed alive or a silence opened it, before the disable, and the producer is down for it
+            LOG.debug("Producer {} enabled again with its own gap open: it stays down for {}", track.id, track.cause);
+        } else if (hasDownGaps(track)) {
+            markDown(track, StatusCause.ENABLED_AGAIN);
+        }
+        maybeRequest(track, mono);
+    }
+
+    /**
+     * The producer's enable epoch as of the last change of its state the machine has handled, or as it found it
+     * when it was built; 0 for a producer the list does not have.
+     */
+    long stateEpoch(long producerId) {
+        Track track = tracks.get(producerId);
+        return track == null ? 0 : track.stateEpoch;
+    }
+
+    /** The client disabled the producer just now: the change of the epoch the producer has now. */
+    void producerDisabled(long producerId) {
+        producerDisabled(producerId, producers.enableEpoch(producerId), clock.stamp());
+    }
+
+    /** The client enabled the producer just now: the change of the epoch the producer has now. */
+    void producerEnabled(long producerId) {
+        producerEnabled(producerId, producers.enableEpoch(producerId), clock.stamp());
+    }
+
     // ---- the REST workers and the client
 
     /** A request's outcome: accepted when {@code failure} is null. */
@@ -1672,7 +1873,8 @@ final class RecoveryMachine {
             stopLaggingIfCaughtUp(session, mono);
         }
         for (Track track : tracks.values()) {
-            if (!enabled(track)) {
+            // disabled, or changed by the client with the machine not told so yet, which it is next
+            if (!enabledAsHeard(track)) {
                 forgetStaleWindows(track);
                 continue;
             }
@@ -1707,7 +1909,8 @@ final class RecoveryMachine {
                 }
             }
             if (started) {
-                long last = track.lastAliveAt != 0 ? track.lastAliveAt : startedAt;
+                // the alives the machine ignored while the client had the producer disabled say nothing against it
+                long last = Math.max(track.lastAliveAt != 0 ? track.lastAliveAt : startedAt, track.enabledAt);
                 if (!track.inactive && mono - last > settings.maxInactivity().toMillis()) {
                     track.inactive = true;
                     openProducerGap(track, track.lastAliveMark);
@@ -1836,9 +2039,10 @@ final class RecoveryMachine {
     }
 
     /**
-     * Whether a recovery may go out now: none in flight, a session to receive it, the connection up,
-     * every channel that receives it bound, an alive that says the producer is there - after the one
-     * that gave the last recovery up - and its backoff and its cap's cool-down over.
+     * Whether a recovery may go out now: none in flight, the producer {@link #enabledAsHeard enabled as heard}, a
+     * session to receive it, the connection up, every channel that receives it bound, an alive that says the
+     * producer is there - after the one that gave the last recovery up - and its backoff and its cap's cool-down
+     * over.
      */
     private boolean canRequest(Track track, long mono) {
         return track.active == null && askable(track, mono);
@@ -1851,7 +2055,7 @@ final class RecoveryMachine {
     private boolean askable(Track track, long mono) {
         return started
                 && connected
-                && enabled(track)
+                && enabledAsHeard(track)
                 && receivers(track) > 0
                 && aliveRecent(track, mono)
                 && !track.awaitsAlive
@@ -2618,16 +2822,49 @@ final class RecoveryMachine {
      * only in its queue - or, earlier, of where a completed recovery began that such a session may
      * still hold unprocessed, as {@link #heldFrom} says. A recovery in flight needs nothing of its
      * own: the gaps it covers are open until it completes. Unclamped, so a client that resumes from
-     * it misses nothing; {@link #NO_POINT} when no session receives the producer.
+     * it misses nothing; {@link #NO_POINT} when no session receives the producer. A producer disabled
+     * before its first alive holds it at the disable as well: a start ahead of its clock, which the
+     * sessions keep until that alive caps it, would let the point pass what they dropped meanwhile. The
+     * disable is placed by the SDK's clock then, which that alive places on the producer's; what is
+     * published meanwhile is a full snapshot, {@link #publishedPoint}.
      */
     private long resumePoint(Track track) {
+        long point = heldPoint(track);
+        Stamp disabledClock = track.disabledClock;
+        return point == NO_POINT || disabledClock == null ? point : Math.min(point, pointAt(track, disabledClock));
+    }
+
+    /**
+     * The resume point as the client may keep it: {@link #resumePoint}, but a full snapshot, 0, while a disable
+     * before the producer's first alive is not placed on its clock. That disable is placed by the SDK's clock, as the
+     * producer's is not known yet; in memory the first alive places it on the producer's clock, but a point the client
+     * keeps outlives the feed. A producer whose clock runs behind the SDK's stamps what it sends after the disable
+     * before the SDK's time of it, by however far behind it runs, which the SDK cannot know. So no point by the SDK's
+     * clock is safe to resume from, whatever it is taken back by, and no other point either: a start the client set,
+     * or a session's message, is by the producer's clock, which the SDK cannot compare with the disable's until that
+     * alive. A start a few seconds before the SDK's time of the disable still lies after what a producer a minute
+     * behind sent once disabled.
+     *
+     * <p>With an initial snapshot interval, 0 is not a full snapshot to a restart but a cold start, which asks the
+     * interval back from its own now: a restart some time after the disable would skip what was sent in the first
+     * part of the interval. So the point is the start a cold start asks from at the feed's start, that interval
+     * counted back from it ({@link Track#coldStart}), or the point itself where that is earlier; the lag of the
+     * producer's clock that this can cover is the interval and the time from the start to the disable.
+     */
+    private long publishedPoint(Track track) {
+        long point = heldPoint(track);
+        return point == NO_POINT || track.disabledClock == null ? point : Math.min(point, track.coldStart);
+    }
+
+    /** {@link #resumePoint} of the sessions and the producer's gap alone. */
+    private long heldPoint(Track track) {
         long point = track.gap == null ? Long.MAX_VALUE : track.gap.from;
         boolean any = false;
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
                 any = true;
-                long held = heldFrom(lane);
+                long held = Math.min(heldFrom(lane), lane.disabledFrom);
                 point = Math.min(point, lane.gap == null ? held : Math.min(lane.gap.from, held));
             }
         }
@@ -2647,7 +2884,7 @@ final class RecoveryMachine {
             return;
         }
         for (Track track : tracks.values()) {
-            long point = resumePoint(track);
+            long point = publishedPoint(track);
             Gap gap = track.gap;
             if (point == NO_POINT && closing && gap != null) {
                 // every session closed at shutdown, before what the producer's gap says they
@@ -2722,7 +2959,10 @@ final class RecoveryMachine {
         return false;
     }
 
-    /** Gaps that keep the producer down: all but those of a reset the safety net has not made yet. */
+    /**
+     * Gaps that keep the producer down: all but those of a reset the safety net has not made yet, and the disabled
+     * starts, which are gaps once the producer is enabled again.
+     */
     private boolean hasDownGaps(Track track) {
         if (track.gap != null) {
             return true;
@@ -2730,7 +2970,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             Gap gap = lane == null ? null : lane.gap;
-            if (gap != null && !gap.pendingReset) {
+            if ((gap != null && !gap.pendingReset) || (lane != null && lane.disabledFrom != NOT_DISABLED)) {
                 return true;
             }
         }
@@ -2986,7 +3226,8 @@ final class RecoveryMachine {
 
     /**
      * Every recovery the reset waited for is accepted. The state is looked at again, as it is now:
-     * the session's channel is replaced only if each enabled producer of the session still has, as
+     * the session's channel is replaced only if each enabled producer of the session has no change of
+     * its state the machine has not handled ({@link #enabledAsHeard}), still has, as
      * its recovery in flight, the one the net asked for, and the API has accepted it - or it ended
      * with its acceptance, with no session to wait for; each can still be asked for after the reset
      * - an alive is recent and none is awaited, no retry or cool-down holds it back, every session
@@ -3012,6 +3253,20 @@ final class RecoveryMachine {
                     return;
                 }
                 continue;
+            }
+            if (!enabledAsHeard(other)) {
+                // a disable and an enable not handled yet: the enable opens the gap of the disabled time, which the
+                // recovery the net asked for does not cover, and the ordinary recovery of it goes first
+                resetNotMadeAtAcceptance(
+                        session,
+                        producerId,
+                        mono,
+                        true,
+                        "producer state changed",
+                        "producer " + producerId
+                                + " was disabled or enabled since the net asked for its recoveries, and what it sent"
+                                + " while disabled is recovered first");
+                return;
             }
             Long requestId = pending.asked.get(producerId);
             if (requestId == null) {
@@ -3207,7 +3462,9 @@ final class RecoveryMachine {
     /**
      * Whether a session processes the producer late: its last sample older than the maximum
      * inactivity, or nothing taken for that long while alives say the producer sends. A session
-     * that has taken nothing yet counts as on time. Late takes an up producer down, without a
+     * that has taken nothing yet counts as on time, and the silence counts from the producer's last
+     * enable when that is later: the session dropped what it sent while the client had it disabled,
+     * which is recovered as such, and is no more silent for that. Late takes an up producer down, without a
      * recovery, as in 0.0.x; on time again brings it back.
      */
     private void checkDelay(Track track, long mono) {
@@ -3217,7 +3474,9 @@ final class RecoveryMachine {
             Lane lane = session.lanes.get(track.id);
             if (lane != null
                     && ((lane.age != UNKNOWN_AGE && lane.age > max && offsetFresh(track, mono))
-                            || (lane.lastAt != 0 && mono - lane.lastAt > max && aliveRecent(track, mono)))) {
+                            || (lane.lastAt != 0
+                                    && mono - Math.max(lane.lastAt, track.enabledAt) > max
+                                    && aliveRecent(track, mono)))) {
                 delayed = true;
             }
         }
@@ -3294,7 +3553,7 @@ final class RecoveryMachine {
      * another cause, and to 0.0.x's callback only when it was up or down for another public reason.
      */
     private void markDown(Track track, StatusCause cause) {
-        if (!enabled(track) || (track.down && track.cause == cause)) {
+        if (!enabledAsHeard(track) || (track.down && track.cause == cause)) {
             return;
         }
         Active active = track.active;
@@ -3315,7 +3574,7 @@ final class RecoveryMachine {
      * for its first recovery, which the client hears of once per producer, as in 0.0.x.
      */
     private void markUp(Track track, StatusCause given) {
-        if (!enabled(track) || !track.down) {
+        if (!enabledAsHeard(track) || !track.down) {
             return;
         }
         StatusCause cause = track.reportedUp ? given : StatusCause.FIRST_RECOVERY_COMPLETED;
@@ -3399,6 +3658,21 @@ final class RecoveryMachine {
 
     private boolean enabled(Track track) {
         return enabledView.test(track.id);
+    }
+
+    /**
+     * Whether the producer is enabled and the machine has handled every change of its state the client made: from
+     * a change until the machine has handled its fact, which comes next, the producer counts as disabled, so no
+     * recovery goes out, no status is told and the tick does not judge its silence before an enable has opened the
+     * gaps of the disabled time. That holds also when the client disabled and enabled it again and the machine has
+     * handled neither: the producer reads enabled then, but its epoch is ahead of the one the machine heard. A
+     * recovery asked meanwhile would cover none of the disabled time, and one more would follow it; a producer told
+     * up meanwhile would go down again at the enable. The epoch and the state are read together, in one reading: a
+     * disable and an enable between two separate readings would leave the epoch the machine heard and the state
+     * enabled. The view of the state is read before it, so a change after that view is in the one reading.
+     */
+    private boolean enabledAsHeard(Track track) {
+        return enabled(track) && producers.enabledStillIn(track.id, track.stateEpoch) && !track.disabled;
     }
 
     private int receivers(Track track) {
@@ -3507,6 +3781,20 @@ final class RecoveryMachine {
         return track(producerId).offsets.size();
     }
 
+    /** Where the session's gap of the producer starts, epoch millis, or -1 when it has none or does not receive it. */
+    long gapFrom(int id, long producerId) {
+        SessionState session = sessions.get(id);
+        Lane lane = session == null ? null : session.lanes.get(producerId);
+        return lane == null || lane.gap == null ? -1 : lane.gap.from;
+    }
+
+    /** Whether the session's gap of the producer stands for a recovery it discarded; false for no gap. */
+    boolean gapDropped(int id, long producerId) {
+        SessionState session = sessions.get(id);
+        Lane lane = session == null ? null : session.lanes.get(producerId);
+        return lane != null && lane.gap != null && lane.gap.dropped;
+    }
+
     // ---- the state
 
     /** One producer, as the actor tracks it. */
@@ -3584,10 +3872,46 @@ final class RecoveryMachine {
         /** Whether the tick has seen the producer disabled since it was last enabled. */
         boolean disabledNoticed;
         /**
+         * Whether the machine was told the client disabled the producer, after the start, and not yet that it enabled
+         * it again: its lanes have their disabled starts meanwhile ({@link Lane#disabledFrom}).
+         */
+        boolean disabled;
+        /**
+         * When the client last enabled the producer, of the enables the machine was told of, on the monotonic clock;
+         * 0 for never.
+         */
+        long enabledAt;
+        /**
+         * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last change of its state the machine
+         * was told of, or as the machine found it when it was made: while the producer's is ahead, the client has
+         * changed the state and the machine has not been told yet (see {@link RecoveryMachine#enabledAsHeard}).
+         */
+        long stateEpoch;
+        /**
+         * The SDK's clock when the client made a disable the machine was told of before the producer's first alive,
+         * or at the start for a producer disabled before it, which that alive places on the producer's clock; null
+         * for none.
+         */
+        @Nullable
+        Stamp disabledClock;
+        /**
+         * The start a cold start asks from, taken at the feed's start: the initial snapshot interval counted back
+         * from it, or 0, a full snapshot, with no interval ({@link RecoveryMachine#gapStart}). What is published
+         * before the first alive of a producer disabled before it, for a restart to read.
+         */
+        long coldStart;
+        /**
+         * {@link #disabledClock} as the first alive found it, while a later alive can still correct the clock it was
+         * placed on ({@link RecoveryMachine#alive}): the disable is placed again on each correction. Null for none,
+         * and once a recovery is in flight or has completed, which no alive corrects after.
+         */
+        @Nullable
+        Stamp revisableDisable;
+        /**
          * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read, taken when it was
-         * delivered: an alive read while the producer was disabled is ignored, so it is not one, and one that came
-         * while it was disabled counts in the epoch it came in. The tick brings the producer up only when this is the
-         * epoch it has now, so an alive from before the client disabled it says nothing of it.
+         * delivered: an alive read while the producer was disabled, or that came while it was disabled, is ignored,
+         * so it is not one. The tick brings the producer up only when this is the epoch it has now, so an alive from
+         * before the client disabled it says nothing of it.
          */
         long aliveEpoch;
         /** The request id of its latest recovery, in flight or ended; 0 before the first. */
@@ -3679,6 +4003,16 @@ final class RecoveryMachine {
         @Nullable
         Gap gap;
         /**
+         * Where the session had got to when the client disabled the producer, its disabled start: what the producer
+         * sent from then on until it is enabled again was dropped, and is a gap then. {@link #NOT_DISABLED} for none.
+         */
+        long disabledFrom = NOT_DISABLED;
+        /**
+         * What each recovery asked from whose messages the session may have held at the disable, and dropped since:
+         * see {@link Gap#asked}.
+         */
+        Starts disabledAsked = Starts.NONE;
+        /**
          * What the recoveries that completed without the session's snapshot complete sent, which its queue
          * may still hold: from where the earliest of them began, until the session has taken something the
          * producer sent after all they sent was published, which queues behind it. All of it is published
@@ -3738,9 +4072,10 @@ final class RecoveryMachine {
         /** Whether it stands for a recovery whose messages the session discarded, with the producer disabled. */
         boolean dropped;
         /**
-         * What each recovery whose messages the session discarded or lost asked from: the recovery that asks for them
-         * again asks from no later than the earliest that lies inside the window, as the window's clamp would move it
-         * past the start of what that recovery sent. See {@link #after(Track, long)}.
+         * What each recovery whose messages the session discarded, lost or dropped while the producer was disabled
+         * asked from: the recovery that asks for them again asks from no later than the earliest that lies inside the
+         * window, as the window's clamp would move it past the start of what that recovery sent. See {@link
+         * #after(Track, long)}.
          */
         Starts asked = Starts.NONE;
 

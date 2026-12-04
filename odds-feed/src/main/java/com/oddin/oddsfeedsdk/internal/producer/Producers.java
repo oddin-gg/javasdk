@@ -49,10 +49,16 @@ public final class Producers implements ProducerManager {
      * from it.
      */
     private final AtomicLong stateChanges = new AtomicLong();
-    /** Held by an enabling or a disabling, so the epochs are drawn in the order the changes are written. */
-    private final ReentrantLock stateChange = new ReentrantLock();
+    /**
+     * Held by {@link #setProducerState} from before its change until the listener has heard of it, so the epochs
+     * are drawn in the order the changes are written and the listener hears the changes of a producer in the order
+     * they were made.
+     */
+    private final ReentrantLock stateChangeLock = new ReentrantLock();
     /** A test's hook, run once a change of a producer's state is written, before {@link #stateChanges} is raised. */
     volatile Runnable afterStateWritten = () -> {};
+    /** Who hears of each change of a producer's enabled state: the recovery, once it runs. */
+    private volatile StateListener stateListener = (id, enabled) -> () -> {};
 
     private final InstantSource clock;
     /** Held by a recovery start's check and write, and by {@link #opened}, so none lands after it. */
@@ -82,6 +88,8 @@ public final class Producers implements ProducerManager {
                             scopes(required(producer.getScope(), producer, "scope")),
                             producer.getStatefulRecoveryWindowInMinutes(),
                             producer.isActive(),
+                            0,
+                            0,
                             0,
                             true,
                             0,
@@ -191,10 +199,14 @@ public final class Producers implements ProducerManager {
     }
 
     /**
-     * The producer's state and its new enable epoch are one write: a reader never sees the producer enabled in the
-     * epoch of its disabling, nor the other way round. The count of changes is raised after that write, so a reading
-     * of it taken before the write, or during it, is lower than the new epoch: what arrived then counts in none of the
-     * epochs the change makes ({@link #enableEpochAt}).
+     * Enables or disables the producer. A change is told to the {@link #listen listener} as it is about
+     * to be made, before anyone can read it, and once it is made, in the order the changes were made, also
+     * when two threads change one producer at once; a call that changes nothing tells nothing.
+     *
+     * <p>The producer's state and its new enable epoch, with the one before it, are one write: a reader never sees
+     * the producer enabled in the epoch of its disabling, nor the other way round. The count of changes is raised
+     * after that write, so a reading of it taken before the write, or during it, is lower than the new epoch: what
+     * arrived then counts in none of the epochs the change makes ({@link #enableEpochAt}).
      */
     @Override
     public void setProducerState(long id, boolean enabled) {
@@ -202,17 +214,39 @@ public final class Producers implements ProducerManager {
         if (state == null) {
             return;
         }
-        stateChange.lock();
+        stateChangeLock.lock();
         try {
-            if (state.get().enabled() == enabled) {
-                return;
+            // only this changes the enabled state, under the lock, so the state read here is the one changed
+            if (state.get().enabled() != enabled) {
+                // before the change: what the listener reads now, the clock say, comes before any message a
+                // dispatcher drops for it
+                Runnable made = stateListener.changing(id, enabled);
+                // the changes are made one at a time, so the count is the next and the epoch before is the one it has
+                long epoch = stateChanges.get() + 1;
+                state.updateAndGet(current -> current.withEnabled(enabled, epoch));
+                afterStateWritten.run();
+                stateChanges.set(epoch);
+                made.run();
             }
-            long epoch = stateChanges.get() + 1;
-            state.updateAndGet(current -> current.withEnabled(enabled, epoch));
-            afterStateWritten.run();
-            stateChanges.set(epoch);
         } finally {
-            stateChange.unlock();
+            stateChangeLock.unlock();
+        }
+    }
+
+    /**
+     * Who hears of each change of a producer's enabled state from now on, in place of whoever did: the
+     * recovery actor, which only queues it. It is called on the client's thread that makes the change,
+     * under a lock that orders the changes, so it must neither block nor call back into this: first as the
+     * change is about to be made, when nothing reads it yet, and then, through what that call returned, once it
+     * is made; the {@link #enableEpoch} it reads then is the change's. A change is heard by the listener before
+     * or after this, never by both nor by neither.
+     */
+    public void listen(StateListener listener) {
+        stateChangeLock.lock();
+        try {
+            stateListener = listener;
+        } finally {
+            stateChangeLock.unlock();
         }
     }
 
@@ -238,11 +272,85 @@ public final class Producers implements ProducerManager {
     /**
      * The producer's enable epoch as of an earlier reading of {@link #stateChanges}: the epoch it has now when it
      * has not been enabled or disabled since, else {@code stateChanges} itself, lower than the epoch it has now and
-     * than any it gets later, so what arrived then counts in none of them. A change under way at the reading counts
-     * as after it, as the count is raised only once the change is written: the earlier epoch is the cautious one.
+     * than any it gets later, so what arrived then counts in none of them; {@link #enabledIn} tells whether the
+     * producer was enabled then. A change under way at the reading counts as after it, as the count is raised only
+     * once the change is written: the earlier epoch is the cautious one.
      */
     public long enableEpochAt(long id, long stateChanges) {
         return Math.min(enableEpoch(id), stateChanges);
+    }
+
+    /**
+     * Whether the producer was enabled when {@link #stateChanges} was {@code epoch}, as far as the last three changes
+     * tell: {@link #enabledIn} for the last two, and, with two changes made since, the state it has now, which they
+     * restored. False for an epoch before that, with three or more made since, and for a producer the list does not
+     * have: the cautious answer. A producer enabled then has not necessarily been enabled in the epoch it has now: an
+     * alive that came then tells the producer stopped sending, though a disable and an enable since make it no alive
+     * read since the enabling.
+     */
+    public boolean wasEnabledAt(long id, long epoch) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        if (epoch >= now.enableEpoch()) {
+            return now.enabled();
+        }
+        if (epoch >= now.previousEnableEpoch()) {
+            return !now.enabled();
+        }
+        return epoch >= now.earlierEnableEpoch() && now.enabled();
+    }
+
+    /**
+     * Whether the producer was enabled in {@code epoch}, an enable epoch it had or one {@link #enableEpochAt} gave:
+     * in the epoch it has now or the one before, the state it had then. In an earlier one, with the producer
+     * enabled or disabled twice or more since, false: a disable came after it, so what arrived then tells nothing of
+     * the producer as it is now; a change between the two readings of the actor makes it so too, which is the
+     * cautious answer. False for a producer the list does not have.
+     */
+    public boolean enabledIn(long id, long epoch) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        if (epoch >= now.enableEpoch()) {
+            return now.enabled();
+        }
+        return epoch >= now.previousEnableEpoch() && !now.enabled();
+    }
+
+    /**
+     * Whether the producer is enabled with {@code epoch} its enable epoch still: the state and the epoch from one
+     * reading, so a disable and an enable between two separate readings of them cannot pass for no change. False for
+     * a producer the list does not have.
+     */
+    public boolean enabledStillIn(long id, long epoch) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        return now.enableEpoch() == epoch && now.enabled();
+    }
+
+    /**
+     * Whether something that arrived in {@code epoch}, one {@link #enableEpochAt} gave, came after a change of the
+     * producer later than {@code heard}, the enable epoch of the last change the listener's side has handled: a
+     * change whose epoch lies between the two. Of the changes since {@code heard} the last two are looked at; what
+     * arrived before an older one is in no epoch {@link #enabledIn} counts. False for a producer the list does not
+     * have.
+     */
+    public boolean arrivedAfterUnheardChange(long id, long epoch, long heard) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        return (now.enableEpoch() > heard && now.enableEpoch() <= epoch)
+                || (now.previousEnableEpoch() > heard && now.previousEnableEpoch() <= epoch);
     }
 
     /**
@@ -381,6 +489,17 @@ public final class Producers implements ProducerManager {
         if (state != null) {
             state.updateAndGet(change);
         }
+    }
+
+    /** Hears of a change of a producer's enabled state: see {@link #listen}. */
+    @FunctionalInterface
+    public interface StateListener {
+        /**
+         * The producer is about to be enabled, or disabled: no dispatcher reads the change yet.
+         *
+         * @return what hears of it once it is made, with the producer's enable epoch raised
+         */
+        Runnable changing(long producerId, boolean enabled);
     }
 
     private record Told(boolean down, boolean delayed, ProducerStatusReason reason, long at) {}

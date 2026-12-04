@@ -31,6 +31,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.Nullable;
@@ -797,6 +798,69 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with the client disabling prematch ten seconds after the clamped recovery completed, while session 2
+     * may still hold what the recovery sent, which its dispatcher drops from then on, and enabling it again ten
+     * seconds later. The recovery of the disabled time asks for what session 2 dropped from where the clamped one
+     * asked, still inside the window, not from the window's start and the edge's minute as they are twenty seconds
+     * later, which would skip the first twenty seconds of what the clamped one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableWhileASessionMayHoldARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        tenSeconds(split);
+        split.producers.setProducerState(PRE, false);
+        tenSeconds(split);
+
+        split.producers.setProducerState(PRE, true);
+        tenSeconds(split);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the recovery of the disabled time").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+        assertThat(again.after())
+                .as("inside the window")
+                .isAfter(Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis()));
+    }
+
+    /**
+     * As above, with the client disabling and enabling prematch while the clamped recovery is still in flight, and
+     * its completion on session 1's marker ten seconds after the enable. Session 2, which the recovery does not await,
+     * may hold what it has sent so far, and drops it from the disable on: the recovery of the disabled time, asked
+     * once the clamped one completes, asks from where the clamped one asked, still inside the window, not from the
+     * window's start and the edge's minute as they are then.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableWhileARecoveryClampedToTheWindowIsInFlightAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        tenSeconds(split);
+        split.producers.setProducerState(PRE, false);
+        tenSeconds(split);
+        split.producers.setProducerState(PRE, true);
+        tenSeconds(split);
+        assertThat(split.lastSnapshot(PRE).requestId())
+                .as("nothing asked while the clamped one is in flight")
+                .isEqualTo(clamped.requestId());
+
+        split.complete(clamped, 1);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the recovery of the disabled time").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+        assertThat(again.after())
+                .as("inside the window")
+                .isAfter(Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis()));
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
@@ -883,6 +947,31 @@ class RecoveryWindowStartTest {
                 .as("the window's start and the edge's minute")
                 .isEqualTo(
                         Instant.ofEpochMilli(split.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+    }
+
+    /**
+     * As above, with the client disabling prematch once the older recovery's start is the window's start, and
+     * enabling it again ten seconds later, while session 2 may still hold what both recoveries sent and drops it: the
+     * recovery of the disabled time asks from the newer one's start, the earliest still inside the window, not from
+     * the edge's minute, which would skip forty seconds of what the newer one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableWhileItMayHoldTwoRecoveriesAsksAgainFromTheEarliestStartStillInsideTheWindow() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var recoveries = twoRecoveriesLowPriorityMayHold(split);
+        until(split, requireNonNull(recoveries[0].after()).plus(Duration.ofHours(1)));
+        split.producers.setProducerState(PRE, false);
+        tenSeconds(split);
+
+        split.producers.setProducerState(PRE, true);
+        tenSeconds(split);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the recovery of the disabled time").isNotEqualTo(recoveries[1].requestId());
+        assertThat(again.after())
+                .as("from where the newer recovery asked, still inside the window")
+                .isEqualTo(recoveries[1].after());
     }
 
     /**
@@ -983,53 +1072,13 @@ class RecoveryWindowStartTest {
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void anAliveStampedAheadJoinedWithOneOnTimeMovesTheFirstRecoveryPastNothing() throws InterruptedException {
-        firstRecoveryOfTwoJoinedAlivesStartsAtTheClientsStart(false);
-    }
-
-    /**
-     * As above, with the producer disabled when the alives come, and the client enabling it after the actor has told
-     * the machine the slot's offsets, before it hands the alives over. The offsets are of the producer's clock, kept
-     * while it is disabled: the first recovery starts at the client's start, not an hour past the producer's clock,
-     * where the latest alive's offset alone would put the window's start.
-     */
-    @Test
-    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-    void theOffsetsOfAlivesJoinedWhileTheProducerWasDisabledHoldTheWindowsStartOnceItIsEnabled()
-            throws InterruptedException {
-        firstRecoveryOfTwoJoinedAlivesStartsAtTheClientsStart(true);
-    }
-
-    /**
-     * The two alives joined in one slot, and the first recovery of prematch after them.
-     *
-     * @param disabled whether the producer is disabled until the actor has told the machine the slot's offsets
-     */
-    private static void firstRecoveryOfTwoJoinedAlivesStartsAtTheClientsStart(boolean disabled)
-            throws InterruptedException {
         var clock = new Harness.Clock();
         var feedClock = FeedClock.following(clock);
         var producers = new Producers(Harness.list(60), clock);
         long start = clock.millis() - Duration.ofMinutes(30).toMillis();
         producers.setProducerRecoveryFromTimestamp(PRE, start);
-        if (disabled) {
-            producers.setProducerState(PRE, false);
-        }
         var requests = new LinkedBlockingQueue<Optional<Instant>>();
-        RecoveryRequests api = new RecoveryRequests() {
-            @Override
-            public void postRecovery(
-                    String producer, long requestId, @Nullable Instant after, Cancellation cancellation) {
-                requests.add(Optional.ofNullable(after));
-            }
-
-            @Override
-            public void postEventOddsRecovery(
-                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
-
-            @Override
-            public void postEventStatefulRecovery(
-                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
-        };
+        RecoveryRequests api = recordingStarts(requests);
         var taken = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var holds = new AtomicBoolean(true);
@@ -1052,13 +1101,6 @@ class RecoveryWindowStartTest {
                             actor.alive(producerId, generatedAt, markAt, received, subscribed);
                             joined.countDown();
                         })) {
-            var enabled = new AtomicBoolean(!disabled);
-            // the client's enabling, between the slot's offsets and the rest of its handling
-            actor.afterOffsets = () -> {
-                if (enabled.compareAndSet(false, true)) {
-                    producers.setProducerState(PRE, true);
-                }
-            };
             actor.beforeHandle = fact -> {
                 if (fact instanceof RecoveryActor.Fact.Alives && holds.compareAndSet(true, false)) {
                     taken.countDown();
@@ -1095,8 +1137,86 @@ class RecoveryWindowStartTest {
                     .as("the first recovery's start: the client's, before the producer's clock")
                     .contains(Instant.ofEpochMilli(start));
             assertThat(start).isLessThanOrEqualTo(onTime);
-            assertThat(enabled).as("enabled by then").isTrue();
         }
+    }
+
+    /**
+     * The client's start half an hour back, and prematch disabled: its first alive comes on time while it is
+     * disabled, and tells the producer's clock alone. The client enables it, and the next alive, ten seconds later,
+     * is stamped two hours ahead. The offset of the alive of the disabled producer is kept, as it is of the
+     * producer's clock, which runs while the client has it disabled: the first recovery starts at the client's start,
+     * not an hour past the producer's clock, where the latest alive's offset alone would put the window's start.
+     * Through the real alive dispatcher and actor.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theOffsetOfAnAliveOfADisabledProducerHoldsTheWindowsStartOnceItIsEnabled() throws InterruptedException {
+        var clock = new Harness.Clock();
+        var feedClock = FeedClock.following(clock);
+        var producers = new Producers(Harness.list(60), clock);
+        long start = clock.millis() - Duration.ofMinutes(30).toMillis();
+        producers.setProducerRecoveryFromTimestamp(PRE, start);
+        producers.setProducerState(PRE, false);
+        var requests = new LinkedBlockingQueue<Optional<Instant>>();
+        var handed = new Semaphore(0);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+                var actor = new RecoveryActor(
+                        producers,
+                        Harness.settings(),
+                        recordingStarts(requests),
+                        new RecoveryEvents() {},
+                        workers,
+                        feedClock,
+                        new Random(1),
+                        RecoveryActor.CONTROL_CAPACITY,
+                        RecoveryActor.SAMPLE_CAPACITY);
+                var dispatcher = new AliveDispatcher(
+                        FeedDecoder.lenient(FeedDecoder.DEFAULT_MAX_BYTES),
+                        new ClockOffsets(producers),
+                        (producerId, generatedAt, markAt, received, subscribed) -> {
+                            actor.alive(producerId, generatedAt, markAt, received, subscribed);
+                            handed.release();
+                        })) {
+            actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), new OpenTransport());
+            dispatcher.start();
+            actor.start();
+            actor.up();
+            long onTime = clock.millis();
+            dispatcher.accept(delivery(onTime, feedClock.stamp()));
+            // in the actor's queue before the enable's fact
+            assertThat(handed.tryAcquire(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the alive of the disabled producer handed to the actor")
+                    .isTrue();
+            producers.setProducerState(PRE, true);
+            clock.advance(Duration.ofSeconds(10));
+            dispatcher.accept(delivery(clock.millis() + Duration.ofHours(2).toMillis(), feedClock.stamp()));
+
+            Optional<Instant> after = requests.poll(WAIT_SECONDS, TimeUnit.SECONDS);
+            assertThat(after).as("the first recovery within the wait").isNotNull();
+            assertThat(after)
+                    .as("the first recovery's start: the client's, before the producer's clock")
+                    .contains(Instant.ofEpochMilli(start));
+            assertThat(start).isLessThanOrEqualTo(onTime);
+        }
+    }
+
+    /** The REST side of the recoveries: each recovery's start, none for a full snapshot, into {@code starts}. */
+    private static RecoveryRequests recordingStarts(BlockingQueue<Optional<Instant>> starts) {
+        return new RecoveryRequests() {
+            @Override
+            public void postRecovery(
+                    String producer, long requestId, @Nullable Instant after, Cancellation cancellation) {
+                starts.add(Optional.ofNullable(after));
+            }
+
+            @Override
+            public void postEventOddsRecovery(
+                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
+
+            @Override
+            public void postEventStatefulRecovery(
+                    String producer, URN eventId, long requestId, Cancellation cancellation) {}
+        };
     }
 
     /** A subscribed alive of the prematch producer stamped {@code stamp}, received at {@code received}. */

@@ -4,6 +4,7 @@ import static java.util.Objects.requireNonNull;
 
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
+import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
@@ -161,6 +162,48 @@ final class Harness {
         };
         this.machine = new RecoveryMachine(
                 producers, settings, outbox, recorded, feedClock, counters, recoveryStatuses, new Random(42));
+        // as the actor hands the changes over, but at once: the client's call is the fact
+        producers.listen((id, enabled) -> heard(id, enabled, this::changed));
+    }
+
+    /**
+     * A change of a producer's enabled state, as the actor hands it to the machine: the moment it was made, read
+     * before it is, and, once it is, the epoch it raised.
+     */
+    private Runnable heard(long id, boolean enabled, Consumer<Change> to) {
+        Stamp at = feedClock.stamp();
+        return () -> to.accept(new Change(id, enabled, producers.enableEpoch(id), at));
+    }
+
+    private void changed(Change change) {
+        if (change.enabled()) {
+            machine.producerEnabled(change.id(), change.epoch(), change.at());
+        } else {
+            machine.producerDisabled(change.id(), change.epoch(), change.at());
+        }
+    }
+
+    /** A change of a producer's enabled state the client made, which the machine has not been told of yet. */
+    private record Change(long id, boolean enabled, long epoch, Stamp at) {}
+
+    private final List<Change> held = new ArrayList<>();
+
+    /**
+     * From now on the client's changes of a producer's state wait, as their facts wait in the actor's queue behind
+     * the facts posted before them, until {@link #handOverChanges}: what the machine is told meanwhile it handles
+     * first.
+     */
+    void holdChanges() {
+        producers.listen((id, enabled) -> heard(id, enabled, held::add));
+    }
+
+    /** The changes held tells the machine, in the order they were made, and the next ones at once again. */
+    void handOverChanges() {
+        producers.listen((id, enabled) -> heard(id, enabled, this::changed));
+        for (Change change : held) {
+            changed(change);
+        }
+        held.clear();
     }
 
     /** The design's numbers, with 0.0.x's defaults for what the configuration sets. */

@@ -410,7 +410,7 @@ class RecoveryMachineTest {
         assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
 
         long earlier = taken - Duration.ofSeconds(10).toMillis();
-        feed.machine.clockSeen(PRE, earlier, earlier, feed.feedClock.stamp());
+        feed.machine.clockSeen(PRE, earlier, earlier, feed.feedClock.stamp(), feed.producers.enableEpoch(PRE));
 
         assertThat(feed.machine.checkpoint(1, PRE)).isEqualTo(taken);
     }
@@ -3216,7 +3216,7 @@ class RecoveryMachineTest {
     }
 
     @Test
-    void aProducerThatIsDisabledAtTheDiscardIsDownForItWithItsOwnCauseAtTheFirstTickAfterItIsEnabled() {
+    void aProducerThatIsDisabledAtTheDiscardIsDownForTheEnableAndAskedForAgainOnceItIsEnabled() {
         var split = splitFeed();
         split.bothUp(1);
         Outbox.Call.Snapshot recovered = split.lastSnapshot(LIVE);
@@ -3230,7 +3230,8 @@ class RecoveryMachineTest {
         split.producers.setProducerState(LIVE, true);
         split.advance(Duration.ofSeconds(1));
         assertThat(split.producers.isProducerDown(LIVE)).isTrue();
-        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        // the enable's cause: the discard's gap joins the one from where the sessions had got to at the disable
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         assertThat(split.snapshots(LIVE)).as("and asked for again").hasSize(2);
     }
 
@@ -3441,7 +3442,7 @@ class RecoveryMachineTest {
         assertThat(split.lastSnapshot(LIVE).after())
                 .as("from where the first began")
                 .isEqualTo(first.after());
-        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         Outbox.Call.Snapshot again = split.lastSnapshot(LIVE);
 
         // told again while the retry is in flight, and once it completed
@@ -3651,7 +3652,6 @@ class RecoveryMachineTest {
         split.machine.recoveryDiscarded(2, LIVE, recovered.requestId());
         assertThat(split.snapshots(LIVE)).as("disabled: not asked for").hasSize(1);
 
-        split.producers.setProducerState(LIVE, true);
         var downAtRequest = new ArrayList<Boolean>();
         var causeAtRequest = new ArrayList<StatusCause>();
         split.onRequest = call -> {
@@ -3660,10 +3660,11 @@ class RecoveryMachineTest {
                 causeAtRequest.add(requireNonNull(split.lastStatus(LIVE)).cause());
             }
         };
-        // its alive comes before any tick, and the recovery of the discarded one goes out with it
+        split.producers.setProducerState(LIVE, true);
+        // its alive comes before any tick: the recovery of the discarded one goes out with the enable, or with it
         split.alive(LIVE);
         assertThat(downAtRequest).as("down when its recovery goes out").containsExactly(true);
-        assertThat(causeAtRequest).containsExactly(StatusCause.RECOVERY_DISCARDED);
+        assertThat(causeAtRequest).containsExactly(StatusCause.ENABLED_AGAIN);
     }
 
     @Test
@@ -3680,7 +3681,7 @@ class RecoveryMachineTest {
         split.machine.tick();
 
         assertThat(split.producers.isProducerDown(LIVE)).isTrue();
-        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
         assertThat(split.snapshots(LIVE)).as("held back").hasSize(1);
     }
 
@@ -3976,7 +3977,7 @@ class RecoveryMachineTest {
         assertThat(split.producers.isProducerDown(LIVE))
                 .as("down while the repeat runs")
                 .isTrue();
-        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
     }
 
     @Test
@@ -4677,7 +4678,8 @@ class RecoveryMachineTest {
         split.start();
         split.bothUp(1);
         split.runWithAlives(Duration.ofSeconds(40));
-        // session 1's queue goes while live is disabled: live stays up, and its recovery goes out once enabled
+        // session 1's queue goes while live is disabled: the loss tells nothing, and its recovery goes out once
+        // enabled, with the recovery of what the sessions dropped meanwhile
         split.producers.setProducerState(LIVE, false);
         split.machine.channelLost(1);
         split.machine.channelReopened(1);
@@ -4685,7 +4687,7 @@ class RecoveryMachineTest {
         split.advance(Duration.ofSeconds(1));
         Outbox.Call.Snapshot recovery = split.lastSnapshot(LIVE);
         assertThat(split.machine.inFlightRecovery(LIVE)).isEqualTo(recovery.requestId());
-        assertThat(split.producers.isProducerDown(LIVE)).isFalse();
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
 
         // session 2's queue goes while live is disabled again, and what it discarded of the recovery is told after
         split.producers.setProducerState(LIVE, false);
@@ -4696,7 +4698,7 @@ class RecoveryMachineTest {
         split.advance(Duration.ofSeconds(1));
 
         assertThat(split.producers.isProducerDown(LIVE)).isTrue();
-        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_DISCARDED);
+        assertThat(requireNonNull(split.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.ENABLED_AGAIN);
     }
 
     @Test
@@ -4715,6 +4717,10 @@ class RecoveryMachineTest {
         split.machine.channelLost(2);
         split.machine.channelReopened(2);
         split.machine.recoveryDiscarded(2, LIVE, recovery.requestId());
+        assertThat(Instant.ofEpochMilli(split.machine.gapFrom(2, LIVE))).isAfter(recovery.after());
+        assertThat(split.machine.gapDropped(2, LIVE))
+                .as("the loss's gap begins after the recovery: it stands for no discard of it")
+                .isFalse();
         split.producers.setProducerState(LIVE, true);
         split.advance(Duration.ofSeconds(1));
 

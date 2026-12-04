@@ -15,6 +15,13 @@ public interface ProducerManager {
     @Nullable
     Producer getProducer(long id);
 
+    /**
+     * Enables or disables a producer of the list; an id the list does not have changes nothing. The feed drops a
+     * disabled producer's messages and asks for no recovery of it. Enabled again, the producer is down with {@link
+     * com.oddin.oddsfeedsdk.subscribe.ProducerStatusCause#ENABLED_AGAIN}, or with the cause of a safety-net reset's
+     * gap or its own gap open then, and a recovery of what it sent while it was disabled is asked for, from where
+     * each session had got to at the disable; it is up once that completes.
+     */
     void setProducerState(long id, boolean enabled);
 
     void setProducerRecoveryFromTimestamp(long producerId, long timestamp);

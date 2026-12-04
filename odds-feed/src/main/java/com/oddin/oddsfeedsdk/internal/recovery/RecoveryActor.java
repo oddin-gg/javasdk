@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.random.RandomGenerator;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -45,11 +46,13 @@ import org.slf4j.LoggerFactory;
  * consumer thread posts only a lost channel, without blocking; the dispatchers post the rest.
  *
  * <p>Three queues. The essential facts - sessions opening and closing, the start, the connection,
- * the alives, snapshot completes, lost and reopened channels, the API's answers and finished resets - are never
- * dropped, since losing one would leave the state wrong for good: an unsubscribed alive is the only
- * word of a gap. They keep their order. That queue has no capacity of its own: what fills it is
+ * the alives, snapshot completes, lost and reopened channels, the API's answers and finished resets, and the
+ * client's enabling and disabling of a producer - are never dropped, since losing one would leave the state wrong
+ * for good: an unsubscribed alive is the only word of a gap, and a disable the only word of what the dispatchers
+ * drop until the enable. They keep their order. That queue has no capacity of its own: what fills it is
  * bounded by what the feed does and what the producers send of their own pace, its sessions, its
- * connections, its own requests and resets, an alive per producer every few seconds. The event
+ * connections, its own requests and resets, an alive per producer every few seconds, and by the client's own
+ * calls. The event
  * recovery requests are bounded, and one with no room is dropped, counted, and answered as not
  * accepted. The samples - the messages and alives a session finished, many and each worth little -
  * are bounded the same way. The actor takes the essential facts first, then the requests, then the
@@ -104,6 +107,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     private static final int ENDED_MESSAGE_MAX = 200;
 
     private final RecoveryMachine machine;
+    /** The feed's: what the start and the client's changes are stamped by. */
+    private final FeedClock clock;
+
     private final RecoveryCounters counters;
     /** The event recoveries' statuses: the machine writes them, on the actor's thread. */
     private final EventRecoveryStatuses statuses;
@@ -121,9 +127,15 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     private final Map<Integer, SessionTransport> transports = new ConcurrentHashMap<>();
     /**
      * The alives of each producer not handled yet, by producer: one slot each, and one fact in the
-     * essential queue for it, however many alives arrive meanwhile.
+     * essential queue for it, however many alives arrive meanwhile, but one more for each time the slot is started
+     * again, the earlier ones finding nothing of theirs; or, taken by its fact, a slot that waits for the fact of a
+     * change of the producer's state made before its alives (see {@link #handOverAlives}).
      */
     private final Map<Long, AliveSlot> alives = new ConcurrentHashMap<>();
+    /** The last id a slot of {@link #alives} was given: a fact hands over the slot of its own id only. */
+    private final AtomicLong slotIds = new AtomicLong();
+    /** No slot: an alive that joined one with its fact still to come. */
+    private static final long NO_SLOT = 0;
 
     private final Producers producers;
 
@@ -174,8 +186,6 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Runnable beforeSamplePoll = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
-    /** A test's hook, run in the handling of a slot of alives once their offsets are told, before the rest. */
-    volatile Runnable afterOffsets = () -> {};
     /** A test's hook, run before each take from the event recovery requests. */
     volatile Runnable beforeRequestPoll = () -> {};
     /** A test's hook, run in start() once it has the start, before the thread starts. */
@@ -186,6 +196,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     private final AtomicInteger posting = new AtomicInteger();
     /** Whether the closing actor has waited for an essential post under way; for a test. */
     private volatile boolean awaitingPosts;
+    /** Whether the closing actor has handled every essential fact left; the actor's thread only. */
+    private boolean finishing;
     /** A test's hook, run in an essential post after its look at the close, before what it queues. */
     volatile Runnable beforeEssentialOffer = () -> {};
     /** How long the actor spends on the facts queued when it closes; a test shortens it. */
@@ -329,6 +341,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             int sampleCapacity,
             int issuedKept) {
         this.counters = new RecoveryCounters();
+        this.clock = clock;
         this.issuedKept = issuedKept;
         this.nodeId = settings.nodeId();
         this.producers = producers;
@@ -339,9 +352,17 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         this.nanos = nanos;
         this.tickNanos = Math.max(1, settings.tick().toNanos());
         this.statuses = new EventRecoveryStatuses(clock, counters);
+        this.thread = Thread.ofPlatform().daemon().name("oddsfeed-recovery").unstarted(this::run);
+        // the client's thread posts each change, in the order it was made, with its epoch and the moment it was made,
+        // read before the change is, so before any message a dispatcher drops for it; registered before the machine
+        // reads the epochs it starts from, so a change is either in them or posted, and the facts wait for the thread
+        producers.listen((producerId, enabled) -> {
+            Stamp at = clock.stamp();
+            return () ->
+                    postEssential(new Fact.StateChanged(producerId, enabled, producers.enableEpoch(producerId), at));
+        });
         this.machine = new RecoveryMachine(
                 producers, settings, new Work(), new Guarded(events), clock, counters, statuses, random);
-        this.thread = Thread.ofPlatform().daemon().name("oddsfeed-recovery").unstarted(this::run);
     }
 
     /**
@@ -422,7 +443,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         if (!lifecycle.compareAndSet(Lifecycle.NEW, Lifecycle.STARTED)) {
             return;
         }
-        postEssential(new Fact.Start());
+        // read before the transport opens, so before anything it delivers: what a producer disabled by then
+        // sends is dropped after this, however late the actor handles the start
+        postEssential(new Fact.Start(clock.stamp()));
         beforeThreadStart.run();
         thread.start();
     }
@@ -430,7 +453,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     /**
      * An alive, never dropped but never queued one by one either: it joins its producer's slot, and
      * the slot is queued once until the actor takes it. A flood of alives costs one slot per
-     * producer of the list; one of a producer the list does not have is counted and dropped.
+     * producer of the list; one of a producer the list does not have is counted and dropped. One that comes while
+     * the client has the producer disabled tells the machine its offset alone, for the stateful recovery window's
+     * start: the producer's clock runs whatever the client's state of it, but the dispatchers drop its messages, and
+     * the alive says nothing of its status.
      */
     @Override
     public void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed) {
@@ -460,23 +486,42 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 return;
             }
             // as it was delivered, before the machine reads the producer's state: an alive that came while the client
-            // had the producer disabled does not count as one read since it was enabled again, however long it waited
-            // in the alive dispatcher or here
+            // had the producer disabled tells its offset alone, however long it waited in the alive dispatcher or
+            // here, so it takes no place in the slot of those that come after the enable; one that came before a
+            // change counts in its epoch
             long epoch = producers.enableEpochAt(producerId, stateChanges);
+            boolean counts = producers.enabledIn(producerId, epoch);
+            // one that came while the producer was enabled, and no longer counts after a disable and an enable since,
+            // still tells the machine the producer had stopped sending
+            boolean held = !counts && !subscribed && producers.wasEnabledAt(producerId, epoch);
             var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
-            var fresh = new boolean[1];
+            var queued = new long[] {NO_SLOT};
             alives.compute(producerId, (id, slot) -> {
                 AliveSlot joined = slot;
                 if (joined == null) {
-                    fresh[0] = true;
-                    joined = new AliveSlot(alive);
+                    joined = new AliveSlot(slotIds.incrementAndGet());
+                    queued[0] = joined.id();
+                } else if (counts) {
+                    AliveSlot.Seen first = joined.first();
+                    if (first == null || !producers.enabledIn(producerId, first.epoch())) {
+                        // the first alive that counts, in a slot whose fact was queued for alives of the disabled time
+                        // or for alives from before a disable and an enable since, which the machine ignores: those
+                        // take no place among the ones after, the first unsubscribed one say, and their offsets are
+                        // kept. The slot is handed over in this alive's place in the queue, not in the place of a fact
+                        // queued before it, ahead of what was queued between the two; that fact finds another id
+                        joined.startAgain(slotIds.incrementAndGet());
+                        queued[0] = joined.id();
+                    }
                 }
-                joined.add(alive);
+                joined.add(alive, counts);
+                if (held) {
+                    joined.holdUnsubscribed(alive);
+                }
                 return joined;
             });
-            if (fresh[0]) {
+            if (queued[0] != NO_SLOT) {
                 // no second look at the close: counted since the first, the fact is waited for
-                essential.offer(new Fact.Alives(producerId));
+                essential.offer(new Fact.Alives(producerId, queued[0]));
             }
         } finally {
             posting.decrementAndGet();
@@ -764,7 +809,15 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         while (System.nanoTime() - deadline < 0 && (fact = essential.poll()) != null) {
             handle(fact);
         }
-        return essential.isEmpty();
+        if (!essential.isEmpty()) {
+            return false;
+        }
+        // a slot that still waits waits for a change posted after the close, which the actor will not hear of
+        finishing = true;
+        for (var slot : List.copyOf(alives.entrySet())) {
+            handle(new Fact.Alives(slot.getKey(), slot.getValue().id()));
+        }
+        return true;
     }
 
     /** Whether the closing actor has waited for an essential post under way, for a test. */
@@ -855,33 +908,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     transports.remove(session);
                     machine.sessionClosed(session);
                 }
-                case Fact.Start() -> machine.start();
-                case Fact.Alives(var producer) -> {
-                    AliveSlot slot = alives.remove(producer);
-                    if (slot != null) {
-                        // every alive's offset before any of them can ask for a recovery: the window's start is
-                        // read by the earliest clock they show, not by the latest alive's alone
-                        for (AliveSlot.Seen alive : slot.all()) {
-                            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
-                        }
-                        afterOffsets.run();
-                        AliveSlot.Seen first = slot.first();
-                        machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received());
-                        AliveSlot.Seen lowest = slot.lowest();
-                        if (lowest != null && !lowest.equals(first)) {
-                            machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received());
-                        }
-                        for (AliveSlot.Seen alive : slot.inOrder()) {
-                            machine.alive(
-                                    producer,
-                                    alive.generatedAt(),
-                                    alive.markAt(),
-                                    alive.received(),
-                                    alive.subscribed(),
-                                    alive.epoch());
-                        }
-                    }
-                }
+                case Fact.Start(var at) -> machine.start(at);
+                case Fact.Alives(var producer, var slot) -> handOverAlives(producer, slot, finishing);
                 case Fact.Processed(var session, var producer, var generated, var mark, var taken, var requestId) ->
                     machine.processed(session, producer, generated, mark, taken, requestId);
                 case Fact.SessionAlive(var session, var producer, var generated, var mark, var taken, var subscribed) ->
@@ -908,6 +936,20 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     machine.resetDone(session, number, replaced);
                 case Fact.RecoverEvent(var producer, var event, var stateful, var reply) ->
                     machine.recoverEvent(producer, event, stateful, reply);
+                case Fact.StateChanged(var producer, var enabled, var epoch, var at) -> {
+                    try {
+                        if (enabled) {
+                            machine.producerEnabled(producer, epoch, at);
+                        } else {
+                            machine.producerDisabled(producer, epoch, at);
+                        }
+                    } finally {
+                        // alives that came after this change, whose slot's fact came before it and found it unheard;
+                        // also when the machine failed part way, as it stores the change's epoch first: nothing else
+                        // would hand them over
+                        handOverWaitingAlives(producer);
+                    }
+                }
                 case Fact.Tick() -> machine.tick();
                 case Fact.Closing() -> machine.closing();
             }
@@ -924,6 +966,97 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             // whatever the fact moved, even one that failed part way, the client reads it from the
             // producer at once
             publishResumePoints(fact, failed);
+        }
+    }
+
+    /**
+     * The producer's slot of alives to the machine, in the place of its own fact in the queue, unless they came after
+     * a change of the producer's state whose fact the machine has not handled yet: the slot then waits, and that fact
+     * hands it over once handled ({@link #handOverWaitingAlives}). So an alive is handled after the changes made
+     * before it, and after every fact queued before its slot's: the fact of a slot is queued after the alive that
+     * makes it, and a slot an alive after a disable and an enable starts again gets a fact of its own. The slot waits
+     * only when its alive came between a change and the post of its fact, and the change's fact, queued after, hands
+     * it over then. A fact whose slot was started again since finds a slot of another id, and leaves it to that
+     * slot's fact. A slot of alives that tell their offsets alone waits for nothing: the offsets do not depend on the
+     * client's state of the producer.
+     *
+     * @param slotId the id of the slot the fact was queued for
+     * @param closing the closing actor has handled every fact left: a slot that waits for a change posted after the
+     *     close, which it will not hear of, is handed over as it stands, so an unsubscribed alive in it still takes
+     *     the resume point back
+     */
+    private void handOverAlives(long producer, long slotId, boolean closing) {
+        long heard = machine.stateEpoch(producer);
+        handOver(producer, slot -> {
+            if (slot.id() != slotId) {
+                return false;
+            }
+            AliveSlot.Seen first = slot.first();
+            if (!closing && first != null && producers.arrivedAfterUnheardChange(producer, first.epoch(), heard)) {
+                slot.waits();
+                return false;
+            }
+            return true;
+        });
+    }
+
+    /**
+     * The producer's slot of alives to the machine once the fact of a change of its state is handled, if the slot's
+     * own fact found it waiting for that change and no change since is still unheard. A slot whose fact is still
+     * queued is not taken here, ahead of what was queued before that fact: the fact hands it over in its place.
+     */
+    private void handOverWaitingAlives(long producer) {
+        long heard = machine.stateEpoch(producer);
+        handOver(producer, slot -> {
+            AliveSlot.Seen first = slot.first();
+            return slot.waiting()
+                    && (first == null || !producers.arrivedAfterUnheardChange(producer, first.epoch(), heard));
+        });
+    }
+
+    /** The producer's slot of alives to the machine, taken out of {@link #alives}, when {@code take} says so. */
+    private void handOver(long producer, Predicate<AliveSlot> take) {
+        var taken = new AliveSlot[1];
+        var earlier = new ArrayList<AliveSlot.Seen>();
+        alives.computeIfPresent(producer, (id, slot) -> {
+            // those a restart of the slot set aside, whichever fact comes first: the offsets the machine has before it
+            // handles what was queued after the alives that told them
+            earlier.addAll(slot.takeEarlier());
+            if (!take.test(slot)) {
+                return slot;
+            }
+            taken[0] = slot;
+            return null;
+        });
+        for (AliveSlot.Seen alive : earlier) {
+            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
+        }
+        AliveSlot slot = taken[0];
+        if (slot == null) {
+            return;
+        }
+        // every alive's offset before any of them can ask for a recovery: the window's start is
+        // read by the earliest clock they show, not by the latest alive's alone
+        for (AliveSlot.Seen alive : slot.all()) {
+            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
+        }
+        AliveSlot.Seen first = slot.first();
+        if (first != null) {
+            machine.clockSeen(producer, first.generatedAt(), first.markAt(), first.received(), first.epoch());
+        }
+        AliveSlot.Seen lowest = slot.lowest();
+        if (lowest != null && !lowest.equals(first)) {
+            machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received(), lowest.epoch());
+        }
+        AliveSlot.Seen held = slot.heldUnsubscribed();
+        if (held != null) {
+            // from before the change, so before the alives that came after it
+            machine.alive(
+                    producer, held.generatedAt(), held.markAt(), held.received(), held.subscribed(), held.epoch());
+        }
+        for (AliveSlot.Seen alive : slot.inOrder()) {
+            machine.alive(
+                    producer, alive.generatedAt(), alive.markAt(), alive.received(), alive.subscribed(), alive.epoch());
         }
     }
 
@@ -1143,10 +1276,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
      * the last subscribed one before the first unsubscribed one, where a gap starts; that first
      * unsubscribed one, which opens the gap; and the latest. And, for the machine's first alive of the
      * producer (see {@link RecoveryMachine#clockSeen}), the first, received earliest, and the one that
-     * shows the producer's clock earliest at its own receipt. And every alive, the newest {@link
-     * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by
-     * (see {@link RecoveryMachine#offsetSeen}). Guarded by its map's compute. Not private for a test: the machine
-     * keeps no more offsets either, so the slot's own cap, which bounds what a flood holds, shows nowhere else.
+     * shows the producer's clock earliest at its own receipt. Those count: they came while the producer was enabled,
+     * in one period between a disable and the next, and an alive after a disable and an enable forgets them. And
+     * every alive, also one that came while the client had the producer disabled, the newest {@link
+     * RecoveryMachine#OFFSETS_KEPT} of a flood, for the offsets the stateful recovery window's start is read by (see
+     * {@link RecoveryMachine#offsetSeen}): the producer's clock runs whatever the client's state of it. Guarded by
+     * its map's compute. Not private for a test: the machine keeps no more offsets either, so the slot's own cap,
+     * which bounds what a flood holds, shows nowhere else.
      */
     static final class AliveSlot {
         record Seen(long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
@@ -1156,26 +1292,113 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             }
         }
 
-        private final Seen first;
-        private Seen latest;
+        /** Which slot of its producer this is: a fact hands over the slot it was queued for, not one started since. */
+        private long id;
+        /** Whether its fact found it waiting for a change, which hands it over then: no fact of it is queued. */
+        private boolean waiting;
+        /** The alive that came first of those that count, null while none has, or since they were forgotten. */
+        private @Nullable Seen first;
+
+        /**
+         * The first unsubscribed alive that came while the producer was enabled and is no alive that counts, since a
+         * disable and an enable came after it: it tells the producer had stopped sending. None for an alive of the
+         * disabled time.
+         */
+        private @Nullable Seen heldUnsubscribed;
+        /**
+         * The alives {@link #startAgain} set aside, oldest first, the newest {@link RecoveryMachine#OFFSETS_KEPT}:
+         * their offsets are told by the fact queued for the slot before, which finds the slot started again and has
+         * nothing else of it to hand over.
+         */
+        private final ArrayDeque<Seen> earlier = new ArrayDeque<>();
+
+        private @Nullable Seen latest;
         private @Nullable Seen lastSubscribedBeforeUnsubscribed;
         private @Nullable Seen firstUnsubscribed;
         /** Whether an alive came after the first unsubscribed one. */
         private boolean afterUnsubscribed;
-        /** The alive with the earliest point, the earlier received of two that tie; none without a positive stamp. */
+        /**
+         * The alive that counts with the earliest point, the earlier received of two that tie; none without a positive
+         * stamp.
+         */
         private @Nullable Seen lowest;
         /** Every alive, oldest first, the newest {@link RecoveryMachine#OFFSETS_KEPT} of them. */
         private final ArrayDeque<Seen> all = new ArrayDeque<>();
 
-        AliveSlot(Seen first) {
-            this.first = first;
-            this.latest = first;
+        AliveSlot(long id) {
+            this.id = id;
         }
 
-        void add(Seen alive) {
+        long id() {
+            return id;
+        }
+
+        /** Its fact found it waiting for a change: the change's fact hands it over. */
+        void waits() {
+            waiting = true;
+        }
+
+        boolean waiting() {
+            return waiting;
+        }
+
+        /**
+         * Started again under a new id, with a fact of its own to come: the alives that count are forgotten, their
+         * offsets kept, and it waits for nothing until that fact finds it.
+         */
+        void startAgain(long id) {
+            this.id = id;
+            waiting = false;
+            if (heldUnsubscribed == null) {
+                // counted when it came, so the producer was enabled then
+                heldUnsubscribed = firstUnsubscribed;
+            }
+            // the offsets of what came before are told by the fact queued for the slot's earlier id, which comes before
+            // any queued since, and not again with this slot's
+            earlier.addAll(all);
+            while (earlier.size() > RecoveryMachine.OFFSETS_KEPT) {
+                earlier.removeFirst();
+            }
+            all.clear();
+            forgetStatus();
+        }
+
+        /** An unsubscribed alive of an earlier enabled period that no longer counts, for what it says of the gap. */
+        void holdUnsubscribed(Seen alive) {
+            if (heldUnsubscribed == null) {
+                heldUnsubscribed = alive;
+            }
+        }
+
+        @Nullable
+        Seen heldUnsubscribed() {
+            return heldUnsubscribed;
+        }
+
+        /** The alives {@link #startAgain} set aside, taken: none the next time. */
+        List<Seen> takeEarlier() {
+            if (earlier.isEmpty()) {
+                return List.of();
+            }
+            var taken = List.copyOf(earlier);
+            earlier.clear();
+            return taken;
+        }
+
+        /**
+         * An alive joins: for its offset always, and, when it {@code counts}, as an alive of the producer: it came in
+         * an enable epoch the producer was enabled in.
+         */
+        void add(Seen alive, boolean counts) {
             all.addLast(alive);
             if (all.size() > RecoveryMachine.OFFSETS_KEPT) {
                 all.removeFirst();
+            }
+            if (!counts) {
+                return;
+            }
+            if (first == null) {
+                first = alive;
             }
             if (alive.generatedAt() > 0 && (lowest == null || alive.point() < lowest.point())) {
                 lowest = alive;
@@ -1190,37 +1413,51 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             latest = alive;
         }
 
+        /** The alives that count are forgotten; their offsets are kept. */
+        void forgetStatus() {
+            first = null;
+            lowest = null;
+            latest = null;
+            lastSubscribedBeforeUnsubscribed = null;
+            firstUnsubscribed = null;
+            afterUnsubscribed = false;
+        }
+
         /** Every alive, in the order they came, the newest {@link RecoveryMachine#OFFSETS_KEPT} of a flood. */
         Collection<Seen> all() {
             return all;
         }
 
-        /** The alive that came first. */
+        /** The alive that came first of those that count, or null for none. */
+        @Nullable
         Seen first() {
             return first;
         }
 
-        /** The alive that shows the producer's clock earliest at its receipt, or null for none. */
+        /** The alive that counts that shows the producer's clock earliest at its receipt, or null for none. */
         @Nullable
         Seen lowest() {
             return lowest;
         }
 
-        /** What to hand the machine, in the order the alives came. */
+        /** What to hand the machine of the alives that count, in the order they came; none when none counts. */
         List<Seen> inOrder() {
             var seen = new ArrayList<Seen>(3);
             Seen before = lastSubscribedBeforeUnsubscribed;
             Seen unsubscribed = firstUnsubscribed;
+            Seen last = latest;
             if (unsubscribed == null) {
-                seen.add(latest);
+                if (last != null) {
+                    seen.add(last);
+                }
                 return seen;
             }
             if (before != null) {
                 seen.add(before);
             }
             seen.add(unsubscribed);
-            if (afterUnsubscribed) {
-                seen.add(latest);
+            if (afterUnsubscribed && last != null) {
+                seen.add(last);
             }
             return seen;
         }
@@ -1312,10 +1549,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
         record Closed(int session) implements Fact {}
 
-        record Start() implements Fact {}
+        /** The feed started, at {@code at} by the SDK's clock, read before its transport opened. */
+        record Start(Stamp at) implements Fact {}
 
-        /** A producer's alive slot has something in it. */
-        record Alives(long producerId) implements Fact {}
+        /** A producer's alive slot of id {@code slot} has something in it. */
+        record Alives(long producerId, long slot) implements Fact {}
 
         record Processed(int session, long producerId, long generatedAt, long markAt, Stamp taken, long requestId)
                 implements Fact {}
@@ -1346,6 +1584,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
         record RecoverEvent(long producerId, URN eventId, boolean stateful, CompletableFuture<@Nullable Long> reply)
                 implements Fact {}
+
+        /**
+         * The client enabled the producer, or disabled it, raising its enable epoch to {@code epoch}, at {@code at} by
+         * the SDK's clock, read on the client's thread as it made the change, however late the actor handles it.
+         */
+        record StateChanged(long producerId, boolean enabled, long epoch, Stamp at) implements Fact {}
 
         record Tick() implements Fact {}
 

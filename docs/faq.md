@@ -130,8 +130,24 @@ sport whose tournaments cannot load fails the call under `THROW`, and is left ou
 `UNSUBSCRIBED`, `ALIVE_INTERVAL_VIOLATION` (no alive for longer than the maximum inactivity, 20 s
 by default), `PROCESSING_QUEUE_DELAY_VIOLATION` (a session processes the producer too late),
 `CONNECTION_LOST`, `CHANNEL_LOST`, `SESSION_OPENED`, `SAFETY_NET_RESET`, `RECOVERY_FAILED`,
-`RECOVERY_DISCARDED` (a recovery arrived while you had the producer disabled, and is asked for again). It
+`RECOVERY_DISCARDED` (a recovery arrived while you had the producer disabled, and is asked for again),
+`ENABLED_AGAIN` (you disabled the producer and enabled it again; what it sent meanwhile is recovered). It
 comes back up when the recovery completes.
+
+### What happens when I disable a producer and enable it again?
+
+While it is disabled the feed drops its messages and asks for no recovery of it, and its status does not
+change. When you enable it again it is down with `ENABLED_AGAIN` (or `SAFETY_NET_RESET`, `UNSUBSCRIBED` or
+`ALIVE_INTERVAL_VIOLATION` when that gap was still open), and a recovery from where each session had
+got to when you disabled it is asked for, however short the disabled time was; it is up once that recovery
+completes. A producer disabled for longer than its stateful recovery window is recovered from the window's
+start. `getTimestampForRecovery()` does not move past where the sessions had got to while the producer is
+disabled, so a restart from it recovers the disabled time too. Disabled before its first alive, the producer's
+clock is not known yet, and `getTimestampForRecovery()` is null, a full snapshot, until that alive, whatever start
+of yours. A session that had taken nothing of the producer
+when you disabled it is recovered from the start it began with (yours, the initial snapshot interval's, or a full
+snapshot); a later `setProducerRecoveryFromTimestamp` is ignored after `open()`, so more is repeated than needed,
+and nothing is lost.
 
 ### How long does a recovery take, and what if it fails?
 

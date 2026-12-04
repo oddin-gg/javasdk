@@ -1,6 +1,7 @@
 package com.oddin.oddsfeedsdk.internal.recovery;
 
 import java.util.function.Consumer;
+import java.util.function.ObjLongConsumer;
 
 /** For tests in other packages: a hook into a recovery actor's turns. */
 public final class Actors {
@@ -18,6 +19,13 @@ public final class Actors {
      */
     public static void beforeEachFact(RecoveryActor actor, Consumer<String> hook) {
         actor.beforeHandle = fact -> hook.accept(fact.getClass().getSimpleName());
+    }
+
+    /** As above, with the producer of a slot of alives ({@code Alives}) as well; -1 for any other fact. */
+    public static void beforeEachFact(RecoveryActor actor, ObjLongConsumer<String> hook) {
+        actor.beforeHandle = fact -> hook.accept(
+                fact.getClass().getSimpleName(),
+                fact instanceof RecoveryActor.Fact.Alives alives ? alives.producerId() : -1);
     }
 
     /**

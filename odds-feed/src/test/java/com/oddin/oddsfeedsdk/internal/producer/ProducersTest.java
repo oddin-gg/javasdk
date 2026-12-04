@@ -22,7 +22,10 @@ import java.time.Instant;
 import java.time.InstantSource;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -141,6 +144,41 @@ class ProducersTest {
         assertThat(producers.enableEpoch(2L)).isGreaterThan(before);
     }
 
+    @Test
+    @Timeout(60)
+    void aProducerEnabledAtAnEarlierReadingIsKnownAfterTwoChangesAndNotAfterThree() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        long enabledThen = producers.stateChanges();
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("unchanged since")
+                .isTrue();
+
+        producers.setProducerState(1L, false);
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("disabled since")
+                .isTrue();
+        long disabledThen = producers.stateChanges();
+        producers.setProducerState(1L, true);
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("disabled and enabled since: it was enabled, in an epoch it no longer is in")
+                .isTrue();
+        assertThat(producers.enabledIn(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("which enabledIn does not say")
+                .isFalse();
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, disabledThen)))
+                .as("it was disabled at the second reading")
+                .isFalse();
+
+        producers.setProducerState(1L, false);
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("three changes since: not known")
+                .isFalse();
+        assertThat(producers.wasEnabledAt(99L, 0))
+                .as("a producer the list does not have")
+                .isFalse();
+    }
+
     /**
      * Between the write of a producer's new state and the raise of the count of changes, a reader sees the producer
      * enabled only with the epoch of its enabling, and what arrives then counts in no epoch the enabling makes.
@@ -169,6 +207,224 @@ class ProducersTest {
         assertThat(producers.enableEpochAt(1L, producers.stateChanges()))
                 .as("arrived after it")
                 .isEqualTo(enabled);
+    }
+
+    /**
+     * A producer's state, its enable epoch and the one before are one write: between that write and the raise of the
+     * count of changes, the producer is no longer enabled in the epoch before, was enabled in it, and the listener,
+     * told of the change before it was made, has not heard it made yet. What arrives then counts in the epoch before,
+     * as enabled.
+     */
+    @Test
+    @Timeout(60)
+    void aProducersStateAndItsEpochsAreOneWriteMadeAfterTheListenerIsTold() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        long enabled = producers.enableEpoch(1L);
+        List<String> heard = new CopyOnWriteArrayList<>();
+        producers.listen((id, change) -> {
+            heard.add("changing");
+            return () -> heard.add("made");
+        });
+        var during = new ArrayList<String>();
+        producers.afterStateWritten = () -> {
+            during.add("heard " + heard);
+            during.add("still enabled in the epoch before " + producers.enabledStillIn(1L, enabled));
+            during.add("enabled in the epoch before " + producers.enabledIn(1L, enabled));
+            during.add("arrived now, enabled "
+                    + producers.enabledIn(1L, producers.enableEpochAt(1L, producers.stateChanges())));
+        };
+        producers.setProducerState(1L, false);
+        producers.afterStateWritten = () -> {};
+
+        assertThat(during)
+                .containsExactly(
+                        "heard [changing]",
+                        "still enabled in the epoch before false",
+                        "enabled in the epoch before true",
+                        "arrived now, enabled true");
+        assertThat(heard).containsExactly("changing", "made");
+        assertThat(producers.enabledIn(1L, producers.enableEpochAt(1L, producers.stateChanges())))
+                .as("arrived after the change")
+                .isFalse();
+    }
+
+    /**
+     * Whether something came after a change the listener's side has not handled: with no change since what it heard,
+     * nothing did; with one, what came in that change's epoch did, and what came before it did not; once that change
+     * is heard, nothing did. With two changes since, what came in either epoch did, and with the first heard, only what
+     * came in the second's; what came before an older change than the last two counts in no epoch at all.
+     */
+    @Test
+    void whatCameAfterAChangeNotHeardYetIsToldApartFromWhatCameBefore() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        long start = producers.enableEpoch(1L);
+        assertThat(producers.arrivedAfterUnheardChange(1L, start, start))
+                .as("no change")
+                .isFalse();
+
+        producers.setProducerState(1L, false);
+        long disabled = producers.enableEpoch(1L);
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, start))
+                .as("in the epoch of a change not heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, start, start))
+                .as("before a change not heard")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, disabled))
+                .as("after a change heard")
+                .isFalse();
+
+        producers.setProducerState(1L, true);
+        long enabled = producers.enableEpoch(1L);
+        assertThat(producers.arrivedAfterUnheardChange(1L, enabled, start))
+                .as("after two changes, neither heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, start))
+                .as("between two changes, neither heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, start, start))
+                .as("before two changes, neither heard")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(1L, enabled, disabled))
+                .as("after two changes, the first heard")
+                .isTrue();
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, disabled))
+                .as("between two changes, the first heard")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(1L, enabled, enabled))
+                .as("after two changes, both heard")
+                .isFalse();
+
+        producers.setProducerState(1L, false);
+        assertThat(producers.arrivedAfterUnheardChange(1L, disabled, start))
+                .as("before the last two changes: in no epoch")
+                .isFalse();
+        assertThat(producers.arrivedAfterUnheardChange(99L, start, start))
+                .as("a producer the list does not have")
+                .isFalse();
+    }
+
+    /**
+     * The state of an epoch is the one the producer had in it, starting from the one the list gave: of the epoch it
+     * has now, of the one before, and of an earlier reading of the count with one change of the producer since. A
+     * reading with two changes of it since tells disabled: a disable came after it.
+     */
+    @Test
+    void theStateOfAnEpochIsTheOneTheProducerHadInIt() {
+        api.respond(
+                PRODUCERS_PATH,
+                200,
+                fixture().replace("active=\"true\" scope=\"live\"", "active=\"false\" scope=\"live\""));
+        Producers producers = new Producers(client.fetchProducers());
+        assertThat(producers.isProducerEnabled(2L)).as("inactive in the list").isFalse();
+
+        for (long producer : List.of(1L, 2L)) {
+            long twoBack = -1;
+            for (int change = 0; change < 3; change++) {
+                long epoch = producers.enableEpoch(producer);
+                boolean enabled = producers.isProducerEnabled(producer);
+                long read = producers.stateChanges();
+                assertThat(producers.enabledIn(producer, epoch))
+                        .as("producer " + producer + " in epoch " + epoch)
+                        .isEqualTo(enabled);
+                // another producer's change moves the count, not this producer's state
+                producers.setProducerState(3 - producer, !producers.isProducerEnabled(3 - producer));
+                producers.setProducerState(producer, !enabled);
+                assertThat(producers.enabledIn(producer, epoch))
+                        .as("producer " + producer + " in the epoch before")
+                        .isEqualTo(enabled);
+                assertThat(producers.enabledIn(producer, producers.enableEpochAt(producer, read)))
+                        .as("producer " + producer + " as of a reading with one change since")
+                        .isEqualTo(enabled);
+                if (twoBack >= 0) {
+                    assertThat(producers.enabledIn(producer, producers.enableEpochAt(producer, twoBack)))
+                            .as("producer " + producer + " as of a reading with two changes since")
+                            .isFalse();
+                }
+                twoBack = read;
+            }
+        }
+        assertThat(producers.enabledIn(99L, 0))
+                .as("a producer the list does not have")
+                .isFalse();
+    }
+
+    @Test
+    void theListenerHearsEachChangeOfAProducersStateOnceAndNothingElse() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        List<String> heard = new CopyOnWriteArrayList<>();
+        producers.listen((id, enabled) -> () -> heard.add(id + (enabled ? " enabled" : " disabled")));
+
+        producers.setProducerState(1L, true);
+        producers.setProducerState(1L, false);
+        producers.setProducerState(1L, false);
+        producers.setProducerState(99L, false);
+        producers.setProducerState(1L, true);
+        assertThat(heard).containsExactly("1 disabled", "1 enabled");
+    }
+
+    /**
+     * The listener is told of a change before anyone can read it, so what it reads then, the clock say, comes before
+     * anything a dispatcher drops for the change, and hears of it once it is made, with the epoch it raised.
+     */
+    @Test
+    void theListenerIsToldOfAChangeBeforeItCanBeReadAndHearsItOnceMade() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        List<String> heard = new CopyOnWriteArrayList<>();
+        producers.listen((id, enabled) -> {
+            heard.add("changing, enabled " + producers.isProducerEnabled(id) + ", epoch " + producers.enableEpoch(id));
+            return () -> heard.add(
+                    "made, enabled " + producers.isProducerEnabled(id) + ", epoch " + producers.enableEpoch(id));
+        });
+
+        producers.setProducerState(1L, false);
+        assertThat(heard).containsExactly("changing, enabled true, epoch 0", "made, enabled false, epoch 1");
+    }
+
+    /**
+     * Two threads change one producer at once: the listener hears the changes in the order they were made. The
+     * first change's listener is held until the second thread waits; without the lock the second change would be
+     * heard first.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theListenerHearsTheChangesOfTwoThreadsInTheOrderTheyWereMade() throws InterruptedException {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        List<Boolean> heard = new CopyOnWriteArrayList<>();
+        var inListener = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        producers.listen((id, enabled) -> () -> {
+            if (!enabled) {
+                inListener.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            heard.add(enabled);
+        });
+        Thread disabling = Thread.ofPlatform().start(() -> producers.setProducerState(1L, false));
+        Thread enabling = Thread.ofPlatform().unstarted(() -> producers.setProducerState(1L, true));
+        try {
+            assertThat(inListener.await(30, TimeUnit.SECONDS)).isTrue();
+            enabling.start();
+            // the second change waits for the lock, or, without it, is made and heard at once
+            while (enabling.getState() != Thread.State.WAITING && enabling.getState() != Thread.State.TERMINATED) {
+                Thread.onSpinWait();
+            }
+        } finally {
+            release.countDown();
+        }
+        disabling.join();
+        enabling.join();
+        assertThat(heard).containsExactly(false, true);
+        assertThat(producers.isProducerEnabled(1L)).isTrue();
     }
 
     @ParameterizedTest
