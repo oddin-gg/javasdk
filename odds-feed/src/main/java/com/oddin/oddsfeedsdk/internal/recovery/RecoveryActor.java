@@ -185,6 +185,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     private volatile @Nullable String endedBy;
     /** A test's hook, run before each take from the samples, after the look at the essential facts. */
     volatile Runnable beforeSamplePoll = () -> {};
+    /** A test's hook, run once the actor has decided to handle the sample it holds, before it takes it from its slot. */
+    volatile Runnable beforeSampleHandled = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
     /** A test's hook, run before each take from the event recovery requests. */
@@ -1050,15 +1052,18 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 heldSample = fact;
             }
             drainEssential();
+            // one look at the close decides for the fact: handled here, or left in its slot for the close to read
+            boolean open = !closed;
             if (sample) {
                 fact = heldSample;
-                if (fact == null || closed) {
+                if (fact == null || !open) {
                     // read at a closure already; or taken as the close came, and read at the close, not handled
                     continue;
                 }
+                beforeSampleHandled.run();
                 heldSample = null;
             }
-            if (!closed) {
+            if (open) {
                 handle(fact);
             } else if (fact instanceof Fact.RecoverEvent recover) {
                 // taken from the queue the close drains: answered here instead
