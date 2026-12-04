@@ -931,6 +931,43 @@ class DisabledPeriodTest {
     }
 
     /**
+     * A producer disabled before its first alive, with an initial snapshot interval of five minutes: a point published
+     * for a restart that is a full snapshot, 0, is read by the restart as a cold start, which asks only the interval
+     * back, so a restart ten minutes after the disable would skip what the producer sent in the first five. The
+     * point published is the start the cold start asked from.
+     */
+    @Test
+    @Timeout(60)
+    void aRestartFromThePointPublishedForADisableBeforeTheFirstAliveSkipsNothingWithAnInitialSnapshotInterval() {
+        var withInterval = Harness.withInitialSnapshotInterval(Duration.ofMinutes(5));
+        var first = new Harness(withInterval);
+        first.open(1, MessageInterest.ALL);
+        first.start();
+        first.clock.advance(Duration.ofSeconds(2));
+        long droppedFrom = first.now();
+        first.producers.setProducerState(LIVE, false);
+        first.advance(Duration.ofSeconds(30));
+        // the actor publishes after every fact
+        first.machine.publishResumePoints();
+        first.machine.closing();
+        first.close(1);
+        Instant point = first.timestampForRecovery(LIVE);
+
+        var restart = new Harness(withInterval);
+        restart.clock.advance(Duration.ofMinutes(10));
+        restart.producers.setProducerRecoveryFromTimestamp(LIVE, point == null ? 0 : point.toEpochMilli());
+        restart.open(1, MessageInterest.ALL);
+        restart.start();
+        restart.machine.alive(LIVE, restart.now(), restart.feedClock.stamp(), true);
+        Instant after = restart.lastSnapshot(LIVE).after();
+        assertThat(after == null || !after.isAfter(Instant.ofEpochMilli(droppedFrom)))
+                .as(
+                        "the restart's recovery from %s, the published point %s: nothing after %s skipped",
+                        after, point, Instant.ofEpochMilli(droppedFrom))
+                .isTrue();
+    }
+
+    /**
      * The client's start lies ahead of the producer's clock, which runs ten seconds behind the SDK's, and the
      * producer is disabled for half a minute before its first alive: that alive places the disable on the producer's
      * clock, ten seconds before the SDK's time of it, whether the machine handles it after the disable's fact or,
