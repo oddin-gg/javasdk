@@ -146,7 +146,8 @@ class DelayGapInvariantTest {
 
     /**
      * Runs that broke a rule while the model was built, named by what broke. Each was the model's fault, not the
-     * machine's; each must keep the rules now.
+     * machine's, but the last: it is the machine's, and the reset keeps the starts since; each must keep the rules
+     * now.
      */
     static Stream<Named<Run>> regressionRuns() {
         return Stream.of(
@@ -157,7 +158,11 @@ class DelayGapInvariantTest {
                 Named.of(
                         "a session slow on replayed messages lost the snapshot completes of the calm end to its queue"
                                 + " limit, and the cap's cool-down outlasted the calm end",
-                        new Run(2028, false, false)));
+                        new Run(2028, false, false)),
+                Named.of(
+                        "a safety net's reset dropped the starts a lane's late start asked from, which the gap it left"
+                                + " asks again from, so a recovery after the reset could start past them",
+                        new Run(1359, true, true)));
     }
 
     @ParameterizedTest(name = "{0}")
@@ -858,6 +863,9 @@ class DelayGapInvariantTest {
                 leaveQueue(s, it);
             }
             s.queue.clear();
+            // the replay it was to take went with the queue: what a later delivery of the new queue passes is no
+            // part of it
+            s.reachAt.clear();
             note("s" + s.n + " " + why + ": " + lost + " live lost");
         }
 
@@ -1097,9 +1105,13 @@ class DelayGapInvariantTest {
             delayOnly = delayOnly && !lateLanes.isEmpty();
             long now = mono();
             if (delayOnly) {
-                for (int k = 0; k < lateLanes.size(); k++) {
-                    Sess s = lateSessions.get(k);
-                    LaneView lane = lateLanes.get(k);
+                // every session that receives the recovery, whether its lane has a gap the request covers or not: the
+                // replay reaches each queue
+                for (Sess s : sessions) {
+                    LaneView lane = peek.lane(s.n, p);
+                    if (lane == null) {
+                        continue;
+                    }
                     boolean quiet = peek.quiet(s.n, p, now);
                     if ((lane.age() != Long.MIN_VALUE && lane.age() > limit && peek.offsetFresh(p, now)) || quiet) {
                         violated(
@@ -1671,21 +1683,10 @@ class DelayGapInvariantTest {
                                 "4 starts only earlier",
                                 "lane " + p + " of session " + s.n + ": a genuine late start" + " from "
                                         + prev.lateFrom() + " went into no gap");
-                    } else if (gap != null && !gap.afterReset() && !now.lateSet() && intoGap && prev.genuine()) {
+                    } else if (gap != null && !now.lateSet() && intoGap && prev.genuine()) {
                         // what the late start kept of the recoveries it may hold goes with it: the recovery that covers
                         // the gap asks again from no later than the earliest of them inside the window (rule 14), which
-                        // the gap must know of (it keeps the last eight); a full snapshot has no start to ask from. Not
-                        // a reset's gap: a reset makes the lane's gap reach back to the late start without adding what
-                        // the
-                        // late start asked from (as a lost queue's gap does), so a start the lane kept after the net's
-                        // gap
-                        // was made (the net's own recovery completing before the reset) is not in it. The net's check
-                        // puts what the reset drops inside the window, by its margin, but does not read the late start:
-                        // the
-                        // gap can begin before the window with such a start inside it, and the recovery after the reset
-                        // skips up to the edge's margin of it. Seen in runs with the window of three days only, where
-                        // it
-                        // costs nothing; left as it is, and reported.
+                        // the gap must know of (it keeps the last eight); a full snapshot has no start to ask from
                         for (long at : prev.lateAsked()) {
                             if (at != 0
                                     && gap.from() != 0
