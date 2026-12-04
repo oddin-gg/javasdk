@@ -542,6 +542,9 @@ class RecoveryWindowStartTest {
         lost.open(1, MessageInterest.ALL);
         lost.start();
         lost.bothUp(1);
+        // the message is taken after the first recovery's completion, not in its millisecond: a take the clock cannot
+        // tell from a completion counts as before it, and the gap would start at the checkpoint from before
+        tenSeconds(lost);
         lost.live(1, PRE, Duration.ZERO);
         long checkpoint = lost.machine.checkpoint(1, PRE);
         lost.machine.channelLost(1);
