@@ -392,6 +392,7 @@ final class RecoveryMachine {
             }
         }
         for (Track track : tracks.values()) {
+            track.coldStart = gapStart(0);
             if (track.lastAliveAt == 0 && !producers.enabledIn(track.id, track.stateEpoch)) {
                 // disabled before the start, as far as the machine was told, or since, with the fact to come: what
                 // it sends from the start is dropped until the enable, and its first alive, which comes after,
@@ -2808,10 +2809,16 @@ final class RecoveryMachine {
      * or a session's message, is by the producer's clock, which the SDK cannot compare with the disable's until that
      * alive. A start a few seconds before the SDK's time of the disable still lies after what a producer a minute
      * behind sent once disabled.
+     *
+     * <p>With an initial snapshot interval, 0 is not a full snapshot to a restart but a cold start, which asks the
+     * interval back from its own now: a restart some time after the disable would skip what was sent in the first
+     * part of the interval. So the point is the start a cold start asks from at the feed's start, that interval
+     * counted back from it ({@link Track#coldStart}), or the point itself where that is earlier; the lag of the
+     * producer's clock that this can cover is the interval and the time from the start to the disable.
      */
     private long publishedPoint(Track track) {
         long point = heldPoint(track);
-        return point == NO_POINT || track.disabledClock == null ? point : 0;
+        return point == NO_POINT || track.disabledClock == null ? point : Math.min(point, track.coldStart);
     }
 
     /** {@link #resumePoint} of the sessions and the producer's gap alone. */
@@ -3852,6 +3859,12 @@ final class RecoveryMachine {
          */
         @Nullable
         Stamp disabledClock;
+        /**
+         * The start a cold start asks from, taken at the feed's start: the initial snapshot interval counted back
+         * from it, or 0, a full snapshot, with no interval ({@link RecoveryMachine#gapStart}). What is published
+         * before the first alive of a producer disabled before it, for a restart to read.
+         */
+        long coldStart;
         /**
          * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read, taken when it was
          * delivered: an alive read while the producer was disabled, or that came while it was disabled, is ignored,
