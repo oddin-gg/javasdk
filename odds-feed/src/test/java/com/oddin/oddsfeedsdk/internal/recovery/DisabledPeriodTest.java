@@ -968,6 +968,37 @@ class DisabledPeriodTest {
     }
 
     /**
+     * The producer's clock runs ten seconds behind the SDK's, and it is disabled and enabled before its first alive,
+     * which is stamped far ahead and so says nothing of the clock; the session's channel is lost, so nothing is asked
+     * for. An accurate alive then shows the clock, and the channel returns: the recovery starts at the disable on the
+     * producer's clock, ten seconds before the SDK's time of it, as with the first alive showing the clock.
+     */
+    @Test
+    @Timeout(60)
+    void anAccurateAliveAfterAFirstAliveStampedAheadPlacesTheDisableOnTheProducersClock() {
+        long behind = Duration.ofSeconds(10).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.machine.channelLost(1);
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(5));
+        feed.machine.alive(LIVE, feed.now() + Duration.ofHours(1).toMillis(), feed.now(), feed.feedClock.stamp(), true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.alive(LIVE, feed.now() - behind, feed.now() - behind, feed.feedClock.stamp(), true);
+        feed.machine.channelReopened(1);
+
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from the disable on the producer's clock")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt - behind));
+    }
+
+    /**
      * The client's start lies ahead of the producer's clock, which runs ten seconds behind the SDK's, and the
      * producer is disabled for half a minute before its first alive: that alive places the disable on the producer's
      * clock, ten seconds before the SDK's time of it, whether the machine handles it after the disable's fact or,
