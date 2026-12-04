@@ -305,10 +305,10 @@ public final class OpenFeed {
 
     /**
      * The first half of closing: no delivery from now on, and every thread told to stop - the
-     * recovery actor first that the feed is closing, then the sessions, which close one by one
-     * without moving the resume points it publishes forward. Returns at once; {@link #awaitStop}
-     * waits, then closes the actor and the connection. Closing again, or racing a start, does
-     * nothing more.
+     * recovery actor first that the feed is closing, then the sessions' dispatchers. Returns at once;
+     * {@link #awaitStop} waits, closes each session to the actor once its dispatcher has stopped posting, which
+     * moves no resume point forward, then closes the actor and the connection. Closing again, or racing a start,
+     * does nothing more.
      *
      * @return whether this call closed it, rather than an earlier one
      */
@@ -334,14 +334,18 @@ public final class OpenFeed {
             }
             sessions.forEach(SessionDispatcher::stop);
         }
-        facts.forEach(SessionFacts::closed);
         return true;
     }
 
     /**
-     * The second half: waits for the dispatchers to end, then closes the recovery actor, which
-     * handles the facts they posted, then the connection, all within {@code deadline}, by {@link
-     * System#nanoTime}; a dispatcher called from a session's own callback is not waited for. The
+     * The second half: waits for the dispatchers to end, closing each session to the recovery actor as its
+     * dispatcher has, then closes the actor, which handles the facts they posted, then the connection, all within
+     * {@code deadline}, by {@link System#nanoTime}; a dispatcher called from a session's own callback is not waited
+     * for. A session is closed to the actor only after its dispatcher has stopped, so the sample of a delivery whose
+     * callback was still running when the close began reaches the actor ahead of the closure, which reads it before
+     * the session's lanes go. When a dispatcher does not stop in time, or is the caller's own, the session is closed
+     * all the same, and what that callback's delivery would have posted is lost (see {@link
+     * SessionDispatcher#awaitStop}). The
      * connection closes last, so the actor, closing, hears of no loss its close makes; it cuts an
      * open under way short, too. The feed's non-daemon thread ends last. The events dispatcher is the
      * feed's to stop and wait for.
@@ -351,8 +355,12 @@ public final class OpenFeed {
     public boolean awaitStop(long deadline) {
         try {
             var stopped = alives == null || alives.awaitStop(deadline);
-            for (SessionDispatcher session : sessions) {
-                stopped &= session.awaitStop(deadline);
+            for (int i = 0; i < sessions.size(); i++) {
+                stopped &= sessions.get(i).awaitStop(deadline);
+                if (i < facts.size()) {
+                    // after the dispatcher's last post: the actor reads that sample before the lanes go
+                    facts.get(i).closed();
+                }
             }
             if (actor != null) {
                 stopped &= actor.close(deadline);
