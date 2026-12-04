@@ -1152,6 +1152,49 @@ class DelayGapTest {
         assertThat(lateFrom(1)).isEqualTo(from);
     }
 
+    /**
+     * As above, for a session that has no gap: session 1's delay gap waits for the interval, and session 2, on time
+     * until now, takes nothing for longer than the limit between two looks at the clock. The recovery goes to both
+     * sessions, so it waits for session 2's on-time sample too, though no gap of its own holds it.
+     */
+    @Test
+    void aWaitingDelayGapIsNotAskedForOnceAnotherSessionWithNoGapTurnedQuietBetweenTwoTicks() {
+        var up = new Harness();
+        up.open(1, MessageInterest.ALL);
+        up.open(2, MessageInterest.ALL);
+        up.start();
+        up.bothUp(1, 2);
+        lateLane(up);
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.live(2, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        feed.refuse(last());
+        assertThat(feed.machine.delayGapOnly(1, PRE)).isTrue();
+        assertThat(feed.machine.gapFrom(2, PRE)).as("session 2 has no gap").isEqualTo(-1);
+        long intervalEnd = feed.machine.delayNotBefore(PRE);
+        while (mono() < intervalEnd - 2_000) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            alivesOnTheTenth();
+            feed.live(1, PRE, Duration.ofSeconds(1));
+            feed.live(2, PRE, Duration.ofSeconds(1));
+            feed.machine.tick();
+        }
+        int before = snapshots();
+        // session 1 takes a message just now, session 2 nothing for more than the limit; the interval is over, and an
+        // alive asks before the tick
+        feed.clock.advance(MAX_INACTIVITY.plusSeconds(1));
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.alive(PRE);
+        assertThat(mono()).isGreaterThanOrEqualTo(feed.machine.delayNotBefore(PRE));
+        assertThat(snapshots()).as("no recovery into a lane that turned quiet").isEqualTo(before);
+        feed.machine.tick();
+        assertThat(keepsLateStart(2))
+                .as("session 2 keeps where it was late from")
+                .isTrue();
+        assertThat(snapshots()).as("nor at the tick").isEqualTo(before);
+    }
+
     /** The recovery in flight keeps its claim on a delay gap that a lane late again cannot take back. */
     @Test
     void aRecoveryInFlightKeepsItsClaimOnADelayGap() {
