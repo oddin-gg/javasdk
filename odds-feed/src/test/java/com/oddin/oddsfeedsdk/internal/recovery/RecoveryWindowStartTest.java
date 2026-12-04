@@ -912,6 +912,76 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, but session 2 is not quiet when its first late delivery comes, forty-five seconds after the
+     * completion, stamped past what the completion owes it: that delivery is the first evidence of its lateness, and
+     * it also settles what the recovery sent. The delay recovery still asks from where the
+     * clamped one asked, not from the window's start and the edge's minute as they are then, which would skip the first
+     * forty-five seconds of what the clamped one sent.
+     */
+    @Test
+    @Timeout(60)
+    void aFirstLateDeliveryPastWhatARecoveryClampedToTheWindowOwedStillAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        sessionTwoTakesOnTimeEveryFifteenSeconds(split);
+
+        // stamped 23 s ago, past the 20 s the completion owes
+        split.live(2, PRE, Duration.ofSeconds(23));
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+        onTimeAgainAndAskedAgain(split, clamped);
+    }
+
+    /** As above, with the first late sample of session 2 an alive its queue delivered, which the producer sent. */
+    @Test
+    @Timeout(60)
+    void aFirstLateAliveOfTheSessionPastWhatARecoveryClampedToTheWindowOwedStillAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        sessionTwoTakesOnTimeEveryFifteenSeconds(split);
+
+        long stamped = split.now() - Duration.ofSeconds(23).toMillis();
+        split.machine.sessionAlive(2, PRE, stamped, Stamp.of(split.now()), true);
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+        onTimeAgainAndAskedAgain(split, clamped);
+    }
+
+    /**
+     * Session 2 takes a message every fifteen seconds after the completion, on time and stamped before the twenty
+     * seconds the completion owes it, so its lane is never quiet; the last comes thirty seconds after the completion,
+     * and the clock stands fifteen seconds past it.
+     */
+    private static void sessionTwoTakesOnTimeEveryFifteenSeconds(Harness split) {
+        tenSeconds(split);
+        split.advance(Duration.ofSeconds(5));
+        split.live(2, PRE, Duration.ofSeconds(5));
+        tenSeconds(split);
+        split.advance(Duration.ofSeconds(5));
+        split.live(2, PRE, Duration.ofSeconds(15));
+        tenSeconds(split);
+        split.advance(Duration.ofSeconds(5));
+    }
+
+    private static void onTimeAgainAndAskedAgain(Harness split, Outbox.Call.Snapshot clamped) {
+        split.live(1, PRE, Duration.ZERO);
+        split.live(2, PRE, Duration.ZERO);
+        split.advance(Duration.ofMillis(10));
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("the delay recovery").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may
