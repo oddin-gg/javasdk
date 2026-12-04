@@ -1639,22 +1639,27 @@ final class RecoveryMachine {
         }
         // first, so the machine counts the change as heard whatever follows
         track.stateEpoch = Math.max(track.stateEpoch, epoch);
+        boolean wasDisabled = track.disabled;
+        if (wasDisabled) {
+            // before the clock is read, which can fail: the gaps are the enable's whatever follows, and the next
+            // alive asks for them
+            track.disabled = false;
+            for (SessionState session : sessions.values()) {
+                Lane lane = session.lanes.get(track.id);
+                if (lane != null && lane.disabledFrom != NOT_DISABLED) {
+                    Gap gap = openGap(lane.gap, lane.disabledFrom, false);
+                    gap.asked = gap.asked.with(lane.disabledAsked);
+                    lane.gap = gap;
+                    lane.disabledFrom = NOT_DISABLED;
+                    lane.disabledAsked = Starts.NONE;
+                }
+            }
+        }
         long mono = mono();
         track.enabledAt = Math.min(at.mono(), mono);
-        if (!track.disabled) {
+        if (!wasDisabled) {
             maybeRequest(track, mono);
             return;
-        }
-        track.disabled = false;
-        for (SessionState session : sessions.values()) {
-            Lane lane = session.lanes.get(track.id);
-            if (lane != null && lane.disabledFrom != NOT_DISABLED) {
-                Gap gap = openGap(lane.gap, lane.disabledFrom, false);
-                gap.asked = gap.asked.with(lane.disabledAsked);
-                lane.gap = gap;
-                lane.disabledFrom = NOT_DISABLED;
-                lane.disabledAsked = Starts.NONE;
-            }
         }
         if (hasAfterResetGap(track)) {
             markDown(track, StatusCause.SAFETY_NET_RESET);
