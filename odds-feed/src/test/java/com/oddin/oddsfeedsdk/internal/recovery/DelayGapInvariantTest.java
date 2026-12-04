@@ -73,7 +73,8 @@ import org.junit.jupiter.params.provider.MethodSource;
  *   <li>Resume point: at a shutdown, the published resume point is at or before every message owed.
  *   <li>Up means nothing owed: a producer reported up has no lane with a late start or a gap, but a reset's not made.
  *   <li>Starts only earlier: a late start moves only earlier, and leaves only into a gap, or as a spell that was not
- *       genuine.
+ *       genuine; into a gap it takes the starts of the recoveries it may hold that it asked from ({@code
+ *       Lane.lateAsked}), which the gap asks again from.
  *   <li>Genuine is sticky while the start is kept.
  *   <li>Evidence: a live delivery or an alive that waited longer than the limit with the time its session spent on
  *       replayed messages in its wait (at most 1 s each, as the rules count it) taken out leaves a genuine late start,
@@ -372,7 +373,7 @@ class DelayGapInvariantTest {
 
     private record LaneKey(int session, long producer) {}
 
-    private record LaneSnap(boolean lateSet, long lateFrom, boolean genuine) {}
+    private record LaneSnap(boolean lateSet, long lateFrom, boolean genuine, List<Long> lateAsked) {}
 
     /**
      * An alive on the alive channel the alive dispatcher holds: its stamp, its receipt, and the producers' state
@@ -1177,10 +1178,11 @@ class DelayGapInvariantTest {
          * asked from ({@code Lane.lateAsked}), the starts of completed recoveries it may still hold ({@code
          * Lane.owed}) - is no gap the request covers, so a request that goes out for another lane or the producer is
          * free to start past it (the short window's runs reach this often); the lane asks for it when it opens its gap,
-         * which rules 14 and 15 then check, and rule 4 sees that a late start only moves earlier. Not checked either:
-         * a lost replay that started inside the edge margin of a gap older than the window, which was that gap's edge as
-         * the window was, and is the cost of such a gap as the window moves on, as is the margin itself in rule 1. A
-         * producer that is disabled has no request.
+         * which rules 14 and 15 then check, and rule 4 sees that a late start only moves earlier, and goes into its gap
+         * with what it asked from. Not checked either: a lost replay of a recovery that was given up, not completed, that
+         * started inside the edge margin of a gap older than the window: it was that gap's edge as the window was, the
+         * recovery that asks again starts from the edge as the window has moved it, and that is the cost of such a gap,
+         * as is the margin itself in rule 1. A producer that is disabled has no request.
          */
         private Request checkRequestStart(Outbox.Call.Snapshot snapshot, long after) {
             long p = snapshot.producerId();
@@ -1249,8 +1251,10 @@ class DelayGapInvariantTest {
                 for (Request x : lostReplays.getOrDefault(s, Map.of()).values()) {
                     // a replay that started before the lane's gap repeated what the session had taken live before that
                     // gap began: no need of it; one that started in the edge margin of a gap older than the window was
-                    // that gap's edge as the window was, and is the cost of such a gap as the window moves on
-                    boolean inMargin = gap.from() < low && x.after() < low + margin;
+                    // that gap's edge as the window was, and a recovery that was given up (its session lost its queue
+                    // before it completed) is asked again from the edge as the window has moved it: the cost of such a
+                    // gap. A completed recovery's start is kept (Gap.asked) and not excused.
+                    boolean inMargin = gap.from() < low && x.after() < low + margin && !completed.contains(x.id());
                     if (x.producer() == p
                             && x.after() != 0
                             && x.after() >= low
@@ -1650,7 +1654,7 @@ class DelayGapInvariantTest {
                         continue;
                     }
                     var key = new LaneKey(s.n, p);
-                    var now = new LaneSnap(lane.lateSet(), lane.lateFrom(), lane.genuine());
+                    var now = new LaneSnap(lane.lateSet(), lane.lateFrom(), lane.genuine(), lane.lateAskedStarts());
                     LaneSnap prev = prevLanes.put(key, now);
                     if (prev == null || !prev.lateSet()) {
                         continue;
@@ -1667,6 +1671,34 @@ class DelayGapInvariantTest {
                                 "4 starts only earlier",
                                 "lane " + p + " of session " + s.n + ": a genuine late start" + " from "
                                         + prev.lateFrom() + " went into no gap");
+                    } else if (gap != null && !gap.afterReset() && !now.lateSet() && intoGap && prev.genuine()) {
+                        // what the late start kept of the recoveries it may hold goes with it: the recovery that covers
+                        // the gap asks again from no later than the earliest of them inside the window (rule 14), which
+                        // the gap must know of (it keeps the last eight); a full snapshot has no start to ask from. Not
+                        // a reset's gap: a reset makes the lane's gap reach back to the late start without adding what
+                        // the
+                        // late start asked from (as a lost queue's gap does), so a start the lane kept after the net's
+                        // gap
+                        // was made (the net's own recovery completing before the reset) is not in it. The net's check
+                        // puts what the reset drops inside the window, by its margin, but does not read the late start:
+                        // the
+                        // gap can begin before the window with such a start inside it, and the recovery after the reset
+                        // skips up to the edge's margin of it. Seen in runs with the window of three days only, where
+                        // it
+                        // costs nothing; left as it is, and reported.
+                        for (long at : prev.lateAsked()) {
+                            if (at != 0
+                                    && gap.from() != 0
+                                    && !gap.asked().contains(at)
+                                    && gap.asked().size() < Peek.STARTS_KEPT) {
+                                violated(
+                                        "4 starts only earlier",
+                                        "lane " + p + " of session " + s.n + ": the late start from " + prev.lateFrom()
+                                                + " went into a gap that does not ask again from " + at
+                                                + ", where a recovery it may hold started (the gap asks from "
+                                                + gap.asked() + ")");
+                            }
+                        }
                     } else if (now.lateSet() && prev.genuine() && !now.genuine()) {
                         violated(
                                 "5 genuine sticky",
@@ -1790,7 +1822,14 @@ class DelayGapInvariantTest {
     // ---- what the test reads of the machine's state
 
     /** A gap, as the test reads it; {@code asked} are the starts of the recoveries it asks for again. */
-    record GapView(long from, long seq, boolean pendingReset, boolean onlyLate, boolean fromLate, List<Long> asked) {}
+    record GapView(
+            long from,
+            long seq,
+            boolean pendingReset,
+            boolean onlyLate,
+            boolean fromLate,
+            boolean afterReset,
+            List<Long> asked) {}
 
     /** A lane, as the test reads it; {@code start} is where a recovery would have to start for it to miss nothing. */
     record LaneView(
@@ -1801,7 +1840,8 @@ class DelayGapInvariantTest {
             long lateFrom,
             boolean genuine,
             long age,
-            long start) {}
+            long start,
+            List<Long> lateAskedStarts) {}
 
     /** Reads the machine's private state by reflection: the test is in the machine's package, but not in its class. */
     static final class Peek {
@@ -1824,6 +1864,7 @@ class DelayGapInvariantTest {
         private static final Field LATE_SET = field(LANE, "lateSet");
         private static final Field LATE_FROM = field(LANE, "lateFrom");
         private static final Field GENUINE = field(LANE, "genuine");
+        private static final Field LATE_ASKED = field(LANE, "lateAsked");
         private static final Field AGE = field(LANE, "age");
         private static final Field JUMPS = field(LANE, "jumps");
         private static final Field GAP_FROM = field(GAP, "from");
@@ -1831,8 +1872,12 @@ class DelayGapInvariantTest {
         private static final Field PENDING_RESET = field(GAP, "pendingReset");
         private static final Field ONLY_LATE = field(GAP, "onlyLate");
         private static final Field FROM_LATE = field(GAP, "fromLate");
+        private static final Field AFTER_RESET = field(GAP, "afterReset");
         private static final Field ASKED = field(GAP, "asked");
         private static final Field STARTS_VALUES = field(STARTS, "values");
+        /** How many starts a {@code Starts} keeps: past them the earliest goes. */
+        static final int STARTS_KEPT = (int) getStatic(field(STARTS, "KEPT"));
+
         private static final Field TRACK_GAP = field(TRACK, "gap");
         private static final Field ACTIVE_FIELD = field(TRACK, "active");
         private static final Field FINISHED_FIELD = field(TRACK, "finished");
@@ -1897,6 +1942,14 @@ class DelayGapInvariantTest {
             }
         }
 
+        private static Object getStatic(Field field) {
+            try {
+                return requireNonNull(field.get(null));
+            } catch (IllegalAccessException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
         private static boolean getBoolean(Field field, Object owner) {
             try {
                 return field.getBoolean(owner);
@@ -1946,7 +1999,8 @@ class DelayGapInvariantTest {
                     getLong(LATE_FROM, lane),
                     getBoolean(GENUINE, lane),
                     getLong(AGE, lane),
-                    (long) invoke(LANE_START, null, lane));
+                    (long) invoke(LANE_START, null, lane),
+                    startsOf(requireNonNull(get(LATE_ASKED, lane))));
         }
 
         private static @Nullable GapView view(@Nullable Object gap) {
@@ -1958,6 +2012,7 @@ class DelayGapInvariantTest {
                             getBoolean(PENDING_RESET, gap),
                             getBoolean(ONLY_LATE, gap),
                             getBoolean(FROM_LATE, gap),
+                            getBoolean(AFTER_RESET, gap),
                             startsOf(requireNonNull(get(ASKED, gap))));
         }
 
