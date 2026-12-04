@@ -858,12 +858,20 @@ final class RecoveryMachine {
      * asks from no later than the earliest still inside the window.
      */
     private static Starts lostAsked(Track track, SessionState session, Lane lane) {
-        Starts asked = lane.lateSet ? heldAsked(lane).with(lane.lateAsked) : heldAsked(lane);
+        Starts asked = laneAsked(lane);
         Active active = track.active;
         if (active != null && !active.awaited.contains(session.info.id())) {
             asked = asked.with(active.after);
         }
         return asked;
+    }
+
+    /**
+     * What the recoveries whose messages the lane's queue may hold asked from, each, the late start's included: one
+     * that asks for them again asks from no later than the earliest still inside the window.
+     */
+    private static Starts laneAsked(Lane lane) {
+        return lane.lateSet ? heldAsked(lane).with(lane.lateAsked) : heldAsked(lane);
     }
 
     /**
@@ -3858,6 +3866,9 @@ final class RecoveryMachine {
             // passes the mark of a recovery the old queue held: what the session takes from now on may be the new
             // queue's. Where a late lane was late from goes into the gap: the queue with its backlog is going
             long held = lossStart(session, lane);
+            // the queue with what the recoveries it may hold sent goes too: the recovery after the reset asks for
+            // them again from where they asked, as after a loss
+            Starts asked = laneAsked(lane);
             if (lane.evidenceEpoch <= session.queueEpoch) {
                 forgetLateness(lane);
             }
@@ -3869,6 +3880,7 @@ final class RecoveryMachine {
                 gap = openGap(null, held, false);
                 lane.gap = gap;
             }
+            gap.asked = gap.asked.with(asked);
             if (!gap.afterReset) {
                 gap.afterReset = true;
                 session.resetMarked.add(gap);
