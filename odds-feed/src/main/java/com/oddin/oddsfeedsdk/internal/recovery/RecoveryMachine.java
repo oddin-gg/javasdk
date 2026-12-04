@@ -871,7 +871,13 @@ final class RecoveryMachine {
      */
     void alive(long producerId, long generatedAt, long markAt, Stamp received, boolean subscribed, long epoch) {
         Track track = known(producerId);
-        if (track == null || !enabled(track) || !producers.enabledIn(producerId, epoch)) {
+        if (track == null) {
+            return;
+        }
+        if (!enabled(track) || !producers.enabledIn(producerId, epoch)) {
+            if (!subscribed && generatedAt > 0 && producers.wasEnabledAt(producerId, epoch)) {
+                unsubscribedBeforeAChange(track, Math.min(markAt, received.wall()));
+            }
             return;
         }
         if (generatedAt <= 0) {
@@ -962,6 +968,21 @@ final class RecoveryMachine {
             markDown(track, StatusCause.UNSUBSCRIBED);
         }
         maybeRequest(track, mono);
+    }
+
+    /**
+     * An unsubscribed alive that came while the producer was enabled and is handled after the client disabled it, or
+     * disabled and enabled it again: it is no alive of the producer as it is now, so it sets no status, brings
+     * nothing up and gives no recovery up, but the producer had stopped sending after the last subscribed alive, and a
+     * session may have taken a message after that, so the checkpoint at the disable lies past it. The producer's gap
+     * opens from there, as the alive would have opened it handled in its place, and is joined by what the enable
+     * opens; a recovery in flight does not cover it, and one more follows.
+     *
+     * @param point the producer's clock as the alive shows it, where a gap starts when no subscribed alive came before
+     */
+    private void unsubscribedBeforeAChange(Track track, long point) {
+        openProducerGap(track, point);
+        maybeRequest(track, mono());
     }
 
     /**

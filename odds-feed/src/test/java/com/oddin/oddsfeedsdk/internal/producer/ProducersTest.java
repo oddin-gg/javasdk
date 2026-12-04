@@ -144,6 +144,41 @@ class ProducersTest {
         assertThat(producers.enableEpoch(2L)).isGreaterThan(before);
     }
 
+    @Test
+    @Timeout(60)
+    void aProducerEnabledAtAnEarlierReadingIsKnownAfterTwoChangesAndNotAfterThree() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        long enabledThen = producers.stateChanges();
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("unchanged since")
+                .isTrue();
+
+        producers.setProducerState(1L, false);
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("disabled since")
+                .isTrue();
+        long disabledThen = producers.stateChanges();
+        producers.setProducerState(1L, true);
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("disabled and enabled since: it was enabled, in an epoch it no longer is in")
+                .isTrue();
+        assertThat(producers.enabledIn(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("which enabledIn does not say")
+                .isFalse();
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, disabledThen)))
+                .as("it was disabled at the second reading")
+                .isFalse();
+
+        producers.setProducerState(1L, false);
+        assertThat(producers.wasEnabledAt(1L, producers.enableEpochAt(1L, enabledThen)))
+                .as("three changes since: not known")
+                .isFalse();
+        assertThat(producers.wasEnabledAt(99L, 0))
+                .as("a producer the list does not have")
+                .isFalse();
+    }
+
     /**
      * Between the write of a producer's new state and the raise of the count of changes, a reader sees the producer
      * enabled only with the epoch of its enabling, and what arrives then counts in no epoch the enabling makes.
