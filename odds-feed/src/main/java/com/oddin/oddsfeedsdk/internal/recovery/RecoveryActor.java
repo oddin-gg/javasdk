@@ -1263,7 +1263,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         if (held != null) {
             // from before the change, so before the alives that came after it
             machine.alive(
-                    producer, held.generatedAt(), held.markAt(), held.received(), held.subscribed(), held.enableEpoch());
+                    producer,
+                    held.generatedAt(),
+                    held.markAt(),
+                    held.received(),
+                    held.subscribed(),
+                    held.enableEpoch());
         }
         for (AliveSlot.Seen alive : slot.inOrder()) {
             machine.alive(
