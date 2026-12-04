@@ -491,6 +491,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             // change counts in its epoch
             long epoch = producers.enableEpochAt(producerId, stateChanges);
             boolean counts = producers.enabledIn(producerId, epoch);
+            // one that came while the producer was enabled, and no longer counts after a disable and an enable since,
+            // still tells the machine the producer had stopped sending
+            boolean held = !counts && !subscribed && producers.wasEnabledAt(producerId, epoch);
             var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, epoch);
             var queued = new long[] {NO_SLOT};
             alives.compute(producerId, (id, slot) -> {
@@ -511,6 +514,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     }
                 }
                 joined.add(alive, counts);
+                if (held) {
+                    joined.holdUnsubscribed(alive);
+                }
                 return joined;
             });
             if (queued[0] != NO_SLOT) {
@@ -1035,6 +1041,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         if (lowest != null && !lowest.equals(first)) {
             machine.clockSeen(producer, lowest.generatedAt(), lowest.markAt(), lowest.received(), lowest.epoch());
         }
+        AliveSlot.Seen held = slot.heldUnsubscribed();
+        if (held != null) {
+            // from before the change, so before the alives that came after it
+            machine.alive(
+                    producer, held.generatedAt(), held.markAt(), held.received(), held.subscribed(), held.epoch());
+        }
         for (AliveSlot.Seen alive : slot.inOrder()) {
             machine.alive(
                     producer, alive.generatedAt(), alive.markAt(), alive.received(), alive.subscribed(), alive.epoch());
@@ -1280,6 +1292,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         /** The alive that came first of those that count, null while none has, or since they were forgotten. */
         private @Nullable Seen first;
 
+        /**
+         * The first unsubscribed alive that came while the producer was enabled and is no alive that counts, since a
+         * disable and an enable came after it: it tells the producer had stopped sending. None for an alive of the
+         * disabled time.
+         */
+        private @Nullable Seen heldUnsubscribed;
         private @Nullable Seen latest;
         private @Nullable Seen lastSubscribedBeforeUnsubscribed;
         private @Nullable Seen firstUnsubscribed;
@@ -1317,7 +1335,23 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         void startAgain(long id) {
             this.id = id;
             waiting = false;
+            if (heldUnsubscribed == null) {
+                // counted when it came, so the producer was enabled then
+                heldUnsubscribed = firstUnsubscribed;
+            }
             forgetStatus();
+        }
+
+        /** An unsubscribed alive of an earlier enabled period that no longer counts, for what it says of the gap. */
+        void holdUnsubscribed(Seen alive) {
+            if (heldUnsubscribed == null) {
+                heldUnsubscribed = alive;
+            }
+        }
+
+        @Nullable
+        Seen heldUnsubscribed() {
+            return heldUnsubscribed;
         }
 
         /**
