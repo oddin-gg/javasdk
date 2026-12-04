@@ -920,6 +920,7 @@ final class RecoveryMachine {
                 // disabled before this alive told the producer's clock: what it dropped came after the disable, which
                 // a start ahead of that clock, kept as the disabled start, must not pass
                 track.disabledClock = null;
+                track.revisableDisable = disabledClock;
                 capSeeds(track, pointAt(track, disabledClock));
             }
         } else if (!track.everRecovered && track.active == null) {
@@ -931,7 +932,15 @@ final class RecoveryMachine {
             if (at < track.firstPoint) {
                 track.firstPoint = at;
                 capSeeds(track, at);
+                Stamp disabled = track.revisableDisable;
+                if (disabled != null) {
+                    // the disable on the corrected clock, which lies before the first alive's receipt
+                    capSeeds(track, pointAt(track, disabled));
+                }
             }
+        } else {
+            // a later alive can no longer correct the clock: the disable stays where it was placed
+            track.revisableDisable = null;
         }
         producers.setLastMessageTimestamp(producerId, Math.max(1, received.wall()));
         if (track.inactive) {
@@ -3865,6 +3874,13 @@ final class RecoveryMachine {
          * before the first alive of a producer disabled before it, for a restart to read.
          */
         long coldStart;
+        /**
+         * {@link #disabledClock} as the first alive found it, while a later alive can still correct the clock it was
+         * placed on ({@link RecoveryMachine#alive}): the disable is placed again on each correction. Null for none,
+         * and once a recovery is in flight or has completed, which no alive corrects after.
+         */
+        @Nullable
+        Stamp revisableDisable;
         /**
          * The producer's enable epoch, {@link Producers#enableEpoch}, as of the last alive read, taken when it was
          * delivered: an alive read while the producer was disabled, or that came while it was disabled, is ignored,
