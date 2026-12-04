@@ -1311,6 +1311,43 @@ class RecoveryActorTest {
     }
 
     /**
+     * The enable's fact fails on its first read of the clock. The disabled time's gaps are open all the same, and the
+     * producer is no longer disabled for the machine: the next alive asks for the recovery. Before, the change was
+     * half made: the producer stayed disabled for the machine, and nothing was asked for again.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aFailedReadOfTheClockAtTheEnableLeavesTheGapsToTheNextAlive() throws InterruptedException {
+        var clock = new FailingOnce();
+        RecoveryActor actor = actor(FeedClock.following(clock));
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long lastSubscribed = System.currentTimeMillis();
+        disabledAfterAMessage(actor, session, lastSubscribed);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.StateChanged changed && changed.enabled()) {
+                clock.armed.set(Thread.currentThread());
+            }
+        };
+        producers.setProducerState(PRE, true);
+        awaitIdle(actor);
+        assertThat(actor.counters().factsFailed())
+                .as("the enable's fact failed")
+                .isEqualTo(1);
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, now, Stamp.of(now), true);
+
+        Request asked = api.next();
+        for (int i = 0; i < 2 && !"pre".equals(asked.producer()); i++) {
+            asked = api.next();
+        }
+        assertThat(asked.producer())
+                .as("the disabled time recovered at the next alive")
+                .isEqualTo("pre");
+    }
+
+    /**
      * Enables {@code producer} on a thread of its own, held once the state is written until {@code release}, before
      * the count of changes is raised and the change's fact posted; {@code written} is counted down there.
      */
