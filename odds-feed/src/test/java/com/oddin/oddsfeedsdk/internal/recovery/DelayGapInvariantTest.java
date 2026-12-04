@@ -52,6 +52,13 @@ import org.junit.jupiter.params.provider.MethodSource;
  * snapshot completes; the others two sessions that receive everything. The machine runs as the actor runs it, with no
  * actor thread; what the test reads of its state it reads by reflection.
  *
+ * <p>Each seed also runs with the producers' stateful recovery window of one, two, three or five minutes instead of
+ * three days (a drawn one, from a random source of its own), so that the silences of the API, its refusals and its slow
+ * retries leave gaps older than the window: the clamp of a recovery's start to the window, the edge margin, and the
+ * retry from where a recovery that a session may hold asked are reached. In a run with clocks off, one producer in
+ * three is ahead of the SDK by about its window, where a start before the window is asked for from the margin past the
+ * window's start, after the SDK's clock.
+ *
  * <p>After every fact, and after every tick, the rules below are checked:
  *
  * <ol>
@@ -78,18 +85,32 @@ import org.junit.jupiter.params.provider.MethodSource;
  *   <li>Liveness: at a calm end every producer is up, with no lane late or with a gap.
  *   <li>No loop: at a calm end, at most one delay recovery per lane after its last genuine lateness; a retry of one
  *       that did not complete counts with it.
- *   <li>No point ahead: no resume point, checkpoint or recovery start lies after the producer's clock or the SDK's.
+ *   <li>No point ahead: no resume point, checkpoint or recovery start lies after the producer's clock or the SDK's,
+ *       but for a producer ahead of the SDK by about its window, whose start before the window is asked for from the
+ *       margin past the window's start.
+ *   <li>No start before the window: the API refuses one.
+ *   <li>No skip inside the window: a recovery starts after no start inside the window of a gap it covers, or of a
+ *       recovery that gap asks for again; only a gap that began before the window, whose edge margin is the documented
+ *       cost, is asked for from past its start.
+ *   <li>No skip of a lost replay: a recovery starts after no start inside the window of a recovery whose replay a
+ *       session it waits for lost with its queue, or was sent while its queue was not bound, that lies at or after the
+ *       start of that session's gap it covers. See {@link World#checkRequestStart}.
  * </ol>
+ *
+ * <p>A message of a recovery's own that the window left out (before its start, or in the edge margin past it for a
+ * gap older than the window) is owed no more once the recovery completes: the API holds nothing of the first, and the
+ * second is the cost of such a gap.
  *
  * <p>Not modelled: the close reading the samples still queued and looking at quiet lanes (the close modelled is the
  * current one, which drops the queued samples); a sample of a live message or an alive lost to a full actor queue; a
  * recovery whose replay the queue limit cut while its snapshot complete got through, which counts as covering; a
  * session opened or closed while the feed runs; a step of the wall clock.
  *
- * <p>Sixteen seeds, each in four variants, and the named runs below, run in the normal build; the stress job runs
+ * <p>Sixteen seeds, each in eight variants (four with the window of three days, four with the short one), and the named
+ * runs below, run in the normal build; the stress job runs
  * {@code -Drecovery.invariant.seeds=N} more (default 2000) from {@code -Drecovery.invariant.from=S} (default 1000). {@code
  * -Drecovery.invariant.seed=S} runs one seed in the normal build, its variant chosen with {@code
- * -Drecovery.invariant.eager} and {@code -Drecovery.invariant.clocks}; {@code -Drecovery.invariant.verbose} prints the
+ * -Drecovery.invariant.eager}, {@code -Drecovery.invariant.clocks} and {@code -Drecovery.invariant.short}; {@code -Drecovery.invariant.verbose} prints the
  * whole step list of a failing run, not only its last 400 seconds.
  */
 // a rule broken can make a run go on to its end; each is bounded all the same
@@ -109,7 +130,8 @@ class DelayGapInvariantTest {
             return Stream.of(new Run(
                     seed,
                     Boolean.getBoolean("recovery.invariant.eager"),
-                    Boolean.getBoolean("recovery.invariant.clocks")));
+                    Boolean.getBoolean("recovery.invariant.clocks"),
+                    Boolean.getBoolean("recovery.invariant.short")));
         }
         return LongStream.rangeClosed(1, FIXED_SEEDS).boxed().flatMap(Run::variants);
     }
@@ -157,17 +179,23 @@ class DelayGapInvariantTest {
     }
 
     /**
-     * One run: a seed, the safety net's settings, and whether the producers' clocks are off from the SDK's. A quarter
-     * of the seeds run a low-priority session beside a high-priority one.
+     * One run: a seed, the safety net's settings, whether the producers' clocks are off from the SDK's, and whether
+     * the producers' stateful recovery window is a few minutes long instead of three days. A quarter of the seeds run a
+     * low-priority session beside a high-priority one.
      */
-    record Run(long seed, boolean eagerNet, boolean clocks) {
+    record Run(long seed, boolean eagerNet, boolean clocks, boolean shortWindow) {
+
+        Run(long seed, boolean eagerNet, boolean clocks) {
+            this(seed, eagerNet, clocks, false);
+        }
 
         static Stream<Run> variants(long seed) {
-            return Stream.of(
-                    new Run(seed, false, false),
-                    new Run(seed, true, false),
-                    new Run(seed, false, true),
-                    new Run(seed, true, true));
+            return Stream.of(false, true)
+                    .flatMap(shortWindow -> Stream.of(
+                            new Run(seed, false, false, shortWindow),
+                            new Run(seed, true, false, shortWindow),
+                            new Run(seed, false, true, shortWindow),
+                            new Run(seed, true, true, shortWindow)));
         }
 
         boolean lowPriority() {
@@ -185,7 +213,7 @@ class DelayGapInvariantTest {
         @Override
         public String toString() {
             return "seed " + seed + (eagerNet ? ", eager net" : "") + (clocks ? ", clocks off" : "")
-                    + (lowPriority() ? ", low priority" : "");
+                    + (shortWindow ? ", short window" : "") + (lowPriority() ? ", low priority" : "");
         }
     }
 
@@ -193,8 +221,21 @@ class DelayGapInvariantTest {
 
     private static final long[] PRODUCERS = {PRE, LIVE};
 
+    /**
+     * How far past the window's start a recovery of a gap older than the window may start: a minute, at most a quarter
+     * of the window.
+     */
+    private static long edgeMargin(long window) {
+        return Math.min(Duration.ofMinutes(1).toMillis(), window / 4);
+    }
+
     /** How many deliveries a session takes a second; -1 takes all, 0 stalls in the callback it is in. */
     private static final int[] SPEEDS = {-1, 50, 4, 2, 1, 1, 0, 0};
+
+    /** The stateful recovery window of the normal runs, and of the short window's: one, two, three or five minutes. */
+    private static final int STATEFUL_WINDOW_MINUTES = 4320;
+
+    private static final int[] SHORT_WINDOWS = {1, 2, 3, 5};
 
     private static final int STEPS = 900;
     private static final int CALM_AT_LEAST = 8 * 60;
@@ -307,7 +348,23 @@ class DelayGapInvariantTest {
         }
     }
 
-    private record Request(long id, long producer, long after, long requestedAt, long mono, boolean event) {}
+    /**
+     * A recovery the machine asked for. {@code low} is the start of the API's stateful window as the request went
+     * out, by the producer's clock; {@code edgeRule} says the oldest gap the request covers began before it, so that
+     * the request may skip the edge margin past {@code low} too. {@code served} are the sessions whose gap it covers: a
+     * session that takes no snapshot complete is not told of its completion by one, but loses to the window what the
+     * recovery leaves out of it all the same.
+     */
+    private record Request(
+            long id,
+            long producer,
+            long after,
+            long requestedAt,
+            long mono,
+            boolean event,
+            long low,
+            boolean edgeRule,
+            Set<Integer> served) {}
 
     private record Answer(int at, long id, long producer, String fate) {}
 
@@ -334,6 +391,13 @@ class DelayGapInvariantTest {
         private final List<Sess> sessions = new ArrayList<>();
         /** By producer, how far its clock is ahead of the SDK's in a clocks run, behind for a negative one. */
         private final long[] skew = new long[3];
+        /** The producers' stateful recovery window. */
+        private final long window;
+        /**
+         * By session, the recoveries whose replay, all of it or a part, went with a lost queue or was sent while the
+         * session's queue was not bound, by request id: the session misses what they sent from their start (rule 14).
+         */
+        private final Map<Sess, Map<Long, Request>> lostReplays = new HashMap<>();
 
         private int seq;
         private int step;
@@ -384,7 +448,15 @@ class DelayGapInvariantTest {
             this.run = run;
             this.rnd = new Random(run.seed());
             RecoverySettings settings = run.eagerNet() ? eager() : Harness.settings();
-            this.h = new Harness(settings);
+            int windowMinutes = STATEFUL_WINDOW_MINUTES;
+            @Nullable Random windowRnd = null;
+            if (run.shortWindow()) {
+                // a random source of its own, so the other runs of the seed are what they were without it
+                windowRnd = new Random(run.seed() ^ 0x3a11L);
+                windowMinutes = SHORT_WINDOWS[windowRnd.nextInt(SHORT_WINDOWS.length)];
+            }
+            this.window = Duration.ofMinutes(windowMinutes).toMillis();
+            this.h = new Harness(settings, false, windowMinutes);
             this.m = h.machine;
             this.peek = new Peek(m);
             this.limit = settings.maxInactivity().toMillis();
@@ -393,6 +465,16 @@ class DelayGapInvariantTest {
                 var clockRnd = new Random(run.seed() ^ 0x5eedL);
                 for (long p : PRODUCERS) {
                     skew[(int) p] = (clockRnd.nextInt(81) - 40) * 1_000L;
+                }
+                if (windowRnd != null) {
+                    for (long p : PRODUCERS) {
+                        if (windowRnd.nextInt(3) == 0) {
+                            // ahead of the SDK by about the window: from the window less the margin to the window and
+                            // half a minute more, so that a start before the window lies past the SDK's clock
+                            long margin = edgeMargin(window);
+                            skew[(int) p] = window - margin + (long) (windowRnd.nextDouble() * (margin + 30_000));
+                        }
+                    }
                 }
             }
             h.onRequest = this::onRequest;
@@ -414,7 +496,8 @@ class DelayGapInvariantTest {
                 m.channelReopened(s.n, 1);
             }
             note("open sessions 1 and 2" + (run.lowPriority() ? " (high, low priority)" : "") + ", queue limit "
-                    + queueLimit + (run.clocks() ? ", producer clocks off by " + skew[1] + " and " + skew[2] : ""));
+                    + queueLimit + ", window " + window / 60_000 + " min"
+                    + (run.clocks() ? ", producer clocks off by " + skew[1] + " and " + skew[2] : ""));
         }
 
         private static RecoverySettings eager() {
@@ -624,8 +707,16 @@ class DelayGapInvariantTest {
                             continue;
                         }
                         for (Sess s : sessions) {
+                            if (!s.reached.contains(id) && r.served().contains(s.n)) {
+                                cover(s, r, true);
+                            }
                             if (s.reached.contains(id)) {
-                                cover(s, r);
+                                cover(s, r, false);
+                                // what the session lost of the producer's replays is asked for again by this one
+                                Map<Long, Request> lost = lostReplays.get(s);
+                                if (lost != null) {
+                                    lost.values().removeIf(x -> x.producer() == r.producer());
+                                }
                             }
                         }
                     }
@@ -633,12 +724,23 @@ class DelayGapInvariantTest {
             }
         }
 
-        /** What the completed recovery {@code r}, which reached the session, covers of what it was owed. */
-        private void cover(Sess s, Request r) {
+        /**
+         * What the completed recovery {@code r}, which reached the session, covers of what it was owed: what lay from
+         * its start to its request. What lay before the window's start, which the API holds nothing of, and, for a gap
+         * older than the window, what lay in the edge margin past it, is left out by the recovery as it was asked for
+         * (the documented cost of a gap older than the window): it is owed no more, and the rules below that look for a
+         * start kept for it look no further.
+         */
+        private void cover(Sess s, Request r, boolean windowOnly) {
             if (s.discarded.contains(r.id())) {
                 return;
             }
-            s.owed.removeIf(o -> o.producer == r.producer() && o.gen >= r.after() && o.gen <= r.requestedAt());
+            long margin = edgeMargin(window);
+            s.owed.removeIf(o -> o.producer == r.producer()
+                    && o.gen <= r.requestedAt()
+                    && ((!windowOnly && o.gen >= r.after())
+                            || o.gen < r.low()
+                            || (r.edgeRule() && o.gen < r.low() + margin)));
         }
 
         // ---- what happens to the world
@@ -749,11 +851,21 @@ class DelayGapInvariantTest {
                 if (it.kind() == Kind.LIVE) {
                     owe(s, it, false, true);
                     lost++;
+                } else if (it.kind() == Kind.REPLAY && !disabledSince(it.producer(), it.enq())) {
+                    loseReplay(s, it.request());
                 }
                 leaveQueue(s, it);
             }
             s.queue.clear();
             note("s" + s.n + " " + why + ": " + lost + " live lost");
+        }
+
+        /** The session lost what the recovery sent, or a part of it. */
+        private void loseReplay(Sess s, long request) {
+            Request r = requests.get(request);
+            if (r != null && !r.event()) {
+                lostReplays.computeIfAbsent(s, k -> new HashMap<>()).put(request, r);
+            }
         }
 
         private void owe(Sess s, Item it, boolean byDisable, boolean due) {
@@ -825,6 +937,9 @@ class DelayGapInvariantTest {
                 if (kind == Kind.LIVE) {
                     // published while the session has no queue: lost, and the loss's gap covers it
                     owe(s, it, false, true);
+                } else if (kind == Kind.REPLAY && !disabled[(int) producer]) {
+                    // what a recovery sends goes nowhere
+                    loseReplay(s, request);
                 }
                 return;
             }
@@ -842,6 +957,10 @@ class DelayGapInvariantTest {
             Item head = s.queue.removeFirst();
             long now = mono();
             leaveQueue(s, head);
+            if (head.kind() == Kind.REPLAY && now - head.enq() > limit + PREMISE) {
+                // a late lane's: its late start reaches back to what the recoveries it may hold asked from
+                loseReplay(s, head.request());
+            }
             if (head.kind() != Kind.LIVE) {
                 return;
             }
@@ -945,7 +1064,8 @@ class DelayGapInvariantTest {
             switch (call) {
                 case Outbox.Call.Event event -> {
                     requests.put(
-                            event.requestId(), new Request(event.requestId(), event.producerId(), 0, 0, mono(), true));
+                            event.requestId(),
+                            new Request(event.requestId(), event.producerId(), 0, 0, mono(), true, 0, false, Set.of()));
                     answers.add(new Answer(step + rnd.nextInt(3), event.requestId(), event.producerId(), fate()));
                 }
                 case Outbox.Call.Snapshot snapshot -> snapshotRequested(snapshot);
@@ -1007,10 +1127,8 @@ class DelayGapInvariantTest {
                     }
                 }
             }
-            requests.put(
-                    snapshot.requestId(),
-                    new Request(snapshot.requestId(), p, after, peek.activeRequestedAt(p), now, false));
-            checkPoint(p, "the recovery " + snapshot.requestId(), after);
+            var request = checkRequestStart(snapshot, after);
+            requests.put(snapshot.requestId(), request);
             note("request " + snapshot.requestId() + " of " + p + " from " + after
                     + (delayOnly ? " (delay only)" : ""));
             answers.add(new Answer(step + rnd.nextInt(3), snapshot.requestId(), p, fate()));
@@ -1026,6 +1144,166 @@ class DelayGapInvariantTest {
                 return 0;
             }
             return (int) Math.min(30, Math.max(0, r.requestedAt() - r.after()) / 2_000);
+        }
+
+        /**
+         * Checks where a recovery starts against the API's stateful window as the producer's clock places it as the
+         * request goes out (the alives of the model are on time, so the machine's readings of that clock are exact), and
+         * gives the request the window's start for what it covers of what was owed ({@link #cover}):
+         *
+         * <ul>
+         *   <li>rule 12, no point ahead: the start lies after neither the producer's clock nor the SDK's, but for a
+         *       producer ahead of the SDK by about its window or more, whose start before the window lies up to the
+         *       margin past the window's start, which is after the SDK's clock;
+         *   <li>rule 13, no start before the window: the API refuses one;
+         *   <li>rule 14, no skip inside the window: the start lies after neither the start of a gap it covers that
+         *       began inside the window, nor a start inside the window of a recovery that a gap it covers asks for again
+         *       ({@code Gap.asked}, which takes in what a lane held: its late start's, its lost queue's, its disabled
+         *       start's); the edge margin applies to a gap that began before the window alone;
+         *   <li>rule 15, no skip of a lost replay: the start lies after no start inside the window of a recovery whose
+         *       replay a session lost with its queue, or was sent while the session's queue was not bound, that no
+         *       completed recovery has reached the session since, and that lies at or after the start of the session's
+         *       gap the request covers: the machine must have kept that start for the gap, whatever path lost the replay.
+         *       One that started before the gap repeated what the session had taken live then (the model's replays carry
+         *       no messages of their own: a session's live messages are what rule 1 counts).
+         * </ul>
+         *
+         * <p>The replay a queue loses includes one its length limit drops after it waited longer than the maximum
+         * inactivity and the premise of rule 1: the lane is late, and its late start keeps what the recoveries it may
+         * hold asked from. A replay dropped sooner is no loss the machine can know of (a known limit, as is a replay
+         * larger than the queue).
+         *
+         * <p>Not checked, as the machine's design has it: what a lane holds without a gap - a late start with what it
+         * asked from ({@code Lane.lateAsked}), the starts of completed recoveries it may still hold ({@code
+         * Lane.owed}) - is no gap the request covers, so a request that goes out for another lane or the producer is
+         * free to start past it (the short window's runs reach this often); the lane asks for it when it opens its gap,
+         * which rules 14 and 15 then check, and rule 4 sees that a late start only moves earlier. Not checked either:
+         * a lost replay that started inside the edge margin of a gap older than the window, which was that gap's edge as
+         * the window was, and is the cost of such a gap as the window moves on, as is the margin itself in rule 1. A
+         * producer that is disabled has no request.
+         */
+        private Request checkRequestStart(Outbox.Call.Snapshot snapshot, long after) {
+            long p = snapshot.producerId();
+            long id = snapshot.requestId();
+            long covers = peek.activeCovers(p);
+            // a completion that made the machine ask for this recovery, handled in the same fact, counts
+            seeCompletions();
+            long producerNow = producerClock(p);
+            long low = producerNow - window;
+            long margin = edgeMargin(window);
+            long oldest = oldestGap(p);
+            var served = new HashSet<Integer>();
+            for (Sess s : sessions) {
+                LaneView lane = peek.lane(s.n, p);
+                if (lane != null && lane.gap() != null && lane.gap().seq() <= covers) {
+                    served.add(s.n);
+                }
+            }
+            var request = new Request(
+                    id,
+                    p,
+                    after,
+                    peek.activeRequestedAt(p),
+                    mono(),
+                    false,
+                    low,
+                    oldest != Long.MAX_VALUE && oldest < low,
+                    served);
+            if (after == 0) {
+                // a full snapshot has no start
+                return request;
+            }
+            String what = "the recovery " + id;
+            long edge = low + margin;
+            if (edge > h.now()) {
+                // a producer ahead by about its window: capped at the SDK's clock, a start before the window would
+                // stay before it
+                if (after > Math.min(producerNow, edge)) {
+                    violated(
+                            "12 no point ahead",
+                            what + " of " + p + ", " + after + ", is after the producer's clock and the margin past its"
+                                    + " window's start, " + Math.min(producerNow, edge));
+                }
+            } else {
+                checkPoint(p, what, after);
+            }
+            if (after < low) {
+                violated(
+                        "13 no start before the window",
+                        what + " of " + p + " starts at " + after + ", before the window's start " + low);
+            }
+            checkNoSkip(p, what, after, low, covers, peek.trackGap(p), "the producer's gap");
+            for (Sess s : sessions) {
+                LaneView lane = peek.lane(s.n, p);
+                if (lane != null) {
+                    checkNoSkip(p, what, after, low, covers, lane.gap(), "the gap of session " + s.n);
+                }
+            }
+            Set<Integer> awaited = peek.awaited(p);
+            for (Sess s : sessions) {
+                LaneView lane = peek.lane(s.n, p);
+                GapView gap = lane == null ? null : lane.gap();
+                if (gap == null || gap.seq() > covers || !awaited.contains(s.n)) {
+                    continue;
+                }
+                for (Request x : lostReplays.getOrDefault(s, Map.of()).values()) {
+                    // a replay that started before the lane's gap repeated what the session had taken live before that
+                    // gap began: no need of it; one that started in the edge margin of a gap older than the window was
+                    // that gap's edge as the window was, and is the cost of such a gap as the window moves on
+                    boolean inMargin = gap.from() < low && x.after() < low + margin;
+                    if (x.producer() == p
+                            && x.after() != 0
+                            && x.after() >= low
+                            && x.after() >= gap.from()
+                            && !inMargin
+                            && after > x.after()) {
+                        violated(
+                                "15 no skip of a lost replay",
+                                what + " of " + p + " starts at " + after + ", past " + x.after() + ", where recovery "
+                                        + x.id() + " started, whose replay session " + s.n
+                                        + " lost, inside the window from " + low + " (its gap starts at "
+                                        + gap.from() + " and asks again from " + gap.asked() + "; the oldest gap of the"
+                                        + " producer starts at " + oldestGap(p) + ")");
+                    }
+                }
+            }
+            return request;
+        }
+
+        /** Rule 14 for one gap: the request, which covers the gaps numbered up to {@code covers}, skips none of it. */
+        private void checkNoSkip(
+                long p, String what, long after, long low, long covers, @Nullable GapView gap, String whose) {
+            if (gap == null || gap.seq() > covers) {
+                return;
+            }
+            if (gap.from() >= low && after > gap.from()) {
+                violated(
+                        "14 no skip inside the window",
+                        what + " of " + p + " starts at " + after + ", past the start " + gap.from() + " of " + whose
+                                + ", inside the window from " + low);
+            }
+            for (long at : gap.asked()) {
+                // one before the gap's own start asked for what the session had: no need of it
+                if (at >= low && at >= gap.from() && after > at) {
+                    violated(
+                            "14 no skip inside the window",
+                            what + " of " + p + " starts at " + after + ", past " + at + ", where a recovery " + whose
+                                    + " asks for again started, inside the window from " + low);
+                }
+            }
+        }
+
+        /** The start of the oldest gap of the producer or of any of its lanes; {@link Long#MAX_VALUE} for none. */
+        private long oldestGap(long p) {
+            GapView track = peek.trackGap(p);
+            long oldest = track == null ? Long.MAX_VALUE : track.from();
+            for (Sess s : sessions) {
+                LaneView lane = peek.lane(s.n, p);
+                if (lane != null && lane.gap() != null) {
+                    oldest = Math.min(oldest, lane.gap().from());
+                }
+            }
+            return oldest;
         }
 
         private String fate() {
@@ -1221,7 +1499,7 @@ class DelayGapInvariantTest {
             s.reached.add(request);
             Request r = requests.get(request);
             if (r != null && !r.event() && completed.contains(request)) {
-                cover(s, r);
+                cover(s, r, false);
             }
         }
 
@@ -1511,8 +1789,8 @@ class DelayGapInvariantTest {
 
     // ---- what the test reads of the machine's state
 
-    /** A gap, as the test reads it. */
-    record GapView(long from, long seq, boolean pendingReset, boolean onlyLate, boolean fromLate) {}
+    /** A gap, as the test reads it; {@code asked} are the starts of the recoveries it asks for again. */
+    record GapView(long from, long seq, boolean pendingReset, boolean onlyLate, boolean fromLate, List<Long> asked) {}
 
     /** A lane, as the test reads it; {@code start} is where a recovery would have to start for it to miss nothing. */
     record LaneView(
@@ -1533,6 +1811,7 @@ class DelayGapInvariantTest {
         private static final Class<?> GAP = nested("Gap");
         private static final Class<?> ACTIVE = nested("Active");
         private static final Class<?> FINISHED = nested("Finished");
+        private static final Class<?> STARTS = nested("Starts");
 
         private static final Field SESSIONS = field(RecoveryMachine.class, "sessions");
         private static final Field TRACKS = field(RecoveryMachine.class, "tracks");
@@ -1552,6 +1831,8 @@ class DelayGapInvariantTest {
         private static final Field PENDING_RESET = field(GAP, "pendingReset");
         private static final Field ONLY_LATE = field(GAP, "onlyLate");
         private static final Field FROM_LATE = field(GAP, "fromLate");
+        private static final Field ASKED = field(GAP, "asked");
+        private static final Field STARTS_VALUES = field(STARTS, "values");
         private static final Field TRACK_GAP = field(TRACK, "gap");
         private static final Field ACTIVE_FIELD = field(TRACK, "active");
         private static final Field FINISHED_FIELD = field(TRACK, "finished");
@@ -1559,6 +1840,7 @@ class DelayGapInvariantTest {
         private static final Field LAST_ALIVE_AT = field(TRACK, "lastAliveAt");
         private static final Field COVERS = field(ACTIVE, "covers");
         private static final Field REQUESTED_AT = field(ACTIVE, "requestedAt");
+        private static final Field AWAITED = field(ACTIVE, "awaited");
         private static final Method LANE_START = method(RecoveryMachine.class, "laneStart", LANE);
         private static final Method CURRENT = method(RecoveryMachine.class, "current", SESSION, long.class);
         private static final Method OFFSET_FRESH = method(RecoveryMachine.class, "offsetFresh", TRACK, long.class);
@@ -1656,17 +1938,9 @@ class DelayGapInvariantTest {
             if (lane == null) {
                 return null;
             }
-            Object gap = get(LANE_GAP, lane);
             return new LaneView(
                     getLong(CHECKPOINT, lane),
-                    gap == null
-                            ? null
-                            : new GapView(
-                                    getLong(GAP_FROM, gap),
-                                    getLong(GAP_SEQ, gap),
-                                    getBoolean(PENDING_RESET, gap),
-                                    getBoolean(ONLY_LATE, gap),
-                                    getBoolean(FROM_LATE, gap)),
+                    view(get(LANE_GAP, lane)),
                     getLong(DISABLED_FROM, lane),
                     getBoolean(LATE_SET, lane),
                     getLong(LATE_FROM, lane),
@@ -1675,10 +1949,44 @@ class DelayGapInvariantTest {
                     (long) invoke(LANE_START, null, lane));
         }
 
+        private static @Nullable GapView view(@Nullable Object gap) {
+            return gap == null
+                    ? null
+                    : new GapView(
+                            getLong(GAP_FROM, gap),
+                            getLong(GAP_SEQ, gap),
+                            getBoolean(PENDING_RESET, gap),
+                            getBoolean(ONLY_LATE, gap),
+                            getBoolean(FROM_LATE, gap),
+                            startsOf(requireNonNull(get(ASKED, gap))));
+        }
+
+        private static List<Long> startsOf(Object starts) {
+            return LongStream.of((long[]) requireNonNull(get(STARTS_VALUES, starts)))
+                    .boxed()
+                    .toList();
+        }
+
+        /** The producer's own gap, or null for none. */
+        @Nullable
+        GapView trackGap(long producer) {
+            return view(get(TRACK_GAP, track(producer)));
+        }
+
         /** Where the producer's own gap starts, or -1 for none. */
         long trackGapFrom(long producer) {
-            Object gap = get(TRACK_GAP, track(producer));
-            return gap == null ? -1 : getLong(GAP_FROM, gap);
+            GapView gap = trackGap(producer);
+            return gap == null ? -1 : gap.from();
+        }
+
+        /** The sessions whose snapshot complete the producer's recovery in flight waits for. */
+        Set<Integer> awaited(long producer) {
+            var ids = new HashSet<Integer>();
+            for (Object id :
+                    (Iterable<?>) requireNonNull(get(AWAITED, requireNonNull(get(ACTIVE_FIELD, track(producer)))))) {
+                ids.add((Integer) id);
+            }
+            return ids;
         }
 
         long activeCovers(long producer) {
