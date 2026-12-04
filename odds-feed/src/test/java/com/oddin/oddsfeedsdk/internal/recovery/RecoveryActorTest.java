@@ -1311,6 +1311,86 @@ class RecoveryActorTest {
     }
 
     /**
+     * Prematch is up after a recovery from an hour back, its last two alives stamped four days ahead, two minutes apart and
+     * after the on-time one, so the offsets of the last minute say the producer's clock is four days ahead. The actor
+     * is held on the disable's fact: an on-time alive comes while the producer is disabled and the client enables it,
+     * and another on-time alive comes after. The disable's recovery is asked for when the enable's fact is handled,
+     * before the slot the second alive restarted: the offset of the on-time alive of the disabled time is not told
+     * yet, so the stateful recovery window, by the offsets the machine has, starts a day ahead of the producer's
+     * clock and the recovery asks from there, after what the producer sent during the disable.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anAliveOnTimeDuringADisableCorrectsTheWindowBeforeTheRecoveryOfTheDisabledTimeIsAsked()
+            throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var clock = FeedClock.following(wall);
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() - Duration.ofHours(1).toMillis());
+        var actor = new RecoveryActor(
+                producers,
+                withInactivity(Duration.ofMinutes(10), null),
+                api,
+                events(),
+                workers,
+                clock,
+                new Random(1),
+                RecoveryActor.CONTROL_CAPACITY,
+                RecoveryActor.SAMPLE_CAPACITY);
+        this.actor = actor;
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        Stamp onTime = clock.stamp();
+        actor.alive(PRE, onTime.wall(), onTime, true);
+        Request first = api.next();
+        awaitHandled(actor);
+        session.snapshotComplete(PRE, first.requestId());
+        awaitUp(PRE);
+        // twice, so that the on-time alive's offset, which a lone alive keeps, is no longer among the minute's
+        for (int i = 0; i < 2; i++) {
+            wall.advance(Duration.ofMinutes(2));
+            Stamp ahead = clock.stamp();
+            actor.alive(PRE, ahead.wall() + Duration.ofDays(4).toMillis(), ahead.wall(), ahead, true);
+            awaitHandled(actor);
+        }
+
+        var taken = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        actor.beforeHandle = fact -> {
+            if (fact instanceof RecoveryActor.Fact.StateChanged && taken.getCount() > 0) {
+                taken.countDown();
+                try {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        long disabledAt = wall.millis();
+        try {
+            producers.setProducerState(PRE, false);
+            assertThat(taken.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the disable's fact taken")
+                    .isTrue();
+            wall.advance(Duration.ofSeconds(1));
+            Stamp whileDisabled = clock.stamp();
+            actor.alive(PRE, whileDisabled.wall(), whileDisabled, true);
+            wall.advance(Duration.ofSeconds(1));
+            producers.setProducerState(PRE, true);
+            wall.advance(Duration.ofSeconds(1));
+            Stamp afterEnable = clock.stamp();
+            actor.alive(PRE, afterEnable.wall(), afterEnable, true);
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(api.next().after())
+                .as("the recovery of the disabled time asks from inside the window by the producer's real clock")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /**
      * An unsubscribed alive was delivered while the producer was enabled, and reaches the actor once the client has
      * disabled and enabled it: it counts for its offset alone, but it says the producer had stopped sending after the
      * last subscribed alive, and a session took a message after that. The recovery of the disabled time asks from that

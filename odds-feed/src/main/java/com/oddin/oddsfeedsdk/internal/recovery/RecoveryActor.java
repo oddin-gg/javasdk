@@ -1017,13 +1017,20 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     /** The producer's slot of alives to the machine, taken out of {@link #alives}, when {@code take} says so. */
     private void handOver(long producer, Predicate<AliveSlot> take) {
         var taken = new AliveSlot[1];
+        var earlier = new ArrayList<AliveSlot.Seen>();
         alives.computeIfPresent(producer, (id, slot) -> {
+            // those a restart of the slot set aside, whichever fact comes first: the offsets the machine has before it
+            // handles what was queued after the alives that told them
+            earlier.addAll(slot.takeEarlier());
             if (!take.test(slot)) {
                 return slot;
             }
             taken[0] = slot;
             return null;
         });
+        for (AliveSlot.Seen alive : earlier) {
+            machine.offsetSeen(producer, alive.generatedAt(), alive.received());
+        }
         AliveSlot slot = taken[0];
         if (slot == null) {
             return;
@@ -1298,6 +1305,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
          * disabled time.
          */
         private @Nullable Seen heldUnsubscribed;
+        /**
+         * The alives {@link #startAgain} set aside, oldest first, the newest {@link RecoveryMachine#OFFSETS_KEPT}:
+         * their offsets are told by the fact queued for the slot before, which finds the slot started again and has
+         * nothing else of it to hand over.
+         */
+        private final ArrayDeque<Seen> earlier = new ArrayDeque<>();
+
         private @Nullable Seen latest;
         private @Nullable Seen lastSubscribedBeforeUnsubscribed;
         private @Nullable Seen firstUnsubscribed;
@@ -1339,6 +1353,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                 // counted when it came, so the producer was enabled then
                 heldUnsubscribed = firstUnsubscribed;
             }
+            // the offsets of what came before are told by the fact queued for the slot's earlier id, which comes before
+            // any queued since, and not again with this slot's
+            earlier.addAll(all);
+            while (earlier.size() > RecoveryMachine.OFFSETS_KEPT) {
+                earlier.removeFirst();
+            }
+            all.clear();
             forgetStatus();
         }
 
@@ -1352,6 +1373,16 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         @Nullable
         Seen heldUnsubscribed() {
             return heldUnsubscribed;
+        }
+
+        /** The alives {@link #startAgain} set aside, taken: none the next time. */
+        List<Seen> takeEarlier() {
+            if (earlier.isEmpty()) {
+                return List.of();
+            }
+            var taken = List.copyOf(earlier);
+            earlier.clear();
+            return taken;
         }
 
         /**
