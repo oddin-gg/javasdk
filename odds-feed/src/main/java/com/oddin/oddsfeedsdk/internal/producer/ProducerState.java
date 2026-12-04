@@ -14,6 +14,7 @@ import org.jspecify.annotations.Nullable;
  * @param enableEpoch raised each time the producer is enabled or disabled, in the same write: see {@link
  *     Producers#enableEpoch}
  * @param previousEnableEpoch the enable epoch it had before, in the same write: see {@link Producers#enabledIn}
+ * @param earlierEnableEpoch the one before that: see {@link Producers#wasEnabledAt}
  * @param down whether the feed has it down; every producer starts down, as in 0.0.x
  * @param resumePoint where a recovery would have to start for the sessions to miss nothing, epoch
  *     millis by the producer's clock, 0 for a full snapshot, {@link #NO_RESUME_POINT} until the
@@ -31,6 +32,7 @@ record ProducerState(
         boolean enabled,
         long enableEpoch,
         long previousEnableEpoch,
+        long earlierEnableEpoch,
         boolean down,
         long lastMessageTimestamp,
         long lastProcessedMessageGenTimestamp,
@@ -57,6 +59,7 @@ record ProducerState(
                 value,
                 epoch,
                 enableEpoch,
+                previousEnableEpoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -77,6 +80,7 @@ record ProducerState(
                 enabled,
                 enableEpoch,
                 previousEnableEpoch,
+                earlierEnableEpoch,
                 value,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -97,6 +101,7 @@ record ProducerState(
                 enabled,
                 enableEpoch,
                 previousEnableEpoch,
+                earlierEnableEpoch,
                 down,
                 value,
                 lastProcessedMessageGenTimestamp,
@@ -117,6 +122,7 @@ record ProducerState(
                 enabled,
                 enableEpoch,
                 previousEnableEpoch,
+                earlierEnableEpoch,
                 down,
                 lastMessageTimestamp,
                 value,
@@ -137,6 +143,7 @@ record ProducerState(
                 enabled,
                 enableEpoch,
                 previousEnableEpoch,
+                earlierEnableEpoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -157,6 +164,7 @@ record ProducerState(
                 enabled,
                 enableEpoch,
                 previousEnableEpoch,
+                earlierEnableEpoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
@@ -177,6 +185,7 @@ record ProducerState(
                 enabled,
                 enableEpoch,
                 previousEnableEpoch,
+                earlierEnableEpoch,
                 down,
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,

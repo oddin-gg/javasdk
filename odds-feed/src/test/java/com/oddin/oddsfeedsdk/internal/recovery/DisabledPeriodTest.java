@@ -968,6 +968,38 @@ class DisabledPeriodTest {
     }
 
     /**
+     * An unsubscribed alive is delivered while the producer is enabled and handled only after the client has disabled
+     * and enabled it: the producer stopped sending after its last subscribed alive, and a session took a message of
+     * the producer's after that, so the checkpoint at the disable lies past the gap the alive tells of. The recovery
+     * of the disabled time asks from that checkpoint, and nothing asks from the last subscribed alive.
+     */
+    @Test
+    @Timeout(60)
+    void anUnsubscribedAliveDeliveredBeforeADisableAndAnEnableStillOpensTheGapFromTheLastSubscribedAlive() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long lastSubscribed = feed.now();
+        int before = feed.snapshots(LIVE).size();
+        feed.advance(Duration.ofSeconds(3));
+        long epoch = feed.producers.enableEpoch(LIVE);
+        long generated = feed.now();
+        Stamp delivered = feed.feedClock.stamp();
+        feed.advance(Duration.ofSeconds(3));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.advance(Duration.ofSeconds(3));
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.machine.alive(LIVE, generated, generated, delivered, false, epoch);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+
+        assertThat(feed.snapshots(LIVE).subList(before, feed.snapshots(LIVE).size()))
+                .as("a recovery from the last subscribed alive, which the unsubscribed alive says the producer missed")
+                .anyMatch(call -> call.after() == null || !call.after().isAfter(Instant.ofEpochMilli(lastSubscribed)));
+    }
+
+    /**
      * The producer's clock runs ten seconds behind the SDK's, and it is disabled and enabled before its first alive,
      * which is stamped far ahead and so says nothing of the clock; the session's channel is lost, so nothing is asked
      * for. An accurate alive then shows the clock, and the channel returns: the recovery starts at the disable on the

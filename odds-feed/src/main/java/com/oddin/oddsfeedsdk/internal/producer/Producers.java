@@ -90,6 +90,7 @@ public final class Producers implements ProducerManager {
                             producer.isActive(),
                             0,
                             0,
+                            0,
                             true,
                             0,
                             0,
@@ -277,6 +278,29 @@ public final class Producers implements ProducerManager {
      */
     public long enableEpochAt(long id, long stateChanges) {
         return Math.min(enableEpoch(id), stateChanges);
+    }
+
+    /**
+     * Whether the producer was enabled when {@link #stateChanges} was {@code epoch}, as far as the last three changes
+     * tell: {@link #enabledIn} for the last two, and, with two changes made since, the state it has now, which they
+     * restored. False for an epoch before that, with three or more made since, and for a producer the list does not
+     * have: the cautious answer. A producer enabled then has not necessarily been enabled in the epoch it has now: an
+     * alive that came then tells the producer stopped sending, though a disable and an enable since make it no alive
+     * read since the enabling.
+     */
+    public boolean wasEnabledAt(long id, long epoch) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        if (epoch >= now.enableEpoch()) {
+            return now.enabled();
+        }
+        if (epoch >= now.previousEnableEpoch()) {
+            return !now.enabled();
+        }
+        return epoch >= now.earlierEnableEpoch() && now.enabled();
     }
 
     /**

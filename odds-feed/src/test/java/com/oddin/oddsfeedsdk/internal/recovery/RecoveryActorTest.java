@@ -1311,6 +1311,46 @@ class RecoveryActorTest {
     }
 
     /**
+     * An unsubscribed alive was delivered while the producer was enabled, and reaches the actor once the client has
+     * disabled and enabled it: it counts for its offset alone, but it says the producer had stopped sending after the
+     * last subscribed alive, and a session took a message after that. The recovery of the disabled time asks from that
+     * message, and one more follows it from the last subscribed alive.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anUnsubscribedAliveDeliveredBeforeADisableAndAnEnableStillTakesTheGapFromTheLastSubscribedAlive()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long lastSubscribed = System.currentTimeMillis();
+        disabledAfterAMessage(actor, session, lastSubscribed);
+        // delivered before the disable, which is the last change
+        long delivered = producers.stateChanges() - 1;
+        producers.setProducerState(PRE, true);
+        awaitIdle(actor);
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, now, Stamp.of(now), false, delivered);
+
+        Instant lastAsked = null;
+        for (int i = 0; i < 4; i++) {
+            Request asked = api.next();
+            if (!"pre".equals(asked.producer())) {
+                continue;
+            }
+            lastAsked = asked.after();
+            if (lastAsked == null || !lastAsked.isAfter(Instant.ofEpochMilli(lastSubscribed))) {
+                break;
+            }
+            session.snapshotComplete(PRE, asked.requestId());
+        }
+        assertThat(lastAsked == null || !lastAsked.isAfter(Instant.ofEpochMilli(lastSubscribed)))
+                .as("a recovery from the last subscribed alive %s, asked from %s", lastSubscribed, lastAsked)
+                .isTrue();
+    }
+
+    /**
      * The enable's fact fails on its first read of the clock. The disabled time's gaps are open all the same, and the
      * producer is no longer disabled for the machine: the next alive asks for the recovery. Before, the change was
      * half made: the producer stayed disabled for the machine, and nothing was asked for again.
