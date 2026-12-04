@@ -295,6 +295,66 @@ class OpenFeedTest {
         }
     }
 
+    /**
+     * A session's dispatcher may still be inside a callback, about to post what the delivery came to, when the feed
+     * is told to stop; the actor reads that sample before the session's lanes go only if the session is closed to it
+     * after the dispatcher's last post. Stopping the feed closes no session; waiting for it does, once each
+     * dispatcher has ended.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aSessionIsClosedToTheActorOnlyOnceItsDispatcherHasEnded() throws Exception {
+        try (var api = FakeRestServer.start()) {
+            var configuration = configuration(api);
+            var core = FeedCore.start(configuration, new EventsDispatcher(new Quiet(), null, id -> null), client -> {});
+            try {
+                var plan = plan(core, false);
+                var thread =
+                        "oddsfeed-session-" + plan.sessions().getFirst().spec().id();
+                var open = OpenFeed.build(core, plan, configuration);
+                var actor = requireNonNull(open.actor());
+                var closures = new AtomicInteger();
+                var dispatcherRanAtClosure = new AtomicBoolean();
+                var marker = new CountDownLatch(1);
+                Actors.beforeEachFact(actor, (Consumer<String>) fact -> {
+                    if (fact.equals("Closed")) {
+                        closures.incrementAndGet();
+                        dispatcherRanAtClosure.set(Thread.getAllStackTraces().keySet().stream()
+                                .anyMatch(
+                                        each -> each.isAlive() && each.getName().equals(thread)));
+                    } else if (fact.equals("Connection")) {
+                        marker.countDown();
+                    }
+                });
+                actor.start();
+                open.sessions().forEach(dispatcher -> dispatcher.start());
+
+                open.stop();
+                // an essential fact posted after the stop is handled after every one the stop posted
+                actor.up();
+                assertThat(marker.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                        .as("the actor took the fact posted after the stop")
+                        .isTrue();
+                assertThat(closures).as("sessions closed by the stop").hasValue(0);
+
+                // what the stop of a started feed does, which this one, built and not opened, does not
+                open.sessions().forEach(dispatcher -> dispatcher.stop());
+                assertThat(open.awaitStop(
+                                System.nanoTime() + Duration.ofSeconds(10).toNanos()))
+                        .as("every thread ended")
+                        .isTrue();
+                assertThat(closures)
+                        .as("sessions closed once the dispatchers ended")
+                        .hasValue(1);
+                assertThat(dispatcherRanAtClosure)
+                        .as("the dispatcher still ran as its session was closed")
+                        .isFalse();
+            } finally {
+                core.close();
+            }
+        }
+    }
+
     @Test
     void anOpenFeedKeepsOneNonDaemonThreadFromItsStartToItsClose() throws Exception {
         try (var broker = FakeFeed.start();
