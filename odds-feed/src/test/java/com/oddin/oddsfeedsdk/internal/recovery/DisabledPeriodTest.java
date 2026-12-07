@@ -1103,6 +1103,59 @@ class DisabledPeriodTest {
     }
 
     /**
+     * The client's start lies ahead of the producer's clock, and the producer is disabled and enabled twice before its
+     * first alive: the first disable's start is kept, and the first recovery asks from no later than it, not from the
+     * second disable, which would skip what the producer sent between the two.
+     */
+    @Test
+    @Timeout(60)
+    void aSecondDisableBeforeTheFirstAliveKeepsTheFirstDisablesStart() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long firstDisabledAt = feed.now();
+        for (int i = 0; i < 2; i++) {
+            feed.producers.setProducerState(LIVE, false);
+            feed.advance(Duration.ofSeconds(1));
+            feed.producers.setProducerState(LIVE, true);
+            feed.advance(Duration.ofSeconds(1));
+        }
+
+        feed.alive(LIVE);
+
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from the first disable")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(firstDisabledAt));
+    }
+
+    /**
+     * A producer disabled before its first alive holds its published point at the cold start until that alive places
+     * the disable on its clock. Once the alive has come and the recovery completed, the point moves on with the
+     * sessions, past the disable, instead of staying at the cold start for the life of the feed.
+     */
+    @Test
+    @Timeout(60)
+    void thePublishedPointOfAProducerDisabledBeforeItsFirstAliveMovesOnOnceItHasAnAlive() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofMinutes(1));
+
+        assertThat(feed.timestampForRecovery(LIVE))
+                .as("past the disable")
+                .isNotNull()
+                .isAfter(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /**
      * The client's start lies ahead of the producer's clock, which runs ten seconds behind the SDK's, and the
      * producer is disabled for half a minute before its first alive: that alive places the disable on the producer's
      * clock, ten seconds before the SDK's time of it, whether the machine handles it after the disable's fact or,

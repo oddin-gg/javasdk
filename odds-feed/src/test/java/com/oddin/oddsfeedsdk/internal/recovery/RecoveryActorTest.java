@@ -1460,6 +1460,65 @@ class RecoveryActorTest {
     }
 
     /**
+     * An unsubscribed alive is queued while the producer is enabled, and the actor is held while the client disables
+     * and enables the producer and a subscribed alive comes: the subscribed alive counts in the new epoch and starts
+     * the slot again, which forgets the unsubscribed one that counted when it came. It still says the producer had
+     * stopped sending after the last subscribed alive, and a session took a message after that: a recovery from the
+     * last subscribed alive follows the one of the disabled time.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anUnsubscribedAliveQueuedBeforeADisableAndAnEnableStillTakesTheGapOnceASubscribedAliveRestartsItsSlot()
+            throws InterruptedException {
+        RecoveryActor actor = actor(settings());
+        SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long lastSubscribed = System.currentTimeMillis();
+        actor.alive(PRE, lastSubscribed, Stamp.of(lastSubscribed), true);
+        actor.alive(LIVE, lastSubscribed, Stamp.of(lastSubscribed), true);
+        for (Request first : List.of(api.next(), api.next())) {
+            session.snapshotComplete(producerOf(first), first.requestId());
+        }
+        awaitUp(PRE);
+        Producer held = requireNonNull(producers.getProducer(PRE));
+        long later = lastSubscribed + 100;
+        // a point is never published past the producer's now
+        awaitPast(later);
+        session.processed(PRE, later + Duration.ofMinutes(1).toMillis(), later, Stamp.of(later), 0);
+        awaitTimestampForRecovery(held, Instant.ofEpochMilli(later)::equals, "the message processed");
+
+        var released = new AtomicBoolean();
+        hold(actor, session, released::get);
+        try {
+            long unsubscribedAt = System.currentTimeMillis();
+            actor.alive(PRE, unsubscribedAt, unsubscribedAt, Stamp.of(unsubscribedAt), false);
+            producers.setProducerState(PRE, false);
+            producers.setProducerState(PRE, true);
+            long subscribedAt = System.currentTimeMillis();
+            actor.alive(PRE, subscribedAt, subscribedAt, Stamp.of(subscribedAt), true);
+        } finally {
+            released.set(true);
+        }
+
+        Instant lastAsked = null;
+        for (int i = 0; i < 4; i++) {
+            Request asked = api.next();
+            if (!"pre".equals(asked.producer())) {
+                continue;
+            }
+            lastAsked = asked.after();
+            if (lastAsked == null || !lastAsked.isAfter(Instant.ofEpochMilli(lastSubscribed))) {
+                break;
+            }
+            session.snapshotComplete(PRE, asked.requestId());
+        }
+        assertThat(lastAsked == null || !lastAsked.isAfter(Instant.ofEpochMilli(lastSubscribed)))
+                .as("a recovery from the last subscribed alive %s, asked from %s", lastSubscribed, lastAsked)
+                .isTrue();
+    }
+
+    /**
      * The enable's fact fails on its first read of the clock. The disabled time's gaps are open all the same, and the
      * producer is no longer disabled for the machine: the next alive asks for the recovery. Before, the change was
      * half made: the producer stayed disabled for the machine, and nothing was asked for again.
