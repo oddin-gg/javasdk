@@ -281,14 +281,16 @@ public final class Producers implements ProducerManager {
     }
 
     /**
-     * Whether the producer was enabled when {@link #stateChanges} was {@code epoch}, as far as the last three changes
-     * tell: {@link #enabledIn} for the last two, and, with two changes made since, the state it has now, which they
-     * restored. False for an epoch before that, with three or more made since, and for a producer the list does not
-     * have: the cautious answer. A producer enabled then has not necessarily been enabled in the epoch it has now: an
-     * alive that came then tells the producer stopped sending, though a disable and an enable since make it no alive
-     * read since the enabling.
+     * Whether the producer may have been enabled when {@link #stateChanges} was {@code epoch}: the state it had then
+     * for the last three changes, {@link #enabledIn} for the last two, and, with two changes made since, the state it
+     * has now, which they restored. True for an epoch before that, with three or more made since, where it is not
+     * known: the cautious answer for whoever asks whether an alive that came then tells the producer stopped sending,
+     * which a gap opened for nothing costs a repeat to be wrong about, and one not opened skips what the producer sent.
+     * False for a producer the list does not have. A producer enabled then has not necessarily been enabled in the
+     * epoch it has now: an alive that came then tells the producer stopped sending, though a disable and an enable
+     * since make it no alive read since the enabling.
      */
-    public boolean wasEnabledAt(long id, long epoch) {
+    public boolean mayHaveBeenEnabledAt(long id, long epoch) {
         AtomicReference<ProducerState> state = producers.get(id);
         if (state == null) {
             return false;
@@ -300,7 +302,7 @@ public final class Producers implements ProducerManager {
         if (epoch >= now.previousEnableEpoch()) {
             return !now.enabled();
         }
-        return epoch >= now.earlierEnableEpoch() && now.enabled();
+        return epoch < now.earlierEnableEpoch() || now.enabled();
     }
 
     /**
