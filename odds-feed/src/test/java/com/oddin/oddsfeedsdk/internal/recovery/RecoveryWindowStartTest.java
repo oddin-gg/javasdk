@@ -1022,6 +1022,36 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with session 2's queue lost while it is late, after a delivery past what the completion owes it: that
+     * delivery settles what the recovery sent, so the lane may hold none of it any more, but the late start it
+     * began keeps where the recovery asked from. The recovery after the loss asks from there, not from the window's
+     * start and the edge's minute as they are then.
+     */
+    @Test
+    @Timeout(60)
+    void aQueueLostWhileALaneIsLateAfterARecoveryClampedToTheWindowAsksAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        sessionTwoTakesOnTimeEveryFifteenSeconds(split);
+        // stamped 23 s ago, past the 20 s the completion owes
+        split.live(2, PRE, Duration.ofSeconds(23));
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * Session 2 takes a message of the clamped recovery a long time after the recovery completed, which the machine
      * handles late, behind messages session 2 took after it: the lane has taken what the completion owed it, and the
      * message owes it the recovery again. A queue lost then asks for the recovery again from where it asked, not
