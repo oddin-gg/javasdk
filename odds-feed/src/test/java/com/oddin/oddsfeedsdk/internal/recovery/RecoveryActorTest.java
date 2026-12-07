@@ -2858,6 +2858,70 @@ class RecoveryActorTest {
     }
 
     /**
+     * Session 1's queue, of epoch 1, is lost and replaced by one of epoch 2, and a completion moves its lane's
+     * checkpoint past its last live take. A late live delivery is still queued when the close comes, and is read at
+     * it: one of the queue that was lost says nothing of the session as it is now, and the point stays where the
+     * completion moved it; one of the queue that replaced it takes the point back to where the lane held from when it
+     * was taken. The epochs are those the session's facts carry, which the actor passes on to the machine.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLateDeliveryReadAtTheCloseCountsOnlyForTheQueueItCameFrom(boolean ofTheNewQueue) throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = sessionOnesQueueLost(actor, clock, one, two);
+        List<Request> recoveries = List.of(api.next(), api.next());
+
+        clock.advance(Duration.ofSeconds(1));
+        var released = new AtomicBoolean();
+        hold(actor, one, released::get);
+        long now = clock.millis();
+        long generated = now - Duration.ofSeconds(25).toMillis();
+        one.processed(PRE, generated, generated, Stamp.of(now), ofTheNewQueue ? 2 : 1, 0, now);
+        clock.advance(Duration.ofSeconds(1));
+        for (Request recovery : recoveries) {
+            one.snapshotComplete(producerOf(recovery), recovery.requestId());
+            two.snapshotComplete(producerOf(recovery), recovery.requestId());
+        }
+        // the completions are handled first; the close comes before the delivery is taken
+        var closer = new AtomicReference<Thread>();
+        var closing = new CountDownLatch(1);
+        var armed = new AtomicBoolean(true);
+        actor.beforeRequestPoll = () -> {
+            if (armed.compareAndSet(true, false)) {
+                closer.set(Thread.ofPlatform().start(actor::close));
+                spinUntil(actor::closeBegun);
+                closing.countDown();
+            }
+        };
+        try {
+            released.set(true);
+            assertThat(closing.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the close begun")
+                    .isTrue();
+        } finally {
+            armed.set(false);
+            released.set(true);
+        }
+        requireNonNull(closer.get()).join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+
+        assertThat(actor.running()).isFalse();
+        Instant point = requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery();
+        if (ofTheNewQueue) {
+            assertThat(point)
+                    .as("a late delivery of the new queue: where session 1's lane held from when it took it")
+                    .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+        } else {
+            assertThat(point)
+                    .as("a late delivery of the queue that was lost: no start, the point stays past the take")
+                    .isAfter(Instant.ofEpochMilli(taken));
+        }
+    }
+
+    /**
      * The feed's own order of the close: it tells the actor it is closing, closes the sessions, then closes the actor.
      * The actor still runs as it handles the closing and session 1's closure, with a late delivery of session 1 still
      * queued behind them, or taken off its queue as the actor yields to them, and a completion handled before them has
@@ -2979,6 +3043,36 @@ class RecoveryActorTest {
         clock.advance(Duration.ofSeconds(1));
         two.channelLost();
         two.channelReopened();
+        return taken;
+    }
+
+    /**
+     * As {@link #sessionTwosQueueLost}, with both sessions' queues bound in epoch 1 and session 1's, not session 2's,
+     * lost and replaced by one of epoch 2, as the transport tells.
+     */
+    private long sessionOnesQueueLost(RecoveryActor actor, MovableClock clock, SessionFacts one, SessionFacts two)
+            throws InterruptedException {
+        actor.start();
+        actor.up();
+        one.channelReopened(1);
+        two.channelReopened(1);
+        alivesOfBoth(actor, clock);
+        for (Request first : List.of(api.next(), api.next())) {
+            one.snapshotComplete(producerOf(first), first.requestId());
+            two.snapshotComplete(producerOf(first), first.requestId());
+        }
+        // handled before the clock moves: a take in a completion's millisecond counts as one before it
+        handledSoFar(actor, one);
+        clock.advance(Duration.ofSeconds(5));
+        long taken = clock.millis();
+        one.processed(PRE, taken, taken, Stamp.of(taken), 1, 0);
+        two.processed(PRE, taken, Stamp.of(taken), 0);
+        handledSoFar(actor, one);
+        clock.advance(Duration.ofSeconds(1));
+        alivesOfBoth(actor, clock);
+        clock.advance(Duration.ofSeconds(1));
+        one.channelLost(1);
+        one.channelReopened(2);
         return taken;
     }
 

@@ -686,6 +686,75 @@ class DelayGapTest {
                 .isEqualTo(-1);
     }
 
+    /**
+     * A sample taken with the offset lapsed has no age. The offset fresh again by the next look says nothing of it:
+     * the lane is not on time again for a sample that has no age.
+     */
+    @Test
+    void aSampleTakenWithTheOffsetLapsedIsNoEvidenceOnceTheOffsetIsFreshAgain() {
+        long from = lateLane();
+        // no alive: the offset lapses
+        feed.advance(Duration.ofSeconds(25));
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.machine.gapFrom(1, PRE)).as("no gap").isEqualTo(-1);
+        assertThat(lateFrom(1)).as("the late start is kept").isEqualTo(from);
+    }
+
+    /**
+     * A delivery taken before the lane's last take and handled after it does not move the last take back: the lane
+     * is not quiet for a take that is older than another it has handled.
+     */
+    @Test
+    void aDeliveryTakenBeforeTheLanesLastTakeDoesNotMoveItBack() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        Stamp earlier = feed.feedClock.stamp();
+        feed.advance(Duration.ofSeconds(25));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        Stamp later = feed.feedClock.stamp();
+
+        feed.machine.processed(1, PRE, later.wall(), later, 0);
+        feed.machine.processed(1, PRE, earlier.wall(), earlier, 0);
+        feed.advance(Duration.ofMillis(10));
+
+        assertThat(feed.machine.delayed(PRE)).as("not quiet").isFalse();
+        assertThat(keepsLateStart(1)).isFalse();
+    }
+
+    /**
+     * A late start kept from where the sessions' starts lay ahead of the producer's clock: an alive that shows the
+     * clock earlier than the first did takes the late start back to it with the starts, so what lies between is not
+     * skipped. The client's start is an hour ahead, the first alive is stamped ahead and the session's queue lost, so
+     * that nothing is asked while the late delivery is judged and the second alive corrects the clock.
+     */
+    @Test
+    void anAliveThatShowsTheProducersClockEarlierTakesALateStartBackToIt() {
+        long behind = Duration.ofSeconds(10).toMillis();
+        feed = new Harness();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                PRE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.machine.channelLost(1);
+        long firstAt = feed.now();
+        feed.machine.alive(PRE, firstAt + Duration.ofHours(1).toMillis(), firstAt, feed.feedClock.stamp(), true);
+        feed.machine.processed(1, PRE, firstAt - LATE_BY.toMillis(), feed.feedClock.stamp(), 0);
+        assertThat(lateFrom(1))
+                .as("late from the start capped at the first alive")
+                .isEqualTo(firstAt);
+
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.alive(PRE, feed.now() - behind, feed.now() - behind, feed.feedClock.stamp(), true);
+
+        assertThat(lateFrom(1))
+                .as("taken back to the clock the second alive shows")
+                .isEqualTo(firstAt - behind);
+    }
+
     /** An on-time sample with the offset lapsed before the tick is no evidence either. */
     @Test
     void anOnTimeSampleWithTheOffsetLapsedBeforeTheTickIsNoEvidence() {

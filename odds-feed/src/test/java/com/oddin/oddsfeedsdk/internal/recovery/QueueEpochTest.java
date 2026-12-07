@@ -118,6 +118,36 @@ class QueueEpochTest {
     }
 
     @Test
+    void aLateDeliveryOfTheQueueAResetIsReplacingKeepsNoLateStartWhileTheResetIsUnderWay() {
+        upOnTheFirstQueue();
+        // messages three minutes old, second by second, with the alives, until the net asks for both producers
+        int before = feed.calls.size();
+        for (int second = 1; second <= 300 && feed.calls.size() == before; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+            }
+            live(1, Duration.ofMinutes(3));
+            feed.machine.tick();
+        }
+        assertThat(feed.calls).hasSize(before + 2);
+        feed.accept(feed.lastSnapshot(PRE));
+        feed.accept(feed.lastSnapshot(LIVE));
+        assertThat(feed.resets).containsExactly(1);
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("what the lane was late from goes with the queue the reset replaces")
+                .isNull();
+
+        live(1, LATE);
+        feed.advance(Duration.ofMillis(10));
+
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("a late delivery of the queue being replaced, taken while the reset is under way")
+                .isNull();
+    }
+
+    @Test
     void aReconnectTellsTheNewQueueAndTheOldConnectionsQueueIsNoEvidence() {
         upOnTheFirstQueue();
         feed.machine.connectionDown();
