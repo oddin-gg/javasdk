@@ -1163,7 +1163,7 @@ final class RecoveryMachine {
             return;
         }
         if (!enabled(track) || !producers.enabledIn(producerId, epoch)) {
-            if (!subscribed && generatedAt > 0 && producers.wasEnabledAt(producerId, epoch)) {
+            if (!subscribed && generatedAt > 0 && producers.mayHaveBeenEnabledAt(producerId, epoch)) {
                 unsubscribedBeforeAChange(track, Math.min(markAt, received.wall()));
             }
             return;

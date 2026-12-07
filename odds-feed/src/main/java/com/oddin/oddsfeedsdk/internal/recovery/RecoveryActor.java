@@ -514,7 +514,7 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             boolean counts = producers.enabledIn(producerId, enableEpoch);
             // one that came while the producer was enabled, and no longer counts after a disable and an enable since,
             // still tells the machine the producer had stopped sending
-            boolean held = !counts && !subscribed && producers.wasEnabledAt(producerId, enableEpoch);
+            boolean held = !counts && !subscribed && producers.mayHaveBeenEnabledAt(producerId, enableEpoch);
             var alive = new AliveSlot.Seen(generatedAt, markAt, received, subscribed, enableEpoch);
             var queued = new long[] {NO_SLOT};
             alives.compute(producerId, (id, slot) -> {
