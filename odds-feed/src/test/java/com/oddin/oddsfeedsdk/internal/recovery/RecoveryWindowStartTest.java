@@ -817,6 +817,46 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * The clamped recovery is given up ten seconds after it was asked for, as the queue of session 1, whose snapshot
+     * complete it awaits, is lost. The recovery that asks again asks from where the given-up one asked, still inside
+     * the window, not from the edge ten seconds on, which would skip the first ten seconds of what it covered.
+     */
+    @Test
+    @Timeout(60)
+    void aRecoveryClampedToTheWindowGivenUpWithTheQueueItAwaitsIsAskedAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        tenSeconds(split);
+
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge ten seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /** As above, given up as the connection is lost, which gives the recovery up before the queues are. */
+    @Test
+    @Timeout(60)
+    void aRecoveryClampedToTheWindowGivenUpWithTheConnectionIsAskedAgainFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        tenSeconds(split);
+
+        split.machine.connectionDown();
+        split.machine.connectionUp();
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge ten seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * As above, with the client disabling prematch ten seconds after the clamped recovery completed, while session 2
      * may still hold what the recovery sent, which its dispatcher drops from then on, and enabling it again ten
      * seconds later. The recovery of the disabled time asks for what session 2 dropped from where the clamped one

@@ -911,15 +911,21 @@ final class RecoveryMachine {
      * @param ended the epoch of the queue lost, 0 for one not named
      */
     private void lose(Track track, SessionState session, Lane lane, long ended) {
+        int id = session.info.id();
+        Active active = track.active;
         Gap gap = openGap(lane.gap, lostFrom(track, session, lane), false);
         gap.asked = gap.asked.with(lostAsked(track, session, lane));
+        if (active != null && active.awaited.contains(id) && !active.seen.contains(id)) {
+            // the recovery waits for this session's snapshot complete, which went with its queue: it is given up next
+            // (notSeen), and the gap asks for it again from where it asked, as askedAgainFrom has the gaps it covers
+            // do; this one is numbered anew, so it is not among them
+            gap.asked = gap.asked.with(active.after);
+        }
         lane.gap = gap;
         lane.above = false;
         if (ended == 0 || lane.evidenceEpoch <= ended) {
             forgetLateness(lane);
         }
-        int id = session.info.id();
-        Active active = track.active;
         if (active != null && !active.awaited.contains(id) && gap.from <= recoveryStart(track, active)) {
             active.discarded.add(id);
         }
@@ -3063,10 +3069,32 @@ final class RecoveryMachine {
         if (active == null) {
             return;
         }
+        askedAgainFrom(track, active);
         ended(track, active, mono);
         counters.abandoned.incrementAndGet();
         LOG.info("Recovery {} of producer {} given up: {}", active.requestId, track.id, reason);
         cancelResetsAskedFor(track, active, mono, !loss, null);
+    }
+
+    /**
+     * The gaps a recovery given up covers stay open, and ask for it again from no later than it asked ({@link
+     * Gap#asked}) while that is inside the window: asked for from the window's edge as it is then, a recovery clamped
+     * to the window would never ask for what lies between its start and the edge. Before the recovery is ended, and
+     * before a lost queue or connection opens its lanes' gaps, which join these.
+     */
+    private void askedAgainFrom(Track track, Active active) {
+        Starts asked = Starts.of(active.after);
+        Gap producerGap = track.gap;
+        if (producerGap != null && producerGap.seq <= active.covers) {
+            producerGap.asked = producerGap.asked.with(asked);
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            Gap gap = lane == null ? null : lane.gap;
+            if (gap != null && gap.seq <= active.covers) {
+                gap.asked = gap.asked.with(asked);
+            }
+        }
     }
 
     /** Whether the reset asked for exactly this recovery of the producer. */
