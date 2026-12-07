@@ -1066,6 +1066,43 @@ class DisabledPeriodTest {
     }
 
     /**
+     * As above, with the session's channel up: the first alive, stamped ahead, places the disable at the SDK's clock
+     * and the recovery goes out at once, asking from there. The accurate alive that follows shows the clock, which
+     * puts the disable ten seconds earlier, and what lies between is no part of the request in flight: once it
+     * completes, one more asks from the disable on the producer's clock.
+     */
+    @Test
+    @Timeout(60)
+    void anAccurateAliveAfterARequestWentOutOnAFirstAliveStampedAheadAsksForTheDisableOnTheProducersClock() {
+        long behind = Duration.ofSeconds(10).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(5));
+        feed.machine.alive(LIVE, feed.now() + Duration.ofHours(1).toMillis(), feed.now(), feed.feedClock.stamp(), true);
+        var first = feed.lastSnapshot(LIVE);
+        assertThat(first.after())
+                .as("the request in flight asks from the disable at the SDK's clock")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt));
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.alive(LIVE, feed.now() - behind, feed.now() - behind, feed.feedClock.stamp(), true);
+
+        feed.complete(first, 1);
+
+        var more = feed.lastSnapshot(LIVE);
+        assertThat(more.requestId()).as("one more").isNotEqualTo(first.requestId());
+        assertThat(more.after())
+                .as("from the disable on the producer's clock")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt - behind));
+    }
+
+    /**
      * The client's start lies ahead of the producer's clock, which runs ten seconds behind the SDK's, and the
      * producer is disabled for half a minute before its first alive: that alive places the disable on the producer's
      * clock, ten seconds before the SDK's time of it, whether the machine handles it after the disable's fact or,

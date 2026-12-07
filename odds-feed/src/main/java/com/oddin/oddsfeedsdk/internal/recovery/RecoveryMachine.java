@@ -1232,6 +1232,20 @@ final class RecoveryMachine {
                     capSeeds(track, pointAt(track, disabled));
                 }
             }
+        } else if (!track.everRecovered && track.revisableDisable != null) {
+            // a request is in flight, asked from the disable as the first alive placed it: a later alive that shows
+            // the producer's clock earlier takes the disable back to it, and what lies between is no part of the
+            // request. A gap of the producer's from there, which the request does not cover, asks for it once the
+            // request completes
+            long at = pointAt(track, firstClock);
+            if (at < track.firstPoint) {
+                track.firstPoint = at;
+                Active active = requireNonNull(track.active);
+                long disable = unrecoveredStart(track, pointAt(track, track.revisableDisable));
+                if (disable < recoveryStart(track, active)) {
+                    track.gap = openGap(track.gap, disable, false);
+                }
+            }
         } else {
             // a later alive can no longer correct the clock: the disable stays where it was placed
             track.revisableDisable = null;
