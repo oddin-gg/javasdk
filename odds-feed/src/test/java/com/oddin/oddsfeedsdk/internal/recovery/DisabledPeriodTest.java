@@ -968,6 +968,28 @@ class DisabledPeriodTest {
     }
 
     /**
+     * The cold start of a producer disabled before its first alive counts the initial snapshot interval back from the
+     * start's stamp, not from the clock when the actor handles the start, half a minute later: the point published
+     * for a restart is the start the cold start asked from.
+     */
+    @Test
+    @Timeout(60)
+    void theColdStartIsCountedBackFromTheStampOfTheStartNotFromWhenItIsHandled() {
+        var withInterval = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(5)));
+        withInterval.open(1, MessageInterest.ALL);
+        Stamp stamped = withInterval.feedClock.stamp();
+        withInterval.advance(Duration.ofSeconds(30));
+        withInterval.producers.setProducerState(LIVE, false);
+
+        withInterval.machine.start(stamped);
+
+        assertThat(withInterval.timestampForRecovery(LIVE))
+                .as("the interval back from the start's stamp")
+                .isEqualTo(Instant.ofEpochMilli(
+                        stamped.wall() - Duration.ofMinutes(5).toMillis()));
+    }
+
+    /**
      * An unsubscribed alive is delivered while the producer is enabled and handled only after the client has disabled
      * and enabled it: the producer stopped sending after its last subscribed alive, and a session took a message of
      * the producer's after that, so the checkpoint at the disable lies past the gap the alive tells of. The recovery

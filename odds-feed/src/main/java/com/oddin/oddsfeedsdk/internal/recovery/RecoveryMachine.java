@@ -419,7 +419,9 @@ final class RecoveryMachine {
             }
         }
         for (Track track : tracks.values()) {
-            track.coldStart = gapStart(0);
+            // counted back from the start's stamp, as gapStart counts from now
+            Duration initial = settings.initialSnapshotInterval();
+            track.coldStart = initial == null ? 0 : at.wall() - initial.toMillis();
             if (track.lastAliveAt == 0 && !producers.enabledIn(track.id, track.stateEpoch)) {
                 // disabled before the start, as far as the machine was told, or since, with the fact to come: what
                 // it sends from the start is dropped until the enable, and its first alive, which comes after,
