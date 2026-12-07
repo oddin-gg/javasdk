@@ -800,6 +800,24 @@ class DelayGapTest {
     }
 
     /**
+     * A sample read at the close with the producer's clock offset lapsed has no age, and an alive still queued, handled
+     * after it, would give it one: its lane keeps where it was late from all the same.
+     */
+    @Test
+    void aSampleReadAtTheCloseWithTheOffsetLapsedKeepsItsStart() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.machine.closing();
+        // no alive: the offset has lapsed
+        feed.clock.advance(Duration.ofSeconds(25));
+        Stamp taken = feed.feedClock.stamp();
+
+        feed.machine.sampleAtClose(1, PRE, feed.now() - LATE_BY.toMillis(), taken, RecoveryMachine.NEWEST_QUEUE, 0);
+
+        assertThat(lateFrom(1)).as("where the lane held from").isEqualTo(feed.machine.checkpoint(1, PRE));
+    }
+
+    /**
      * An alive left unhandled at the close takes the point back to where a lane it would make quiet was late from:
      * the checkpoint the lane had at its last take. An alive too old to make a lane quiet takes nothing back.
      */

@@ -486,6 +486,11 @@ final class RecoveryMachine {
      * published does not pass what the queue may have dropped before it. It moves no checkpoint; where the lane held
      * from when it was taken accounts for a completion handled ahead of it. A replayed message says nothing of the
      * queue's delay.
+     *
+     * <p>With the producer's clock offset lapsed the sample has no age, and an alive still queued, which the actor
+     * handles after the samples are read, would give it one. It keeps its start all the same: a start kept for a
+     * sample that was on time costs a repeat at the restart, and one not kept for a late one skips what its queue may
+     * have dropped.
      */
     void sampleAtClose(int id, long producerId, long generatedAt, Stamp taken, long queueEpoch, long requestId) {
         SessionState session = sessions.get(id);
@@ -497,7 +502,20 @@ final class RecoveryMachine {
                 && requestId == 0
                 && generatedAt > 0
                 && current(session, queueEpoch)) {
-            observeLate(session, lane, track, generatedAt, taken, startAt(lane, taken.mono()), heldAsked(lane));
+            long from = startAt(lane, taken.mono());
+            Starts asked = heldAsked(lane);
+            if (offsetFresh(track, mono())) {
+                judge(
+                        session,
+                        lane,
+                        track,
+                        taken.wall() - generatedAt - offsetAt(track, taken),
+                        taken.mono(),
+                        from,
+                        asked);
+            } else {
+                lateFound(track, lane, from, asked, taken.mono(), false);
+            }
         }
     }
 
