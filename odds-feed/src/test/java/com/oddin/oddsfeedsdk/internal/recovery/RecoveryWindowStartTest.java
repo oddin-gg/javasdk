@@ -1022,6 +1022,152 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * Session 2 takes a message of the clamped recovery a long time after the recovery completed, which the machine
+     * handles late, behind messages session 2 took after it: the lane has taken what the completion owed it, and the
+     * message owes it the recovery again. A queue lost then asks for the recovery again from where it asked, not
+     * from where its messages began before the clamp, which has left the window.
+     */
+    @Test
+    @Timeout(60)
+    void aMessageOfARecoveryClampedToTheWindowHandledLateOwesItFromWhereItAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        Stamp taken = split.feedClock.stamp();
+        sessionTwoTakesOnTimeEveryFifteenSeconds(split);
+        // past what the completion owes: the lane holds none of it any more
+        split.live(2, PRE, Duration.ZERO);
+
+        split.machine.processed(2, PRE, split.now(), taken, clamped.requestId());
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery it may hold again asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * Session 2 discards two recoveries, the first clamped to the window and asked for earlier, the second asked ten
+     * seconds later, before the first's retry has completed: the gap keeps both starts, and the recovery that asks
+     * again once the retry completes asks from the first, still inside the window, not from the second.
+     */
+    @Test
+    @Timeout(60)
+    void twoRecoveriesDiscardedByOneLaneAreAskedAgainFromTheEarlierStartInsideTheWindow() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var first = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(first, 1);
+        tenSeconds(split);
+        // session 1 has handled an alive it took just now, which moves no checkpoint: the loss starts where the
+        // completion moved it
+        split.machine.sessionAlive(1, PRE, split.now(), Stamp.of(split.now()), false);
+        split.machine.channelLost(1);
+        split.machine.channelReopened(1);
+        var second = split.lastSnapshot(PRE);
+        assertThat(second.requestId()).as("a second recovery").isNotEqualTo(first.requestId());
+        assertThat(second.after()).as("asked from later").isAfter(first.after());
+        split.complete(second, 1);
+
+        split.machine.recoveryDiscarded(2, PRE, first.requestId());
+        var retry = split.lastSnapshot(PRE);
+        assertThat(retry.requestId()).as("the first one's retry").isNotEqualTo(second.requestId());
+        assertThat(retry.after()).as("from where the first asked").isEqualTo(first.after());
+        split.machine.recoveryDiscarded(2, PRE, second.requestId());
+        assertThat(split.lastSnapshot(PRE).requestId())
+                .as("the retry still in flight")
+                .isEqualTo(retry.requestId());
+
+        split.complete(retry, 1);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(retry.requestId());
+        assertThat(again.after())
+                .as("from the earlier of the two starts, still inside the window")
+                .isEqualTo(first.after());
+    }
+
+    /**
+     * The API refuses a recovery and its reissue completes: the refusal is over, whatever the recovery that follows
+     * is asked for.
+     */
+    @Test
+    @Timeout(60)
+    void aRefusalIsOverOnceTheReissueCompletes() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.unsubscribed(PRE);
+        var first = feed.lastSnapshot(PRE);
+        feed.refuse(first);
+        assertThat(feed.machine.refused(PRE)).as("refused").isTrue();
+        feed.advance(Duration.ofSeconds(5));
+        var reissue = feed.lastSnapshot(PRE);
+        assertThat(reissue.requestId()).as("reissued").isNotEqualTo(first.requestId());
+
+        feed.complete(reissue, 1);
+
+        assertThat(feed.machine.refused(PRE)).as("over once it completed").isFalse();
+    }
+
+    /**
+     * The safety net's recovery is refused: the net's reset is not made, its gaps close, and nothing is missing, so
+     * nothing is asked for again, and the refusal is over with the streak.
+     */
+    @Test
+    @Timeout(60)
+    void aRefusalOfARecoveryWhoseGapsClosedWithItsResetIsOver() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        // messages three minutes old, second by second, with the alives, until the net asks for both producers
+        int before = feed.calls.size();
+        for (int second = 1; second <= 300 && feed.calls.size() == before; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+            }
+            feed.live(1, PRE, Duration.ofMinutes(3));
+            feed.machine.tick();
+        }
+        assertThat(feed.calls).as("the net asked for both producers").hasSize(before + 2);
+
+        feed.refuse(feed.snapshots(PRE).getLast());
+
+        assertThat(feed.machine.gapFrom(1, PRE)).as("nothing is missing").isEqualTo(-1);
+        assertThat(feed.machine.refused(PRE)).as("over with the streak").isFalse();
+    }
+
+    /**
+     * The API refuses a recovery, the producer then goes silent for longer than the maximum inactivity, and its next
+     * alive re-arms the recovery: the refusal is over with the failures before it.
+     */
+    @Test
+    @Timeout(60)
+    void aRefusalIsOverOnceTheAliveAfterASilenceReArmsTheRecovery() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.unsubscribed(PRE);
+        feed.refuse(feed.lastSnapshot(PRE));
+        assertThat(feed.machine.refused(PRE)).as("refused").isTrue();
+        feed.advance(Duration.ofSeconds(30));
+        assertThat(feed.machine.refused(PRE))
+                .as("still, with no alive to re-arm it")
+                .isTrue();
+
+        feed.alive(PRE);
+
+        assertThat(feed.machine.refused(PRE))
+                .as("over once the alive re-armed it")
+                .isFalse();
+    }
+
+    /**
      * A high priority session 1 and a low priority session 2, and a window of an hour. Session 1 loses its queue
      * twice, thirty seconds apart, and each recovery completes on its marker: the first asks from its checkpoint, the
      * second from thirty seconds later. Session 2 took a message just before and nothing after, so its queue may

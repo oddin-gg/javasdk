@@ -4583,6 +4583,11 @@ final class RecoveryMachine {
         return lane == null ? -1 : lane.checkpoint;
     }
 
+    /** Whether the API refused a request of the producer's streak of failures, for a test. */
+    boolean refused(long producerId) {
+        return track(producerId).refused;
+    }
+
     /** How many offsets the producer keeps for the stateful recovery window's start, for a test. */
     int offsetsKept(long producerId) {
         return track(producerId).offsets.size();
