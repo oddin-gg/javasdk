@@ -1549,6 +1549,60 @@ class RecoveryMachineTest {
     }
 
     @Test
+    void factsLeftUnhandledAtTheCloseWithNoSubscribedAliveKeepAPointAColdRestartCanUse() {
+        var feed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(5)));
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        long coldStart = feed.now() - Duration.ofMinutes(5).toMillis();
+        feed.advance(Duration.ofMinutes(2));
+        // processed, but no subscribed alive of the producer yet: nothing completed a recovery
+        feed.live(1, PRE, Duration.ZERO);
+        var published = requireNonNull(feed.timestampForRecovery(PRE));
+
+        feed.machine.closing();
+        feed.machine.unhandledAtClose();
+        var persisted = feed.timestampForRecovery(PRE);
+        // 0 is a cold start to a restart: its own now minus the interval, later than what was never recovered
+        assertThat(persisted)
+                .as("not a full snapshot, which a restart reads as a cold start")
+                .isNotNull();
+        assertThat(requireNonNull(persisted).toEpochMilli())
+                .as("no later than the published point and the cold start")
+                .isLessThanOrEqualTo(Math.min(published.toEpochMilli(), coldStart));
+    }
+
+    @Test
+    void factsLeftUnhandledAtTheCloseWithNoSubscribedAliveKeepTheClientsOlderStartWithAnInterval() {
+        var feed = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(5)));
+        long seed = feed.now() - Duration.ofHours(1).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(PRE, seed);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        assertThat(feed.timestampForRecovery(PRE)).isEqualTo(Instant.ofEpochMilli(seed));
+
+        feed.machine.closing();
+        feed.machine.unhandledAtClose();
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("the client's start, older than a cold start's")
+                .isEqualTo(Instant.ofEpochMilli(seed));
+    }
+
+    @Test
+    void factsLeftUnhandledAtTheCloseWithNoSubscribedAliveAndNoIntervalPersistAFullSnapshot() {
+        var feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.advance(Duration.ofMinutes(2));
+        feed.live(1, PRE, Duration.ZERO);
+
+        feed.machine.closing();
+        feed.machine.unhandledAtClose();
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("no interval: 0 is a full snapshot to a restart as well")
+                .isNull();
+    }
+
+    @Test
     void factsLeftUnhandledAtTheCloseKeepAPointAlreadyBehindTheLastSubscribedAlive() {
         var feed = Harness.upWith(MessageInterest.ALL);
         feed.clock.advance(Duration.ofSeconds(10));
