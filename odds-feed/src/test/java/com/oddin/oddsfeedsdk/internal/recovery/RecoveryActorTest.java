@@ -2735,6 +2735,70 @@ class RecoveryActorTest {
     }
 
     /**
+     * The producer's clock offset has lapsed - no alive for twenty-five seconds - and session 1 takes a replayed
+     * message, which keeps its lane from turning quiet, and then a live one that is twenty-five seconds old by the
+     * producer's clock. A completion handled before the close moves the lane's checkpoint past its last live take. A
+     * fresh alive and the close come together: the actor reads the delivery before it handles the alive, so the
+     * lapsed offset gives it no age. It still takes the point back to where the lane held from when it took it, as
+     * with the alive handled first.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLateDeliveryReadAtTheCloseBeforeAFreshAliveTakesThePointBackThoughTheOffsetLapsed()
+            throws InterruptedException {
+        var clock = new MovableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        RecoveryActor actor = untickedActor(clock);
+        SessionFacts one = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        SessionFacts two = actor.openSession(new SessionInfo(2, MessageInterest.ALL, true), transport);
+        long taken = sessionTwosQueueLost(actor, clock, one, two);
+        List<Request> recoveries = List.of(api.next(), api.next());
+
+        // no alive meanwhile, and a replayed message of the lane's session: it is not quiet, and its offset has lapsed
+        clock.advance(Duration.ofSeconds(25));
+        long replayedAt = clock.millis();
+        one.processed(
+                PRE, replayedAt, Stamp.of(replayedAt), recoveries.getFirst().requestId());
+        handledSoFar(actor, one);
+        clock.advance(Duration.ofSeconds(1));
+        var released = new AtomicBoolean();
+        hold(actor, one, released::get);
+        long now = clock.millis();
+        one.processed(PRE, now - Duration.ofSeconds(25).toMillis(), Stamp.of(now), 0);
+        clock.advance(Duration.ofSeconds(1));
+        for (Request recovery : recoveries) {
+            one.snapshotComplete(producerOf(recovery), recovery.requestId());
+            two.snapshotComplete(producerOf(recovery), recovery.requestId());
+        }
+        // the completions are handled first; the fresh alive and the close come before the delivery is taken
+        var closer = new AtomicReference<Thread>();
+        var closing = new CountDownLatch(1);
+        var armed = new AtomicBoolean(true);
+        actor.beforeRequestPoll = () -> {
+            if (armed.compareAndSet(true, false)) {
+                alivesOfBoth(actor, clock);
+                closer.set(Thread.ofPlatform().start(actor::close));
+                spinUntil(actor::closeBegun);
+                closing.countDown();
+            }
+        };
+        try {
+            released.set(true);
+            assertThat(closing.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    .as("the close begun")
+                    .isTrue();
+        } finally {
+            armed.set(false);
+            released.set(true);
+        }
+        requireNonNull(closer.get()).join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+
+        assertThat(actor.running()).isFalse();
+        assertThat(requireNonNull(producers.getProducer(PRE)).getTimestampForRecovery())
+                .as("no later than where session 1's lane held from when it took the late delivery")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(taken));
+    }
+
+    /**
      * The feed's own order of the close: it tells the actor it is closing, closes the sessions, then closes the actor.
      * The actor still runs as it handles the closing and session 1's closure, with a late delivery of session 1 still
      * queued behind them, or taken off its queue as the actor yields to them, and a completion handled before them has
