@@ -420,19 +420,22 @@ final class RecoveryMachine {
 
     /**
      * The actor closed with facts still queued, not handled: each published resume point goes back
-     * to its producer's last subscribed alive, or to 0, a full snapshot, without one. Of those facts
-     * only an unsubscribed alive could have taken a point further back, with the gap it opens from
-     * that alive - or, with none, from a time only the fact has - and a discard of a recovery's
-     * messages, which the actor hands to {@link #discardedAtClose} before this. A session opened
-     * among them starts from the point there is or that alive, a lost queue from a checkpoint; the
-     * rest move nothing back. So the point is never ahead of what a fact left could have needed; and
-     * it only goes back, as every point does once the feed is closing.
+     * to its producer's last subscribed alive, or, without one, to the start a cold start asks from, 0,
+     * a full snapshot, with no initial snapshot interval, or that interval counted back from the feed's
+     * start ({@link Track#coldStart}). With an interval 0 is not a full snapshot to a restart but a cold
+     * start of its own, the interval back from its now, which would skip what lies between the point the
+     * producer had and that start. Of those facts only an unsubscribed alive could have taken a point
+     * further back, with the gap it opens from that alive - or, with none, from a time only the fact
+     * has - and a discard of a recovery's messages, which the actor hands to {@link #discardedAtClose}
+     * before this. A session opened among them starts from the point there is or that alive, a lost
+     * queue from a checkpoint; the rest move nothing back. So the point is never ahead of what a fact
+     * left could have needed; and it only goes back, as every point does once the feed is closing.
      */
     void unhandledAtClose() {
         for (Track track : tracks.values()) {
             // NO_POINT is below any point, so a producer with nothing published - the feed never
             // started, or no session received it, and nothing was processed - keeps the client's start
-            long floor = Math.min(track.published, track.safePoint);
+            long floor = Math.min(track.published, track.safePoint > 0 ? track.safePoint : track.coldStart);
             if (floor != track.published) {
                 LOG.warn(
                         "The recovery actor closed with facts it could not handle: producer {} resumes from {}",
