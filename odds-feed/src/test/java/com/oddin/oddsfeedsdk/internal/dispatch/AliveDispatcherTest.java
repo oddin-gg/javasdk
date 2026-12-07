@@ -257,6 +257,33 @@ class AliveDispatcherTest {
     }
 
     /**
+     * Alives of producers the list does not have, stamped a millisecond after the epoch, more than the room for runs
+     * allows: they spend none of it. The SDK's clock is 25 hours ahead of producer 2's from the start, and its alives
+     * are still a clock once three in a row move on with the time.
+     */
+    @Test
+    @Timeout(60)
+    void alivesOfProducersTheListDoesNotHaveSpendNoRoomOfTheRunsOfThoseItHas() throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        long ahead = Duration.ofHours(25).toMillis();
+        long mono = 3 * day + MONO_SHIFT;
+        AliveDispatcher dispatcher = started();
+        for (int id = 100; id < 200; id++) {
+            dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(id, true), 1), 3 * day, mono));
+        }
+        for (int i = 0; i < 3; i++) {
+            long stamp = 3 * day + i * 10_000L;
+            dispatcher.accept(alive(
+                    FeedMessages.stampedAt(FeedMessages.alive(2, true), stamp), stamp + ahead, mono + i * 10_000L));
+        }
+
+        assertThat(next()).as("the third in a row").startsWith("2 " + (3 * day + 20_000) + " ");
+        assertThat(dispatcher.unreadable())
+                .as("the hundred of unknown producers and the first two")
+                .isEqualTo(102);
+    }
+
+    /**
      * Alives more than a day behind that do not move on with the time are no clock: three stamped a millisecond
      * after the epoch ten seconds apart, then two an hour apart by their stamps and ten seconds by their receipts.
      * The alive on time after them is the first the actor has.

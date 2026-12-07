@@ -324,9 +324,14 @@ public final class AliveDispatcher implements AtReceipt, AutoCloseable {
      * more than a day behind the SDK's from the start, which no offset of its alives shows, is not refused for good:
      * from the third alive of the run on, its alives are a time, and once one is, its offset makes those after it
      * one too. A stamp far behind on its own, or a few that do not move on with the time, never reach the offsets.
-     * A clock that runs more than a day behind is taken as the producer's, as it was before the cutoff.
+     * A clock that runs more than a day behind is taken as the producer's, as it was before the cutoff. A run is
+     * followed for the producers of the list alone: the alives of an id it does not have are dropped by the actor
+     * all the same, and must not spend the room of {@link #RUNS} that the list's own producers need.
      */
     private boolean run(long producerId, long generatedAt, Stamp received) {
+        if (!offsets.isKnown(producerId)) {
+            return false;
+        }
         Run before = runs.get(producerId);
         int length = before != null
                         && generatedAt > before.generatedAt()
