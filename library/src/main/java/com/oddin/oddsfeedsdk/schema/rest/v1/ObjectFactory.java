@@ -419,6 +419,22 @@ public class ObjectFactory {
     }
 
     /**
+     * Create an instance of {@link RAHeroes }
+     *
+     */
+    public RAHeroes createHeroes() {
+        return new RAHeroes();
+    }
+
+    /**
+     * Create an instance of {@link RAHeroes.Hero }
+     *
+     */
+    public RAHeroes.Hero createHeroesHero() {
+        return new RAHeroes.Hero();
+    }
+
+    /**
      * Create an instance of {@link RAMarketVoidReasons }
      *
      */
