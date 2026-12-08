@@ -184,6 +184,27 @@ class ProducersTest {
     }
 
     /**
+     * The epoch of the third change back is the state that change wrote: with the producer disabled, enabled and
+     * disabled again, a reading at the epoch of the first disable saw it disabled, which the state it has now says.
+     */
+    @Test
+    @Timeout(60)
+    void aProducerReadAtTheEpochOfTheThirdChangeBackHadTheStateItHasNow() {
+        api.respond(PRODUCERS_PATH, 200, fixture());
+        Producers producers = new Producers(client.fetchProducers());
+        producers.setProducerState(1L, false);
+        long disabledThen = producers.enableEpoch(1L);
+        producers.setProducerState(1L, true);
+        producers.setProducerState(1L, false);
+        assertThat(producers.mayHaveBeenEnabledAt(1L, disabledThen))
+                .as("disabled then, and disabled now")
+                .isFalse();
+        assertThat(producers.mayHaveBeenEnabledAt(1L, disabledThen - 1))
+                .as("before it, not known")
+                .isTrue();
+    }
+
+    /**
      * Between the write of a producer's new state and the raise of the count of changes, a reader sees the producer
      * enabled only with the epoch of its enabling, and what arrives then counts in no epoch the enabling makes.
      */
