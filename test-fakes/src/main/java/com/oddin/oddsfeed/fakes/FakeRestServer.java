@@ -53,6 +53,7 @@ public final class FakeRestServer implements AutoCloseable {
             route("/v1/users/whoami", "rest/whoami/bookmaker_details.xml"),
             route("/v1/descriptions/producers", "rest/producers/producers.xml"),
             route("/v1/descriptions/void_reasons", "rest/void_reasons/void_reasons.xml"),
+            route("/v1/descriptions/heroes", "rest/heroes/heroes.xml"),
             route("/v1/descriptions/{lang}/markets", "rest/markets/market_descriptions.xml"),
             // the SDK reads variants into the same type as the plain list, so the same fixture fits
             route("/v1/descriptions/{lang}/markets/{id}/variants/{id}", "rest/markets/market_descriptions.xml"),

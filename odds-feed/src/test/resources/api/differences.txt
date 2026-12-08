@@ -172,6 +172,12 @@ added | ProducerManager.getProducerStatus (J)Lcom/oddin/oddsfeedsdk/mq/entities/
 added | ReplayManager.getReplayStatus ()Ljava/lang/String; | the replay player's status, as the API names it
 added | api/MarketDescriptionManager.reloadMarketVoidReasons ()Ljava/util/List; | the void reasons fetched now, whatever is held
 
+# The Dota 2 heroes, one list in no locale: default methods, so an implementation written for 0.0.x
+# compiles as it is, and a new interface for a hero.
+added | api/MarketDescriptionManager.getHeroes ()Ljava/util/List; | every Dota 2 hero, held and refreshed hourly
+added | api/MarketDescriptionManager.getHero (Ljava/lang/String;)Lcom/oddin/oddsfeedsdk/api/factories/Hero; | the hero a market's specifier names by its key, or null
+added | api/factories/Hero | a Dota 2 hero: id, name, key and the full URL of its icon
+
 # ---- feed XML classes, generated from the vendored schema
 # The schema describes what the producers send. What it dropped as legacy, the classes do not have.
 # Enum attributes keep their 0.0.x enum getter, and the number as decoded next to it.
@@ -379,6 +385,8 @@ added | schema/rest/v1/ObjectFactory.createCompetitorProfileEndpointPlayers ()Lc
 added | schema/rest/v1/ObjectFactory.createFixtureChanges (Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAFixtureChangesEndpoint;)Ljakarta/xml/bind/JAXBElement; | the jakarta.xml.bind counterpart of the javax one
 added | schema/rest/v1/ObjectFactory.createFixtureCompetitors ()Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAFixtureCompetitors; | creates a type that is new in the aligned schema
 added | schema/rest/v1/ObjectFactory.createFixturesFixture (Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAFixturesEndpoint;)Ljakarta/xml/bind/JAXBElement; | the jakarta.xml.bind counterpart of the javax one
+added | schema/rest/v1/ObjectFactory.createHeroes ()Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAHeroes; | creates a type that is new in the aligned schema
+added | schema/rest/v1/ObjectFactory.createHeroesHero ()Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAHeroes$Hero; | creates a type that is new in the aligned schema
 added | schema/rest/v1/ObjectFactory.createMarketVoidReasonsVoidReasonParam (Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAMarketVoidReasons$VoidReason$Param;)Ljakarta/xml/bind/JAXBElement; | the jakarta.xml.bind counterpart of the javax one
 added | schema/rest/v1/ObjectFactory.createMatchSummary (Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAMatchSummaryEndpoint;)Ljakarta/xml/bind/JAXBElement; | the jakarta.xml.bind counterpart of the javax one
 added | schema/rest/v1/ObjectFactory.createPlayer ()Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAPlayer; | creates a type that is new in the aligned schema
@@ -404,6 +412,8 @@ added | schema/rest/v1/RAError.setAction (Ljava/lang/String;)V | the aligned sch
 added | schema/rest/v1/RAError.setMessage (Ljava/lang/String;)V | the aligned schema declares the error action and message as text
 added | schema/rest/v1/RAError.setResponseCodeRaw (Ljava/lang/String;)V | the value as sent, next to the typed getter
 added | schema/rest/v1/RAFixtureCompetitors | the fixture competitors type of the aligned schema
+added | schema/rest/v1/RAHeroes | the Dota 2 heroes list of the vendored, not yet released schema
+added | schema/rest/v1/RAHeroes$Hero | one hero of that list
 added | schema/rest/v1/RAMarketDescription.setGroups (Ljava/lang/String;)V | every attribute has a setter now
 added | schema/rest/v1/RAPlayer | the one player type of the aligned schema
 added | schema/rest/v1/RAPlayerProfileEndpoint.getPlayer ()Lcom/oddin/oddsfeedsdk/schema/rest/v1/RAPlayer; | the player is an RAPlayer now
