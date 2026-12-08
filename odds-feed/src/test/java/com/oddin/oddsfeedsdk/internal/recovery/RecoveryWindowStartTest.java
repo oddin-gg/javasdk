@@ -1011,6 +1011,82 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * The producer's only session, which the recovery awaits, drops prematch for seventy minutes while it is disabled:
+     * its gap from there is older than the window, and the recovery the enable asks for is clamped to it. The API
+     * takes the request; ten seconds on the client disables prematch and enables it again, which renumbers the lane's
+     * gap past what the recovery covers. Prematch then says nothing for the twenty-five seconds after, the recovery is
+     * given up, and the one asked for again asks from where the given-up one asked, still inside the window, not from
+     * the edge as it is then, which would skip what the given-up one covered.
+     */
+    @Test
+    @Timeout(60)
+    void aDisableAndAnEnableWhileAClampedRecoveryTheSessionAwaitsIsInFlightAskForItFromWhereItAskedOnceItIsGivenUp() {
+        var clamped = clampedRecoveryOfADisabledTime();
+        feed.advance(Duration.ofSeconds(10));
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(PRE, true);
+
+        feed.advance(Duration.ofSeconds(25));
+        assertThat(feed.machine.inFlightRecovery(PRE))
+                .as("given up at the silence")
+                .isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge thirty-six seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /** As above, with prematch saying unsubscribed after the enable, which gives the recovery up. */
+    @Test
+    @Timeout(60)
+    void
+            aDisableAndAnEnableWhileAClampedRecoveryTheSessionAwaitsIsInFlightAskForItFromWhereItAskedOnceAnUnsubscribedAliveGivesItUp() {
+        var clamped = clampedRecoveryOfADisabledTime();
+        feed.advance(Duration.ofSeconds(10));
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(PRE, true);
+
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("given up").isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge twelve seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * One session, both producers up, prematch disabled for seventy minutes and enabled again: the session's gap from
+     * its disabled start is older than the window, and the recovery for it is clamped to the window, from its start and
+     * the edge's minute. The API takes the request. Returns it.
+     */
+    private Outbox.Call.Snapshot clampedRecoveryOfADisabledTime() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.advance(Duration.ofSeconds(10));
+        feed.live(1, PRE, Duration.ZERO);
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofMinutes(70));
+        feed.producers.setProducerState(PRE, true);
+        feed.alive(PRE);
+        var clamped = feed.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        feed.accept(clamped);
+        return clamped;
+    }
+
+    /**
      * As above, with session 2 taking nothing for half a minute after the clamped recovery completed, while it may
      * still hold what the recovery sent, and then a message on time, as session 1 does: a queue length limit may have
      * dropped what the lane held meanwhile, the clamped recovery's messages with it. The delay recovery asks from

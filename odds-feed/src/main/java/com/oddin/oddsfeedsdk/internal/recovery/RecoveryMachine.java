@@ -2096,8 +2096,14 @@ final class RecoveryMachine {
             for (SessionState session : sessions.values()) {
                 Lane lane = session.lanes.get(track.id);
                 if (lane != null && lane.disabledFrom != NOT_DISABLED) {
+                    // the gap the recovery in flight covers is numbered anew, past what it covers: it asks for the
+                    // recovery again from where it asked should it be given up, as askedAgainFrom has it do
+                    Active active = track.active;
+                    Starts inFlight = active != null && lane.gap != null && lane.gap.seq <= active.covers
+                            ? Starts.of(active.after)
+                            : Starts.NONE;
                     Gap gap = openGap(lane.gap, lane.disabledFrom, false);
-                    gap.asked = gap.asked.with(lane.disabledAsked);
+                    gap.asked = gap.asked.with(lane.disabledAsked).with(inFlight);
                     lane.gap = gap;
                     lane.disabledFrom = NOT_DISABLED;
                     lane.disabledAsked = Starts.NONE;
