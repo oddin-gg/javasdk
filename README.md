@@ -79,6 +79,17 @@ for (SportEvent tournament : sportsInfoManager.getActiveTournaments("Dota 2")) {
 }
 ```
 
+The Dota 2 heroes are one list in no locale, held and refreshed hourly. A market's specifier names a hero only by its key, such as `hero=pudge`:
+```java
+MarketDescriptionManager markets = oddsFeed.getMarketDescriptionManager();
+for (Hero hero : markets.getHeroes()) {
+    // id, name, key and the icon's full URL (null for a hero without one)
+}
+
+// null for a key the list does not have
+Hero pudge = markets.getHero("pudge");
+```
+
 ### Cache configuration (memory)
 
 The SDK keeps sport events, competitors and players in in-memory caches, bounded
