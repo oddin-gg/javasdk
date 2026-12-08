@@ -15,6 +15,7 @@ import com.oddin.oddsfeedsdk.schema.rest.v1.RACompetitorProfileEndpoint
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAError
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAFixtureChangesEndpoint
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAFixturesEndpoint
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAHeroes
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMarketDescriptions
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMarketVoidReasons
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMatchStatusDescriptions
@@ -79,6 +80,7 @@ class SchemaFixturesDecodeTest {
         "error" to RAError::class.java,
         "fixture_changes" to RAFixtureChangesEndpoint::class.java,
         "fixtures_fixture" to RAFixturesEndpoint::class.java,
+        "heroes" to RAHeroes::class.java,
         "markets" to RAMarketDescriptions::class.java,
         "match_status" to RAMatchStatusDescriptions::class.java,
         "match_summary" to RAMatchSummaryEndpoint::class.java,
