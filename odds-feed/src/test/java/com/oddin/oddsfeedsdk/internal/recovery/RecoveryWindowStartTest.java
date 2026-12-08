@@ -1054,6 +1054,42 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * Session 2 may still hold what the clamped recovery sent when the feed closes, and a late sample of its queue is
+     * read then, with the producer's clock offset lapsed: it has no age, and keeps a late start all the same. The late
+     * start keeps where the clamped recovery asked from as well: a queue lost after it asks again from there, not from
+     * the window's start and the edge's minute as they are then, which would skip what lies between.
+     */
+    @Test
+    @Timeout(60)
+    void aSampleReadAtTheCloseWithTheOffsetLapsedKeepsWhereARecoveryClampedToTheWindowAsked() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        // no alive: the offset has lapsed
+        split.advance(Duration.ofSeconds(21));
+
+        split.machine.sampleAtClose(
+                2, PRE, split.now() - 30_000, split.feedClock.stamp(), RecoveryMachine.NEWEST_QUEUE, 0);
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2 late from where the clamped recovery's messages began")
+                .isNotNull()
+                .isLessThan(requireNonNull(clamped.after()).toEpochMilli());
+        // a message handled after it, past what the completion owes the lane: it may hold none of the recovery any
+        // more, so only the late start keeps where it asked from
+        split.live(2, PRE, Duration.ZERO);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        // the producer was silent: the recovery waits for its next alive
+        split.alive(PRE);
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the recovery session 2 may have held asked")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * Session 2 takes a message every fifteen seconds after the completion, on time and stamped before the twenty
      * seconds the completion owes it, so its lane is never quiet; the last comes thirty seconds after the completion,
      * and the clock stands fifteen seconds past it.
