@@ -968,6 +968,28 @@ class DisabledPeriodTest {
     }
 
     /**
+     * The cold start of a producer disabled before its first alive counts the initial snapshot interval back from the
+     * start's stamp, not from the clock when the actor handles the start, half a minute later: the point published
+     * for a restart is the start the cold start asked from.
+     */
+    @Test
+    @Timeout(60)
+    void theColdStartIsCountedBackFromTheStampOfTheStartNotFromWhenItIsHandled() {
+        var withInterval = new Harness(Harness.withInitialSnapshotInterval(Duration.ofMinutes(5)));
+        withInterval.open(1, MessageInterest.ALL);
+        Stamp stamped = withInterval.feedClock.stamp();
+        withInterval.advance(Duration.ofSeconds(30));
+        withInterval.producers.setProducerState(LIVE, false);
+
+        withInterval.machine.start(stamped);
+
+        assertThat(withInterval.timestampForRecovery(LIVE))
+                .as("the interval back from the start's stamp")
+                .isEqualTo(Instant.ofEpochMilli(
+                        stamped.wall() - Duration.ofMinutes(5).toMillis()));
+    }
+
+    /**
      * An unsubscribed alive is delivered while the producer is enabled and handled only after the client has disabled
      * and enabled it: the producer stopped sending after its last subscribed alive, and a session took a message of
      * the producer's after that, so the checkpoint at the disable lies past the gap the alive tells of. The recovery
@@ -991,6 +1013,41 @@ class DisabledPeriodTest {
         feed.producers.setProducerState(LIVE, false);
         feed.advance(Duration.ofSeconds(1));
         feed.producers.setProducerState(LIVE, true);
+        feed.machine.alive(LIVE, generated, generated, delivered, false, epoch);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+
+        assertThat(feed.snapshots(LIVE).subList(before, feed.snapshots(LIVE).size()))
+                .as("a recovery from the last subscribed alive, which the unsubscribed alive says the producer missed")
+                .anyMatch(call -> call.after() == null || !call.after().isAfter(Instant.ofEpochMilli(lastSubscribed)));
+    }
+
+    /**
+     * As above, with the producer disabled and enabled twice before the alive is handled: three changes since the
+     * alive was delivered are more than the producer remembers, so it is not known whether it was enabled then. The
+     * alive opens the gap all the same, which costs a repeat at worst; one not opened skips what the producer sent
+     * after its last subscribed alive.
+     */
+    @Test
+    @Timeout(60)
+    void anUnsubscribedAliveDeliveredBeforeSeveralDisablesAndEnablesStillOpensTheGapFromTheLastSubscribedAlive() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        long lastSubscribed = feed.now();
+        int before = feed.snapshots(LIVE).size();
+        feed.advance(Duration.ofSeconds(3));
+        long epoch = feed.producers.enableEpoch(LIVE);
+        long generated = feed.now();
+        Stamp delivered = feed.feedClock.stamp();
+        feed.advance(Duration.ofSeconds(3));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.advance(Duration.ofSeconds(3));
+        for (int i = 0; i < 2; i++) {
+            feed.producers.setProducerState(LIVE, false);
+            feed.advance(Duration.ofSeconds(1));
+            feed.producers.setProducerState(LIVE, true);
+            feed.advance(Duration.ofSeconds(1));
+        }
         feed.machine.alive(LIVE, generated, generated, delivered, false, epoch);
         feed.complete(feed.lastSnapshot(LIVE), 1);
 
@@ -1028,6 +1085,129 @@ class DisabledPeriodTest {
         assertThat(feed.lastSnapshot(LIVE).after())
                 .as("from the disable on the producer's clock")
                 .isEqualTo(Instant.ofEpochMilli(disabledAt - behind));
+    }
+
+    /**
+     * As above, with the session's channel up: the first alive, stamped ahead, places the disable at the SDK's clock
+     * and the recovery goes out at once, asking from there. The accurate alive that follows shows the clock, which
+     * puts the disable ten seconds earlier, and what lies between is no part of the request in flight: once it
+     * completes, one more asks from the disable on the producer's clock.
+     */
+    @Test
+    @Timeout(60)
+    void anAccurateAliveAfterARequestWentOutOnAFirstAliveStampedAheadAsksForTheDisableOnTheProducersClock() {
+        long behind = Duration.ofSeconds(10).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(5));
+        feed.machine.alive(LIVE, feed.now() + Duration.ofHours(1).toMillis(), feed.now(), feed.feedClock.stamp(), true);
+        var first = feed.lastSnapshot(LIVE);
+        assertThat(first.after())
+                .as("the request in flight asks from the disable at the SDK's clock")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt));
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.alive(LIVE, feed.now() - behind, feed.now() - behind, feed.feedClock.stamp(), true);
+
+        feed.complete(first, 1);
+
+        var more = feed.lastSnapshot(LIVE);
+        assertThat(more.requestId()).as("one more").isNotEqualTo(first.requestId());
+        assertThat(more.after())
+                .as("from the disable on the producer's clock")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt - behind));
+    }
+
+    /**
+     * The client's start lies ahead of the producer's clock, and the producer is disabled and enabled twice before its
+     * first alive: the first disable's start is kept, and the first recovery asks from no later than it, not from the
+     * second disable, which would skip what the producer sent between the two.
+     */
+    @Test
+    @Timeout(60)
+    void aSecondDisableBeforeTheFirstAliveKeepsTheFirstDisablesStart() {
+        feed.producers.setProducerRecoveryFromTimestamp(
+                LIVE, feed.now() + Duration.ofHours(1).toMillis());
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long firstDisabledAt = feed.now();
+        for (int i = 0; i < 2; i++) {
+            feed.producers.setProducerState(LIVE, false);
+            feed.advance(Duration.ofSeconds(1));
+            feed.producers.setProducerState(LIVE, true);
+            feed.advance(Duration.ofSeconds(1));
+        }
+
+        feed.alive(LIVE);
+
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("from the first disable")
+                .isBeforeOrEqualTo(Instant.ofEpochMilli(firstDisabledAt));
+    }
+
+    /**
+     * A producer disabled before its first alive holds its published point at the cold start until that alive places
+     * the disable on its clock. Once the alive has come and the recovery completed, the point moves on with the
+     * sessions, past the disable, instead of staying at the cold start for the life of the feed.
+     */
+    @Test
+    @Timeout(60)
+    void thePublishedPointOfAProducerDisabledBeforeItsFirstAliveMovesOnOnceItHasAnAlive() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        long disabledAt = feed.now();
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofMinutes(1));
+
+        assertThat(feed.timestampForRecovery(LIVE))
+                .as("past the disable")
+                .isNotNull()
+                .isAfter(Instant.ofEpochMilli(disabledAt));
+    }
+
+    /**
+     * As above, with the client's start where the corrected disable lies, ten seconds before the disable by the SDK's
+     * clock: the request in flight asks from there, so the correction leaves nothing between, and no request follows
+     * the one in flight.
+     */
+    @Test
+    @Timeout(60)
+    void anAccurateAliveAfterARequestWentOutFromWhereTheCorrectedDisableLiesAsksForNothingMore() {
+        long behind = Duration.ofSeconds(10).toMillis();
+        long disabledAt = feed.now() + Duration.ofSeconds(2).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(LIVE, disabledAt - behind);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(5));
+        feed.machine.alive(LIVE, feed.now() + Duration.ofHours(1).toMillis(), feed.now(), feed.feedClock.stamp(), true);
+        var first = feed.lastSnapshot(LIVE);
+        assertThat(first.after())
+                .as("the request in flight asks from the client's start")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt - behind));
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.alive(LIVE, feed.now() - behind, feed.now() - behind, feed.feedClock.stamp(), true);
+        int asked = feed.snapshots(LIVE).size();
+
+        feed.complete(first, 1);
+
+        assertThat(feed.snapshots(LIVE)).as("nothing more asked for").hasSize(asked);
+        assertThat(feed.producers.isProducerDown(LIVE)).as("up").isFalse();
     }
 
     /**

@@ -419,7 +419,9 @@ final class RecoveryMachine {
             }
         }
         for (Track track : tracks.values()) {
-            track.coldStart = gapStart(0);
+            // counted back from the start's stamp, as gapStart counts from now
+            Duration initial = settings.initialSnapshotInterval();
+            track.coldStart = initial == null ? 0 : at.wall() - initial.toMillis();
             if (track.lastAliveAt == 0 && !producers.enabledIn(track.id, track.stateEpoch)) {
                 // disabled before the start, as far as the machine was told, or since, with the fact to come: what
                 // it sends from the start is dropped until the enable, and its first alive, which comes after,
@@ -486,6 +488,11 @@ final class RecoveryMachine {
      * published does not pass what the queue may have dropped before it. It moves no checkpoint; where the lane held
      * from when it was taken accounts for a completion handled ahead of it. A replayed message says nothing of the
      * queue's delay.
+     *
+     * <p>With the producer's clock offset lapsed the sample has no age, and an alive still queued, which the actor
+     * handles after the samples are read, would give it one. It keeps its start all the same: a start kept for a
+     * sample that was on time costs a repeat at the restart, and one not kept for a late one skips what its queue may
+     * have dropped.
      */
     void sampleAtClose(int id, long producerId, long generatedAt, Stamp taken, long queueEpoch, long requestId) {
         SessionState session = sessions.get(id);
@@ -497,7 +504,20 @@ final class RecoveryMachine {
                 && requestId == 0
                 && generatedAt > 0
                 && current(session, queueEpoch)) {
-            observeLate(session, lane, track, generatedAt, taken, startAt(lane, taken.mono()), heldAsked(lane));
+            long from = startAt(lane, taken.mono());
+            Starts asked = heldAsked(lane);
+            if (offsetFresh(track, mono())) {
+                judge(
+                        session,
+                        lane,
+                        track,
+                        taken.wall() - generatedAt - offsetAt(track, taken),
+                        taken.mono(),
+                        from,
+                        asked);
+            } else {
+                lateFound(track, lane, from, asked, taken.mono(), false);
+            }
         }
     }
 
@@ -911,15 +931,21 @@ final class RecoveryMachine {
      * @param ended the epoch of the queue lost, 0 for one not named
      */
     private void lose(Track track, SessionState session, Lane lane, long ended) {
+        int id = session.info.id();
+        Active active = track.active;
         Gap gap = openGap(lane.gap, lostFrom(track, session, lane), false);
         gap.asked = gap.asked.with(lostAsked(track, session, lane));
+        if (active != null && active.awaited.contains(id) && !active.seen.contains(id)) {
+            // the recovery waits for this session's snapshot complete, which went with its queue: it is given up next
+            // (notSeen), and the gap asks for it again from where it asked, as askedAgainFrom has the gaps it covers
+            // do; this one is numbered anew, so it is not among them
+            gap.asked = gap.asked.with(active.after);
+        }
         lane.gap = gap;
         lane.above = false;
         if (ended == 0 || lane.evidenceEpoch <= ended) {
             forgetLateness(lane);
         }
-        int id = session.info.id();
-        Active active = track.active;
         if (active != null && !active.awaited.contains(id) && gap.from <= recoveryStart(track, active)) {
             active.discarded.add(id);
         }
@@ -1157,7 +1183,7 @@ final class RecoveryMachine {
             return;
         }
         if (!enabled(track) || !producers.enabledIn(producerId, epoch)) {
-            if (!subscribed && generatedAt > 0 && producers.wasEnabledAt(producerId, epoch)) {
+            if (!subscribed && generatedAt > 0 && producers.mayHaveBeenEnabledAt(producerId, epoch)) {
                 unsubscribedBeforeAChange(track, Math.min(markAt, received.wall()));
             }
             return;
@@ -1226,6 +1252,20 @@ final class RecoveryMachine {
                     capSeeds(track, pointAt(track, disabled));
                 }
             }
+        } else if (!track.everRecovered && track.revisableDisable != null) {
+            // a request is in flight, asked from the disable as the first alive placed it: a later alive that shows
+            // the producer's clock earlier takes the disable back to it, and what lies between is no part of the
+            // request. A gap of the producer's from there, which the request does not cover, asks for it once the
+            // request completes
+            long at = pointAt(track, firstClock);
+            if (at < track.firstPoint) {
+                track.firstPoint = at;
+                Active active = requireNonNull(track.active);
+                long disable = unrecoveredStart(track, pointAt(track, track.revisableDisable));
+                if (disable < recoveryStart(track, active)) {
+                    track.gap = openGap(track.gap, disable, false);
+                }
+            }
         } else {
             // a later alive can no longer correct the clock: the disable stays where it was placed
             track.revisableDisable = null;
@@ -1239,13 +1279,21 @@ final class RecoveryMachine {
         if (subscribed) {
             track.safePoint = Math.max(track.safePoint, point);
         } else {
-            openProducerGap(track, point);
             Active active = track.active;
             if (active != null && active.accepted && received.mono() >= active.acceptedAt) {
+                // before the gap is opened, which numbers the producer's own gap anew, past what the recovery covers
+                askedAgainFrom(track, active);
+                openProducerGap(track, point);
                 // still unsubscribed after the producer took the request: it lost it, restarting say,
                 // and will send neither the snapshot nor its snapshot complete
                 giveUp(track, mono, "the producer says unsubscribed since it accepted it", false);
                 track.awaitsAlive = true;
+            } else {
+                if (active != null) {
+                    // an alive before the API took the request: the recovery still covers the gap the alive renumbers
+                    askedAgainFrom(track, active);
+                }
+                openProducerGap(track, point);
             }
             markDown(track, StatusCause.UNSUBSCRIBED);
         }
@@ -2314,6 +2362,12 @@ final class RecoveryMachine {
                 long last = Math.max(track.lastAliveAt != 0 ? track.lastAliveAt : startedAt, track.enabledAt);
                 if (!track.inactive && mono - last > settings.maxInactivity().toMillis()) {
                     track.inactive = true;
+                    Active silent = track.active;
+                    if (silent != null) {
+                        // before the gap is opened, which numbers the producer's own gap anew, past what the
+                        // recovery covers
+                        askedAgainFrom(track, silent);
+                    }
                     openProducerGap(track, track.lastAliveMark);
                     // a producer that went silent while a recovery was in flight may have lost it
                     giveUp(track, mono, "the producer sent no alive for " + settings.maxInactivity(), false);
@@ -3063,10 +3117,32 @@ final class RecoveryMachine {
         if (active == null) {
             return;
         }
+        askedAgainFrom(track, active);
         ended(track, active, mono);
         counters.abandoned.incrementAndGet();
         LOG.info("Recovery {} of producer {} given up: {}", active.requestId, track.id, reason);
         cancelResetsAskedFor(track, active, mono, !loss, null);
+    }
+
+    /**
+     * The gaps a recovery given up covers stay open, and ask for it again from no later than it asked ({@link
+     * Gap#asked}) while that is inside the window: asked for from the window's edge as it is then, a recovery clamped
+     * to the window would never ask for what lies between its start and the edge. Before the recovery is ended, and
+     * before a lost queue or connection opens its lanes' gaps, which join these.
+     */
+    private void askedAgainFrom(Track track, Active active) {
+        Starts asked = Starts.of(active.after);
+        Gap producerGap = track.gap;
+        if (producerGap != null && producerGap.seq <= active.covers) {
+            producerGap.asked = producerGap.asked.with(asked);
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            Gap gap = lane == null ? null : lane.gap;
+            if (gap != null && gap.seq <= active.covers) {
+                gap.asked = gap.asked.with(asked);
+            }
+        }
     }
 
     /** Whether the reset asked for exactly this recovery of the producer. */
@@ -4521,6 +4597,11 @@ final class RecoveryMachine {
         SessionState session = sessions.get(id);
         Lane lane = session == null ? null : session.lanes.get(producerId);
         return lane == null ? -1 : lane.checkpoint;
+    }
+
+    /** Whether the API refused a request of the producer's streak of failures, for a test. */
+    boolean refused(long producerId) {
+        return track(producerId).refused;
     }
 
     /** How many offsets the producer keeps for the stateful recovery window's start, for a test. */

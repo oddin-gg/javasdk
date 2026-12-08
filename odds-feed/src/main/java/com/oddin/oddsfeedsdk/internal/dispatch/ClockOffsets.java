@@ -93,6 +93,11 @@ public final class ClockOffsets {
         this(id -> producers.getProducer(id) != null);
     }
 
+    /** Whether the producer list has the producer. */
+    boolean isKnown(long producerId) {
+        return known.test(producerId);
+    }
+
     /**
      * @param generatedAt the alive's timestamp, epoch millis by the producer's clock
      * @param received when the SDK received it, by its own clock
