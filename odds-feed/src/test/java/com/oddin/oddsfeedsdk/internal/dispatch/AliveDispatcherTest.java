@@ -283,6 +283,26 @@ class AliveDispatcherTest {
                 .isEqualTo(102);
     }
 
+    /** An alive of a producer the list does not have, stamped more than a day behind, is logged as that. */
+    @Test
+    @Timeout(60)
+    void anAliveOfAProducerTheListDoesNotHaveStampedFarBehindIsLoggedAsOfAnUnknownProducer()
+            throws InterruptedException {
+        long day = Duration.ofDays(1).toMillis();
+        try (var log = LogCapture.of(AliveDispatcher.class)) {
+            AliveDispatcher dispatcher = started();
+            dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(100, true), 1), 3 * day, 3 * day));
+            dispatcher.accept(alive(FeedMessages.stampedAt(FeedMessages.alive(2, true), 3 * day), 3 * day, 3 * day));
+            assertThat(next()).as("a producer the list has, on time").startsWith("2 " + 3 * day + " ");
+
+            assertThat(dispatcher.unreadable()).isEqualTo(1);
+            assertThat(log.lines())
+                    .containsExactly("WARN An alive on -.-.-.alive.-.-.-.- could not be read, 1 so far: "
+                            + "java.lang.IllegalArgumentException: stamped 1, more than a day behind the SDK's clock,"
+                            + " of producer 100, which the producer list does not have");
+        }
+    }
+
     /**
      * Alives more than a day behind that do not move on with the time are no clock: three stamped a millisecond
      * after the epoch ten seconds apart, then two an hour apart by their stamps and ten seconds by their receipts.
