@@ -933,7 +933,7 @@ final class RecoveryMachine {
     private void lose(Track track, SessionState session, Lane lane, long ended) {
         int id = session.info.id();
         Active active = track.active;
-        Gap gap = openGap(lane.gap, lostFrom(track, session, lane), false);
+        Gap gap = openGap(track, lane.gap, lostFrom(track, session, lane), false);
         gap.asked = gap.asked.with(lostAsked(track, session, lane));
         if (active != null && active.awaited.contains(id) && !active.seen.contains(id)) {
             // the recovery waits for this session's snapshot complete, which went with its queue: it is given up next
@@ -1965,7 +1965,7 @@ final class RecoveryMachine {
      */
     private void retryWhatWasDropped(Track track, SessionState session, long from, Starts asked) {
         Lane lane = requireNonNull(session.lanes.get(track.id));
-        Gap gap = openGap(lane.gap, from, false);
+        Gap gap = openGap(track, lane.gap, from, false);
         gap.dropped = true;
         gap.asked = gap.asked.with(asked);
         lane.gap = gap;
@@ -2096,14 +2096,8 @@ final class RecoveryMachine {
             for (SessionState session : sessions.values()) {
                 Lane lane = session.lanes.get(track.id);
                 if (lane != null && lane.disabledFrom != NOT_DISABLED) {
-                    // the gap the recovery in flight covers is numbered anew, past what it covers: it asks for the
-                    // recovery again from where it asked should it be given up, as askedAgainFrom has it do
-                    Active active = track.active;
-                    Starts inFlight = active != null && lane.gap != null && lane.gap.seq <= active.covers
-                            ? Starts.of(active.after)
-                            : Starts.NONE;
-                    Gap gap = openGap(lane.gap, lane.disabledFrom, false);
-                    gap.asked = gap.asked.with(lane.disabledAsked).with(inFlight);
+                    Gap gap = openGap(track, lane.gap, lane.disabledFrom, false);
+                    gap.asked = gap.asked.with(lane.disabledAsked);
                     lane.gap = gap;
                     lane.disabledFrom = NOT_DISABLED;
                     lane.disabledAsked = Starts.NONE;
@@ -3328,6 +3322,19 @@ final class RecoveryMachine {
         return open;
     }
 
+    /**
+     * {@link #openGap(Gap, long, boolean)} for a gap of the producer's, which its recovery in flight may cover: a gap
+     * numbered anew is no longer covered, and should the recovery be given up it would not ask for it again from where
+     * it asked, as {@link #askedAgainFrom} has the gaps it covers do. The gap takes where the recovery asked first.
+     */
+    private Gap openGap(Track track, @Nullable Gap open, long from, boolean pendingReset) {
+        Active active = track.active;
+        if (open != null && active != null && open.seq <= active.covers) {
+            open.asked = open.asked.with(active.after);
+        }
+        return openGap(open, from, pendingReset);
+    }
+
     /** A gap's start for {@code from}: 0, a full snapshot, is the initial snapshot interval counted back from now. */
     private long gapStart(long from) {
         Duration initial = settings.initialSnapshotInterval();
@@ -3342,7 +3349,7 @@ final class RecoveryMachine {
     private void openProducerGap(Track track, long fallback) {
         long from = track.safePoint > 0 ? track.safePoint : fallback;
         if (from > 0) {
-            track.gap = openGap(track.gap, from, false);
+            track.gap = openGap(track, track.gap, from, false);
         }
     }
 
@@ -4249,7 +4256,7 @@ final class RecoveryMachine {
         boolean alone = open == null || open.onlyLate;
         long lateFrom = open != null && open.fromLate ? Math.min(lane.lateFrom, open.lateFrom) : lane.lateFrom;
         boolean netsOwn = open != null && open.pendingReset && open.from <= lane.lateFrom;
-        Gap gap = openGap(open, lane.lateFrom, netsOwn);
+        Gap gap = openGap(track, open, lane.lateFrom, netsOwn);
         gap.fromLate = true;
         gap.lateFrom = lateFrom;
         gap.onlyLate = alone;
