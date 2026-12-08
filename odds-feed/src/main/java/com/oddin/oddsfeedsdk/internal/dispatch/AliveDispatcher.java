@@ -302,10 +302,14 @@ public final class AliveDispatcher implements AtReceipt, AutoCloseable {
             // which alone would read them two days behind. Before the producer's first alive the age is the SDK's
             // clock's. Unless a run of them moves on with the time
             if (!run(alive.getProduct(), alive.getTimestamp(), received)) {
+                var behind = offsets.isKnown(alive.getProduct())
+                        ? "the SDK's clock and the producer's"
+                        : "the SDK's clock, of producer " + alive.getProduct()
+                                + ", which the producer list does not have";
                 unreadable(
                         delivery,
-                        new IllegalArgumentException("stamped " + alive.getTimestamp()
-                                + ", more than a day behind the SDK's clock and the producer's"));
+                        new IllegalArgumentException(
+                                "stamped " + alive.getTimestamp() + ", more than a day behind " + behind));
                 return;
             }
         } else {
