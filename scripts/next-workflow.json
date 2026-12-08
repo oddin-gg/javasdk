@@ -147,7 +147,7 @@
             "REVISION": "${{ inputs.revision }}"
           },
           "name": "Run the stress scenarios",
-          "run": "./mvnw --batch-mode --no-transfer-progress ${REVISION:+-Drevision=$REVISION} -pl odds-feed -am test -Dgroups=stress -Dstress.excluded=none -Djacoco.skip=true -Dsurefire.failIfNoSpecifiedTests=false"
+          "run": "./mvnw --batch-mode --no-transfer-progress ${REVISION:+-Drevision=$REVISION} -pl odds-feed -am test -Dgroups=stress -Dstress.excluded=none -Djacoco.skip=true -Dsurefire.failIfNoSpecifiedTests=false -Drecovery.invariant.seeds=2000"
         },
         {
           "name": "Check the stress scenarios ran, and none was skipped",
@@ -164,7 +164,7 @@
           }
         }
       ],
-      "timeout-minutes": 10
+      "timeout-minutes": 20
     },
     "system-tests-next": {
       "name": "System tests against 1.0",
