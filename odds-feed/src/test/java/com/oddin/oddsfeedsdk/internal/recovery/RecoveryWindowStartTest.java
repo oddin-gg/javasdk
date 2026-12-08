@@ -857,6 +857,66 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * Prematch is silent for seventy minutes, so the producer's own gap is older than the window, and the next alive
+     * asks for it clamped to the window, from its start and the edge's minute. The API takes the request. Ten seconds
+     * on, prematch says unsubscribed: it lost the request, and the machine gives it up. The recovery asked for again
+     * asks from where the given-up one asked, still inside the window, not from the edge ten seconds on, which would
+     * skip the first ten seconds of what it covered.
+     */
+    @Test
+    @Timeout(60)
+    void aRecoveryOfTheProducersOwnGapClampedToTheWindowGivenUpAsUnsubscribedIsAskedAgainFromWhereItAsked() {
+        var clamped = clampedRecoveryOfTheProducersOwnGap();
+        feed.advance(Duration.ofSeconds(10));
+
+        feed.unsubscribed(PRE);
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("given up").isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge ten seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /** As above, with prematch silent for the twenty-five seconds after the API took the request, not unsubscribed. */
+    @Test
+    @Timeout(60)
+    void aRecoveryOfTheProducersOwnGapClampedToTheWindowGivenUpAtSilenceIsAskedAgainFromWhereItAsked() {
+        var clamped = clampedRecoveryOfTheProducersOwnGap();
+
+        feed.advance(Duration.ofSeconds(25));
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("given up").isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge twenty-five seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * One session, both producers up, then seventy minutes of silence and an alive of prematch, which asks for the
+     * producer's own gap clamped to the window, from its start and the edge's minute; the API takes the request.
+     * Returns it.
+     */
+    private Outbox.Call.Snapshot clampedRecoveryOfTheProducersOwnGap() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.advance(Duration.ofMinutes(70));
+        feed.alive(PRE);
+        var clamped = feed.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        feed.accept(clamped);
+        return clamped;
+    }
+
+    /**
      * As above, with the client disabling prematch ten seconds after the clamped recovery completed, while session 2
      * may still hold what the recovery sent, which its dispatcher drops from then on, and enabling it again ten
      * seconds later. The recovery of the disabled time asks for what session 2 dropped from where the clamped one
