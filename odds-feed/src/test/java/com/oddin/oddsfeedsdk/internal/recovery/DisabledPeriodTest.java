@@ -1178,6 +1178,39 @@ class DisabledPeriodTest {
     }
 
     /**
+     * As above, with the client's start where the corrected disable lies, ten seconds before the disable by the SDK's
+     * clock: the request in flight asks from there, so the correction leaves nothing between, and no request follows
+     * the one in flight.
+     */
+    @Test
+    @Timeout(60)
+    void anAccurateAliveAfterARequestWentOutFromWhereTheCorrectedDisableLiesAsksForNothingMore() {
+        long behind = Duration.ofSeconds(10).toMillis();
+        long disabledAt = feed.now() + Duration.ofSeconds(2).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(LIVE, disabledAt - behind);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.clock.advance(Duration.ofSeconds(2));
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(5));
+        feed.machine.alive(LIVE, feed.now() + Duration.ofHours(1).toMillis(), feed.now(), feed.feedClock.stamp(), true);
+        var first = feed.lastSnapshot(LIVE);
+        assertThat(first.after())
+                .as("the request in flight asks from the client's start")
+                .isEqualTo(Instant.ofEpochMilli(disabledAt - behind));
+        feed.advance(Duration.ofSeconds(1));
+        feed.machine.alive(LIVE, feed.now() - behind, feed.now() - behind, feed.feedClock.stamp(), true);
+        int asked = feed.snapshots(LIVE).size();
+
+        feed.complete(first, 1);
+
+        assertThat(feed.snapshots(LIVE)).as("nothing more asked for").hasSize(asked);
+        assertThat(feed.producers.isProducerDown(LIVE)).as("up").isFalse();
+    }
+
+    /**
      * The client's start lies ahead of the producer's clock, which runs ten seconds behind the SDK's, and the
      * producer is disabled for half a minute before its first alive: that alive places the disable on the producer's
      * clock, ten seconds before the SDK's time of it, whether the machine handles it after the disable's fact or,
