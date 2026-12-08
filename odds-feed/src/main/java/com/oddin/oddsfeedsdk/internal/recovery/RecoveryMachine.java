@@ -1289,6 +1289,10 @@ final class RecoveryMachine {
                 giveUp(track, mono, "the producer says unsubscribed since it accepted it", false);
                 track.awaitsAlive = true;
             } else {
+                if (active != null) {
+                    // an alive before the API took the request: the recovery still covers the gap the alive renumbers
+                    askedAgainFrom(track, active);
+                }
                 openProducerGap(track, point);
             }
             markDown(track, StatusCause.UNSUBSCRIBED);
