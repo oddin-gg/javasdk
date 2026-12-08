@@ -898,11 +898,43 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As above, with prematch saying unsubscribed one second after the request was asked, before the API took it: the
+     * alive opens the producer's gap anew while the recovery is out, which still covers it. Silent for the
+     * twenty-five seconds after the API took the request, it is given up, and the one asked for again starts where
+     * the given-up one started, not at the edge as it is then.
+     */
+    @Test
+    @Timeout(60)
+    void anUnsubscribedAliveBeforeTheApiTookAClampedRecoveryDoesNotMoveWhereItIsAskedAgainFrom() {
+        var clamped = askedClampedRecoveryOfTheProducersOwnGap();
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+        feed.accept(clamped);
+
+        feed.advance(Duration.ofSeconds(25));
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("given up").isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge twenty-six seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
      * One session, both producers up, then seventy minutes of silence and an alive of prematch, which asks for the
      * producer's own gap clamped to the window, from its start and the edge's minute; the API takes the request.
      * Returns it.
      */
     private Outbox.Call.Snapshot clampedRecoveryOfTheProducersOwnGap() {
+        var clamped = askedClampedRecoveryOfTheProducersOwnGap();
+        feed.accept(clamped);
+        return clamped;
+    }
+
+    /** As above, before the API takes the request. */
+    private Outbox.Call.Snapshot askedClampedRecoveryOfTheProducersOwnGap() {
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -912,7 +944,6 @@ class RecoveryWindowStartTest {
         assertThat(clamped.after())
                 .as("the window's start and the edge's minute")
                 .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
-        feed.accept(clamped);
         return clamped;
     }
 
