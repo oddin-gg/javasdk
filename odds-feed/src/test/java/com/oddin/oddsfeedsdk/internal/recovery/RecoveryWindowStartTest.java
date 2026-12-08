@@ -857,6 +857,77 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * One session, prematch disabled for seventy minutes and enabled again: the lane's gap is older than the window,
+     * and the recovery for it is clamped to the window's start and the edge's minute. Returns it, not yet answered.
+     */
+    private static Outbox.Call.Snapshot clampedRecoveryOfADisabledTime(Harness slow) {
+        slow.open(1, MessageInterest.ALL);
+        slow.start();
+        slow.bothUp(1);
+        slow.advance(Duration.ofSeconds(10));
+        slow.live(1, PRE, Duration.ZERO);
+        slow.producers.setProducerState(PRE, false);
+        slow.advance(Duration.ofMinutes(70));
+        slow.producers.setProducerState(PRE, true);
+        slow.alive(PRE);
+        var clamped = slow.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(slow.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        return clamped;
+    }
+
+    /**
+     * The API takes the clamped recovery of a disabled time, and the snapshot complete does not come within the
+     * snapshot complete timeout (thirty-five seconds here) while the alives flow: the recovery fails. The one asked for
+     * again asks from where the failed one asked, a minute past the window's start and still inside it, not from the
+     * edge as it is then, which would skip what lies between.
+     */
+    @Test
+    @Timeout(60)
+    void aClampedRecoveryThatTimesOutWithoutASnapshotCompleteIsAskedAgainFromWhereItAsked() {
+        var slow = new Harness(Harness.settings(Duration.ofHours(6), Duration.ofSeconds(35)), false, 60);
+        var clamped = clampedRecoveryOfADisabledTime(slow);
+        slow.accept(clamped);
+        for (int i = 0; i < 5 && slow.machine.inFlightRecovery(PRE) == clamped.requestId(); i++) {
+            tenSeconds(slow);
+        }
+        assertThat(slow.machine.inFlightRecovery(PRE)).as("timed out").isNotEqualTo(clamped.requestId());
+        tenSeconds(slow);
+
+        var again = slow.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("no later than where the timed out one asked, not before the window's start")
+                .isBeforeOrEqualTo(clamped.after())
+                .isAfterOrEqualTo(
+                        Instant.ofEpochMilli(slow.now() - Duration.ofHours(1).toMillis()));
+    }
+
+    /** As above, failing at the maximum recovery time (forty seconds here), the snapshot complete never coming. */
+    @Test
+    @Timeout(60)
+    void aClampedRecoveryThatPassesTheMaximumRecoveryTimeIsAskedAgainFromWhereItAsked() {
+        var slow = new Harness(Harness.settings(Duration.ofSeconds(40), Duration.ofMinutes(5)), false, 60);
+        var clamped = clampedRecoveryOfADisabledTime(slow);
+        slow.accept(clamped);
+        for (int i = 0; i < 5 && slow.machine.inFlightRecovery(PRE) == clamped.requestId(); i++) {
+            tenSeconds(slow);
+            slow.sessionAlive(1, PRE);
+        }
+        assertThat(slow.machine.inFlightRecovery(PRE)).as("past the maximum").isNotEqualTo(clamped.requestId());
+        tenSeconds(slow);
+
+        var again = slow.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("no later than where the failed one asked, not before the window's start")
+                .isBeforeOrEqualTo(clamped.after())
+                .isAfterOrEqualTo(
+                        Instant.ofEpochMilli(slow.now() - Duration.ofHours(1).toMillis()));
+    }
+
+    /**
      * Prematch is silent for seventy minutes, so the producer's own gap is older than the window, and the next alive
      * asks for it clamped to the window, from its start and the edge's minute. The API takes the request. Ten seconds
      * on, prematch says unsubscribed: it lost the request, and the machine gives it up. The recovery asked for again

@@ -2342,6 +2342,8 @@ final class RecoveryMachine {
                                 false);
                     } else {
                         counters.timedOut.incrementAndGet();
+                        // a recovery clamped to the window would never ask for what lies between its start and the edge
+                        askedAgainFrom(track, active);
                         failed(track, active, mono, "no snapshot complete within " + settings.maxRecoveryTime());
                     }
                 } else if (mono - active.heardAt
@@ -2349,6 +2351,7 @@ final class RecoveryMachine {
                         && !underway(track)) {
                     // a reset underway gives it up once done; else its snapshot complete is lost
                     counters.timedOut.incrementAndGet();
+                    askedAgainFrom(track, active);
                     failed(
                             track,
                             active,
