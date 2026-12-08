@@ -1064,6 +1064,217 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * Two sessions, both of which the recovery awaits, and an hour and a half of alives. Session 1's queue is lost with
+     * its checkpoint that old, and the recovery for the session's gap is clamped to the window, from its start and the
+     * edge's minute. The API takes the request. Returns it.
+     */
+    private Outbox.Call.Snapshot clampedRecoveryTwoSessionsAwait() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        for (int i = 0; i < 540; i++) {
+            feed.advance(Duration.ofSeconds(10));
+            feed.alive(PRE);
+            feed.alive(LIVE);
+        }
+        feed.machine.sessionAlive(1, PRE, feed.now(), Stamp.of(feed.now()), false);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        var clamped = feed.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        feed.accept(clamped);
+        return clamped;
+    }
+
+    /**
+     * Session 1 has seen the clamped recovery's snapshot complete, which session 2 has not, and loses its queue again:
+     * its gap, which the recovery covers, is numbered anew, and the recovery is not given up for it, the session
+     * having seen what it awaits. Prematch says nothing for the twenty-five seconds after, the recovery is given up,
+     * and the one asked for again asks from where the given-up one asked, not from the edge as it is then.
+     */
+    @Test
+    @Timeout(60)
+    void aQueueLostAfterTheSessionSawTheSnapshotCompleteOfAClampedRecoveryInFlightAsksAgainFromWhereItAsked() {
+        var clamped = clampedRecoveryTwoSessionsAwait();
+        feed.machine.snapshotComplete(1, PRE, clamped.requestId());
+        feed.advance(Duration.ofSeconds(5));
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("not given up for it").isEqualTo(clamped.requestId());
+
+        feed.advance(Duration.ofSeconds(25));
+        assertThat(feed.machine.inFlightRecovery(PRE))
+                .as("given up at the silence")
+                .isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge thirty seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * As above, with session 1 late after its queue was lost, then on time again, while the recovery is in flight:
+     * the lane's gap, which the recovery covers, is numbered anew as the lateness is asked for.
+     */
+    @Test
+    @Timeout(60)
+    void aLaneOnTimeAgainWhileAClampedRecoveryItsGapIsCoveredByIsInFlightAsksAgainFromWhereItAsked() {
+        var clamped = clampedRecoveryTwoSessionsAwait();
+        feed.advance(Duration.ofSeconds(5));
+        feed.live(1, PRE, Duration.ofSeconds(30));
+        assertThat(feed.machine.lateFrom(1, PRE)).as("session 1 late").isNotNull();
+        feed.advance(Duration.ofSeconds(2));
+        feed.live(1, PRE, Duration.ZERO);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.machine.delayGap(1, PRE))
+                .as("the lateness is asked for")
+                .isTrue();
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("still in flight").isEqualTo(clamped.requestId());
+
+        feed.advance(Duration.ofSeconds(25));
+        assertThat(feed.machine.inFlightRecovery(PRE))
+                .as("given up at the silence")
+                .isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge thirty-two seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * The producer's own gap is older than the window, and the recovery for it is clamped: the API takes the request.
+     * Prematch is disabled and enabled again, and an unsubscribed alive it sent before the disable is handled after
+     * the enable, which opens the producer's gap anew while the recovery, which covers it, is in flight. Silent for
+     * the twenty-five seconds after, the recovery is given up, and the one asked for again asks from where the given-up
+     * one asked, not from the edge as it is then.
+     */
+    @Test
+    @Timeout(60)
+    void anUnsubscribedAliveSentBeforeADisableHandledWhileAClampedRecoveryIsInFlightAsksAgainFromWhereItAsked() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.advance(Duration.ofSeconds(10));
+        feed.live(1, PRE, Duration.ZERO);
+        feed.advance(Duration.ofMinutes(70));
+        feed.alive(PRE);
+        var clamped = feed.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        feed.accept(clamped);
+        long epoch = feed.producers.enableEpoch(PRE);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(PRE, true);
+        feed.machine.alive(PRE, feed.now(), feed.now(), Stamp.of(feed.now()), false, epoch);
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("still in flight").isEqualTo(clamped.requestId());
+
+        feed.advance(Duration.ofSeconds(25));
+        assertThat(feed.machine.inFlightRecovery(PRE))
+                .as("given up at the silence")
+                .isZero();
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge twenty-seven seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * A window of a minute. Session 2, which takes no snapshot complete, may hold what each of two recoveries that
+     * completed sent. Forty seconds after the second, it discards what the first sent: what the first asked from has
+     * left the window, so the retry is clamped to it, asked from the edge, which lies before where the second asked
+     * from. The API takes the retry. Session 2 then discards what the second sent, which numbers its gap anew while the
+     * retry, which covers it, is in flight. The connection is lost five seconds later and the retry is given up, and
+     * the recovery asked for again asks from where the retry asked, not from where the second asked, which would skip
+     * what lies between.
+     */
+    @Test
+    @Timeout(60)
+    void aDiscardOfARecoveryWhileTheClampedRetryOfAnotherIsInFlightAsksAgainFromWhereTheRetryAskedOnceItIsGivenUp() {
+        var split = new Harness(Harness.settings(), false, 1);
+        var recoveries = twoRecoveriesLowPriorityMayHold(split);
+        for (int i = 0; i < 4; i++) {
+            tenSeconds(split);
+        }
+        split.machine.recoveryDiscarded(2, PRE, recoveries[0].requestId());
+        var retry = split.lastSnapshot(PRE);
+        assertThat(retry.requestId()).as("the first one's retry").isNotEqualTo(recoveries[1].requestId());
+        assertThat(retry.after())
+                .as("the window's start and the edge")
+                .isEqualTo(Instant.ofEpochMilli(split.now()
+                        - Duration.ofMinutes(1).toMillis()
+                        + Duration.ofSeconds(15).toMillis()))
+                .as("before where the second asked from")
+                .isBefore(recoveries[1].after());
+        split.accept(retry);
+        split.machine.recoveryDiscarded(2, PRE, recoveries[1].requestId());
+        split.advance(Duration.ofSeconds(5));
+        assertThat(split.machine.inFlightRecovery(PRE)).as("in flight").isEqualTo(retry.requestId());
+
+        split.machine.connectionDown();
+        split.machine.connectionUp();
+
+        var again = split.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(retry.requestId());
+        assertThat(again.after())
+                .as("from where the given-up retry asked, not from where the second recovery did")
+                .isEqualTo(retry.after());
+    }
+
+    /**
+     * The producer's own gap is older than the window and the recovery for it is clamped; the API takes the request.
+     * The client then disables and enables prematch, which opens the session's gap from its disabled start, as old, and
+     * after the request: the recovery does not cover it. Disabled and enabled once more, the gap is numbered anew, and
+     * must not take where the recovery asked: the recovery completes, and the one that asks for that gap, whose start
+     * has left the window, asks from the edge as it is then, not from where the completed one asked.
+     */
+    @Test
+    @Timeout(60)
+    void aGapTheClampedRecoveryInFlightDoesNotCoverTakesNothingOfWhereItAskedWhenAnEnableNumbersItAnew() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.advance(Duration.ofSeconds(10));
+        feed.live(1, PRE, Duration.ZERO);
+        feed.advance(Duration.ofMinutes(70));
+        feed.alive(PRE);
+        var clamped = feed.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        feed.accept(clamped);
+        for (int i = 0; i < 2; i++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.producers.setProducerState(PRE, false);
+            feed.advance(Duration.ofSeconds(1));
+            feed.producers.setProducerState(PRE, true);
+        }
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("still in flight").isEqualTo(clamped.requestId());
+
+        feed.machine.snapshotComplete(1, PRE, clamped.requestId());
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for the session's gap").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("the edge as it is now, the gap having left the window")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+    }
+
+    /**
      * One session, both producers up, prematch disabled for seventy minutes and enabled again: the session's gap from
      * its disabled start is older than the window, and the recovery for it is clamped to the window, from its start and
      * the edge's minute. The API takes the request. Returns it.
