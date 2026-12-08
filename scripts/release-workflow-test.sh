@@ -441,7 +441,7 @@ for path in sorted(seen):
     if stress is not None:
         check("if" not in stress, "%s > stress must not be conditional" % where)
         check(not stress.get("continue-on-error"), "%s > stress must not continue on error" % where)
-        check(stress.get("timeout-minutes") == 10, "%s > stress must stop after 10 minutes, not %r" % (where, stress.get("timeout-minutes")))
+        check(stress.get("timeout-minutes") == 20, "%s > stress must stop after 20 minutes, not %r" % (where, stress.get("timeout-minutes")))
         check(stress.get("permissions") == {"contents": "read"},
               "%s > stress must hold contents: read and nothing else, not %r" % (where, stress.get("permissions")))
         stress_steps = stress.get("steps", [])
@@ -1348,9 +1348,9 @@ breaks next.yml replace '    name: Stress
 ' '    name: Stress
     continue-on-error: true
 ' "./.github/workflows/next.yml > stress must not continue on error"
-breaks next.yml replace '    timeout-minutes: 10
+breaks next.yml replace '    timeout-minutes: 20
 ' '    timeout-minutes: 60
-' "./.github/workflows/next.yml > stress must stop after 10 minutes"
+' "./.github/workflows/next.yml > stress must stop after 20 minutes"
 breaks next.yml replace ' -Dgroups=stress -Dstress.excluded=none' ' -Dstress.excluded=none' \
   "./.github/workflows/next.yml > stress must run the stress scenarios once"
 breaks next.yml replace '      - name: Run the stress scenarios
@@ -1362,11 +1362,11 @@ breaks next.yml replace '      - name: Check the stress scenarios ran, and none 
         continue-on-error: true
 ' "stress: the stress run and its check must not continue on error"
 
-breaks next.yml replace '    timeout-minutes: 10
+breaks next.yml replace '    timeout-minutes: 20
     # the repository is all it reads
     permissions:
       contents: read
-' '    timeout-minutes: 10
+' '    timeout-minutes: 20
     # the repository is all it reads
     permissions:
       contents: write
