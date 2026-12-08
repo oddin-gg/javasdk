@@ -27,7 +27,7 @@ oddsFeed.open();
 
 You are all set and messages should start coming.
 
-You can check more information via appropriate managers - SportsInfoManager, MarketDescriptionManager, ReplayManager and others
+You can check more information via appropriate managers - SportsInfoManager, MarketDescriptionManager, HeroDescriptionManager, ReplayManager and others
 For example:
 ```java
 SportsInfoManager sportsInfoManager = oddsFeed.getSportsInfoManager();

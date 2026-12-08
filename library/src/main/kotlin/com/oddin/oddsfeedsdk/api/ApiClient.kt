@@ -54,6 +54,14 @@ interface ApiClient {
     suspend fun fetchMarketDescriptions(locale: Locale): List<RAMarketDescription>
     suspend fun fetchMarketDescriptionsWithDynamicOutcomes(marketTypeId: Int, marketVariant: String, locale: Locale): List<RAMarketDescription>
     suspend fun fetchMarketVoidReasons(): List<RAMarketVoidReasons.VoidReason>
+    /**
+     * Added after the interface was published, so an implementation compiled against an earlier
+     * version keeps working; ApiClientImpl overrides it.
+     */
+    suspend fun fetchHeroes(): List<RAHeroes.Hero> {
+        throw UnsupportedOperationException("fetchHeroes is not supported by this ApiClient")
+    }
+
     suspend fun postReplayClear(nodeId: Int?): Boolean
     suspend fun postReplayStop(nodeId: Int?): Boolean
     suspend fun fetchReplaySetContent(nodeId: Int?): List<RAReplayEvent>
@@ -257,6 +265,11 @@ class ApiClientImpl @Inject constructor(
     override suspend fun fetchMarketVoidReasons(): List<RAMarketVoidReasons.VoidReason> {
         val data: RAMarketVoidReasons = fetchData("/descriptions/void_reasons")
         return data.voidReason
+    }
+
+    override suspend fun fetchHeroes(): List<RAHeroes.Hero> {
+        val data: RAHeroes = fetchData("/descriptions/heroes")
+        return data.hero
     }
 
     override suspend fun postReplayClear(nodeId: Int?): Boolean {

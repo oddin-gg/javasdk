@@ -4,8 +4,10 @@ package com.oddin.oddsfeed.examples;
 import com.oddin.oddsfeedsdk.OddsFeed;
 import com.oddin.oddsfeedsdk.OddsFeedSession;
 import com.oddin.oddsfeedsdk.ProducerManager;
+import com.oddin.oddsfeedsdk.api.HeroDescriptionManager;
 import com.oddin.oddsfeedsdk.api.MarketDescriptionManager;
 import com.oddin.oddsfeedsdk.api.SportsInfoManager;
+import com.oddin.oddsfeedsdk.api.entities.Hero;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.*;
 import com.oddin.oddsfeedsdk.api.factories.MarketDescription;
 import com.oddin.oddsfeedsdk.api.factories.MarketVoidReason;
@@ -190,6 +192,17 @@ public class Main {
                 );
             }
         }
+
+        // Hero description manager gives you the Dota 2 heroes; a market specifier names a hero by its key
+        HeroDescriptionManager heroManager = oddsFeed.getHeroDescriptionManager();
+        List<Hero> heroes = heroManager.getHeroes();
+        if (heroes != null) {
+            for (Hero hero : heroes) {
+                System.out.println("Hero: " + hero.getId() + "; '" + hero.getName() + "'; '"
+                        + hero.getKey() + "'; '" + hero.getIconPath() + "'");
+            }
+        }
+        Hero pudge = heroManager.getHero("pudge"); // null for a key that is not a hero
 
         // Sports info manager gives you information about all sports, tournaments, matches and fixtures
         SportsInfoManager sportsInfoManager = oddsFeed.getSportsInfoManager();

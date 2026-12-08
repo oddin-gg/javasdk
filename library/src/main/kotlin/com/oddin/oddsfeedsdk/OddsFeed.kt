@@ -59,6 +59,7 @@ class OddsFeed {
     private var _producerManager: SDKProducerManager? = null
     private var _sportsInfoManager: SportsInfoManager? = null
     private var _marketDescriptionManager: MarketDescriptionManager? = null
+    private var _heroDescriptionManager: HeroDescriptionManager? = null
     private var _bookmakerDetail: BookmakerDetail? = null
     private var _replayManager: ReplayManager? = null
     private var _recoveryManager: SDKRecoveryManager? = null
@@ -74,6 +75,11 @@ class OddsFeed {
     fun getMarketDescriptionManager(): MarketDescriptionManager {
         init()
         return _marketDescriptionManager ?: throw IllegalStateException("Missing market description manager")
+    }
+
+    fun getHeroDescriptionManager(): HeroDescriptionManager {
+        init()
+        return _heroDescriptionManager ?: throw IllegalStateException("Missing hero description manager")
     }
 
     fun getSportsInfoManager(): SportsInfoManager {
@@ -203,6 +209,7 @@ class OddsFeed {
         this@OddsFeed._bookmakerDetail = whoAmIProvider.bookmakerDetail
         this@OddsFeed._producerManager = injector.getInstance(SDKProducerManager::class.java)
         this@OddsFeed._marketDescriptionManager = injector.getInstance(MarketDescriptionManager::class.java)
+        this@OddsFeed._heroDescriptionManager = injector.getInstance(HeroDescriptionManager::class.java)
         this@OddsFeed._sportsInfoManager = injector.getInstance(SportsInfoManager::class.java)
         this@OddsFeed._replayManager = injector.getInstance(ReplayManager::class.java)
         this@OddsFeed._recoveryManager = injector.getInstance(SDKRecoveryManager::class.java)
