@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -2586,5 +2587,114 @@ class DelayGapTest {
             feed.machine.tick();
         }
         assertThat(last().requestId()).as("nothing asked after the preflight").isEqualTo(preflight.requestId());
+    }
+
+    /** The facts around the close of a feed with a late sample in a session's queue. */
+    private enum CloseFact {
+        CLOSING,
+        SAMPLE_AT_CLOSE,
+        ALIVE,
+        CLOSE_SESSION_1,
+        CLOSE_SESSION_2,
+        PUBLISH,
+        TICK
+    }
+
+    private static void permutations(List<CloseFact> rest, List<CloseFact> chosen, List<List<CloseFact>> out) {
+        if (rest.isEmpty()) {
+            out.add(List.copyOf(chosen));
+            return;
+        }
+        for (var fact : rest) {
+            var others = new ArrayList<>(rest);
+            others.remove(fact);
+            chosen.add(fact);
+            permutations(others, chosen, out);
+            chosen.removeLast();
+        }
+    }
+
+    /**
+     * Two sessions on prematch. Session 1 took a message a minute ago, session 2 one ten seconds ago; session 1 then
+     * holds a message thirty seconds old in its queue, not handled yet (late: its checkpoint stays where it was). The
+     * facts around the close - the feed closing, the actor reading the held sample, a fresh alive, the two sessions'
+     * closures, a publication, a tick - come in every order the actor can have them in: the closing before the
+     * closures, and a session's sample read before its closure. The resume point published at the end is no later than
+     * session 1's checkpoint before the late message, whether the producer was silent for none, thirty or three
+     * hundred seconds.
+     */
+    @Test
+    void theResumePointAtTheCloseIsNeverLaterThanTheCheckpointBeforeALateSampleInEveryOrder() {
+        var orders = new ArrayList<List<CloseFact>>();
+        permutations(List.of(CloseFact.values()), new ArrayList<>(), orders);
+        var failures = new ArrayList<String>();
+        int played = 0;
+        for (int silentSeconds : new int[] {0, 30, 300}) {
+            for (var order : orders) {
+                int closing = order.indexOf(CloseFact.CLOSING);
+                // a sample read only after the closure it belongs to is no fact of the actor, and a closure comes
+                // once the feed is closing
+                if (order.indexOf(CloseFact.SAMPLE_AT_CLOSE) > order.indexOf(CloseFact.CLOSE_SESSION_1)
+                        || closing > order.indexOf(CloseFact.CLOSE_SESSION_1)
+                        || closing > order.indexOf(CloseFact.CLOSE_SESSION_2)) {
+                    continue;
+                }
+                played++;
+                String why = resumePointAfterTheClose(order, silentSeconds);
+                if (why != null) {
+                    failures.add("silent for " + silentSeconds + " s " + order + ": " + why);
+                }
+            }
+        }
+        assertThat(played).as("orders played").isPositive();
+        assertThat(failures)
+                .as("orders that publish a point past the checkpoint")
+                .isEmpty();
+    }
+
+    /** Plays the facts of {@code order} at the close; the reason the published point is too late, or null. */
+    private static @Nullable String resumePointAfterTheClose(List<CloseFact> order, int silentSeconds) {
+        var closing = new Harness(Harness.settings(), false, 60);
+        closing.open(1, MessageInterest.ALL);
+        closing.open(2, MessageInterest.ALL);
+        closing.start();
+        closing.bothUp(1, 2);
+        closing.advance(Duration.ofSeconds(10));
+        closing.alive(PRE);
+        closing.alive(LIVE);
+        closing.live(1, PRE, Duration.ZERO);
+        long checkpoint = closing.machine.checkpoint(1, PRE);
+        if (silentSeconds > 0) {
+            // no alive for a while: the clock offset may be stale
+            closing.advance(Duration.ofSeconds(silentSeconds));
+        } else {
+            for (int i = 0; i < 3; i++) {
+                closing.advance(Duration.ofSeconds(10));
+                closing.alive(PRE);
+                closing.alive(LIVE);
+                closing.live(2, PRE, Duration.ZERO);
+            }
+        }
+        long taken = closing.now();
+        var stamp = closing.feedClock.stamp();
+        for (var fact : order) {
+            switch (fact) {
+                case CLOSING -> closing.machine.closing();
+                case SAMPLE_AT_CLOSE -> closing.machine.sampleAtClose(1, PRE, taken - 30_000, stamp, 0, 0);
+                case ALIVE -> closing.alive(PRE);
+                case CLOSE_SESSION_1 -> closing.close(1);
+                case CLOSE_SESSION_2 -> closing.close(2);
+                case PUBLISH -> closing.machine.publishResumePoints();
+                case TICK -> closing.machine.tick();
+            }
+            // the actor publishes after every fact
+            closing.machine.publishResumePoints();
+        }
+        var point = closing.timestampForRecovery(PRE);
+        if (point != null && point.toEpochMilli() > checkpoint) {
+            return "published " + (point.toEpochMilli() - checkpoint)
+                    + " ms after the checkpoint before the late message";
+        }
+        return null;
     }
 }

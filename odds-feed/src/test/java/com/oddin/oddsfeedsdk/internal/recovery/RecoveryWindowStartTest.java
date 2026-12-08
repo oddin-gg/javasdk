@@ -928,6 +928,32 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * The API refuses the clamped recovery of a disabled time (a 503, not a refusal for the window), and the reissue
+     * five seconds on is asked for from the window's start and the edge's minute as they are then: the rule of a
+     * reissue after a refusal, bounded by the edge's margin, is not the rule of a recovery given up or timed out,
+     * which asks again from where it asked.
+     */
+    @Test
+    @Timeout(60)
+    void aClampedRecoveryTheApiRefusesIsAskedAgainFromTheEdgeWithinItsMargin() {
+        var refused = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryOfADisabledTime(refused);
+
+        refused.refuse(clamped);
+        refused.advance(Duration.ofSeconds(5));
+
+        var again = refused.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("the window's start and the edge's minute, as they are five seconds on")
+                .isEqualTo(
+                        Instant.ofEpochMilli(refused.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        assertThat(Duration.between(requireNonNull(clamped.after()), again.after()))
+                .as("no further past where the refused one asked than the margin")
+                .isLessThanOrEqualTo(EDGE);
+    }
+
+    /**
      * Prematch is silent for seventy minutes, so the producer's own gap is older than the window, and the next alive
      * asks for it clamped to the window, from its start and the edge's minute. The API takes the request. Ten seconds
      * on, prematch says unsubscribed: it lost the request, and the machine gives it up. The recovery asked for again
