@@ -13,6 +13,7 @@ import com.oddin.oddsfeedsdk.schema.rest.v1.RADatetournaments;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAError;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAFixtureChangesEndpoint;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAFixturesEndpoint;
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAHeroes;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMarketDescriptions;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMarketVoidReasons;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMatchStatusDescriptions;
@@ -51,6 +52,7 @@ class RestGoldenTest {
             Map.entry("error", RAError.class),
             Map.entry("fixture_changes", RAFixtureChangesEndpoint.class),
             Map.entry("fixtures_fixture", RAFixturesEndpoint.class),
+            Map.entry("heroes", RAHeroes.class),
             Map.entry("markets", RAMarketDescriptions.class),
             Map.entry("match_status", RAMatchStatusDescriptions.class),
             Map.entry("match_summary", RAMatchSummaryEndpoint.class),

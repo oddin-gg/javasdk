@@ -8,6 +8,7 @@ import com.oddin.oddsfeedsdk.schema.rest.v1.RABookmakerDetail;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RACompetitorProfileEndpoint;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAFixtureChangesEndpoint;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAFixturesEndpoint;
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAHeroes;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMarketDescriptions;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMarketVoidReasons;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMatchStatusDescriptions;
@@ -143,6 +144,11 @@ public final class ApiClient implements RecoveryRequests, AutoCloseable {
     /** Within a loader's deadline. */
     public RAMarketVoidReasons fetchMarketVoidReasons(Deadline deadline) {
         return transport.get(Pool.CATALOG, "/descriptions/void_reasons", RAMarketVoidReasons.class, deadline);
+    }
+
+    /** The Dota 2 heroes, one list in no locale, within a loader's deadline. */
+    public RAHeroes fetchHeroes(Deadline deadline) {
+        return transport.get(Pool.CATALOG, "/descriptions/heroes", RAHeroes.class, deadline);
     }
 
     public RAFixtureChangesEndpoint fetchFixtureChanges(Locale locale) {

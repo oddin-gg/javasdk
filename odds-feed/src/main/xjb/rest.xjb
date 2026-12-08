@@ -124,6 +124,17 @@
     </jaxb:bindings>
   </jaxb:bindings>
 
+  <jaxb:bindings schemaLocation="../../../../vendor/oddsfeedschema/schema/rest/heroes.xsd">
+    <jaxb:bindings node="//xs:element[@name='heroes']">
+      <jaxb:class name="RAHeroes"/>
+      <jaxb:factoryMethod name="Heroes"/>
+    </jaxb:bindings>
+    <jaxb:bindings node="//xs:element[@name='hero']/xs:complexType">
+      <jaxb:class name="Hero"/>
+      <jaxb:factoryMethod name="HeroesHero"/>
+    </jaxb:bindings>
+  </jaxb:bindings>
+
   <jaxb:bindings schemaLocation="../../../../vendor/oddsfeedschema/schema/rest/competitor.xsd">
     <jaxb:bindings node="//xs:complexType[@name='competitorProfileEndpoint']">
       <jaxb:factoryMethod name="CompetitorProfileEndpoint"/>

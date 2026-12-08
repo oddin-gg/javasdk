@@ -1,9 +1,11 @@
 package com.oddin.oddsfeedsdk.internal.descriptions;
 
 import com.oddin.oddsfeedsdk.api.MarketDescriptionManager;
+import com.oddin.oddsfeedsdk.api.factories.Hero;
 import com.oddin.oddsfeedsdk.api.factories.MarketDescription;
 import com.oddin.oddsfeedsdk.api.factories.MarketVoidReason;
 import com.oddin.oddsfeedsdk.config.ExceptionHandlingStrategy;
+import com.oddin.oddsfeedsdk.internal.catalog.Heroes;
 import com.oddin.oddsfeedsdk.internal.catalog.LocalizedMarket;
 import com.oddin.oddsfeedsdk.internal.catalog.MarketDescriptions;
 import com.oddin.oddsfeedsdk.internal.catalog.VoidReasons;
@@ -14,11 +16,11 @@ import java.util.concurrent.Executor;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The client's {@link MarketDescriptionManager}, over the market description and void reason
+ * The client's {@link MarketDescriptionManager}, over the market description, void reason and hero
  * catalogs, answering an outage as 0.0.x did: the market descriptions are an empty list and a market
- * description is null under either strategy, while the void reasons fail under {@code THROW}, with
- * the API's own exception, and are null under {@code CATCH}. A market the catalog does not have is
- * null under either, as in 0.0.x; a list is never one with only part of what it should have, and
+ * description is null under either strategy, while the void reasons and the heroes fail under {@code
+ * THROW}, with the API's own exception, and are null under {@code CATCH}. A market, or a hero, the
+ * catalog does not have is null under either, as in 0.0.x; a list is never one with only part of what it should have, and
  * always a new one, the caller's own.
  *
  * <p>Safe for concurrent use.
@@ -27,6 +29,7 @@ public final class DescriptionManager implements MarketDescriptionManager {
 
     private final MarketDescriptions markets;
     private final VoidReasons voidReasons;
+    private final Heroes heroes;
     private final Locale defaultLocale;
     private final Strategy strategy;
     private final MarketReads reads;
@@ -35,11 +38,13 @@ public final class DescriptionManager implements MarketDescriptionManager {
     public DescriptionManager(
             MarketDescriptions markets,
             VoidReasons voidReasons,
+            Heroes heroes,
             Locale defaultLocale,
             ExceptionHandlingStrategy strategy,
             Executor fetches) {
         this.markets = markets;
         this.voidReasons = voidReasons;
+        this.heroes = heroes;
         this.defaultLocale = defaultLocale;
         this.strategy = new Strategy(strategy);
         this.reads = new MarketReads(markets, this.strategy, fetches);
@@ -122,5 +127,17 @@ public final class DescriptionManager implements MarketDescriptionManager {
     @Override
     public @Nullable List<MarketVoidReason> reloadMarketVoidReasons() {
         return strategy.call(() -> new ArrayList<MarketVoidReason>(voidReasons.reload()), "void reasons", "reloaded");
+    }
+
+    /** Every Dota 2 hero, by id. A new list each time; the API's failure as it is. */
+    @Override
+    public @Nullable List<Hero> getHeroes() {
+        return strategy.call(() -> new ArrayList<Hero>(heroes.all()), "heroes", "");
+    }
+
+    /** The hero with the key; null when the list does not have it, and never a failure for that. */
+    @Override
+    public @Nullable Hero getHero(String key) {
+        return strategy.call(() -> heroes.hero(key), "hero", key);
     }
 }

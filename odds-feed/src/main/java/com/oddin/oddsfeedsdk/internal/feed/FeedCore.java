@@ -4,6 +4,7 @@ import com.oddin.oddsfeedsdk.config.OddsFeedConfiguration;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
 import com.oddin.oddsfeedsdk.internal.cache.LiveState.Takeover;
 import com.oddin.oddsfeedsdk.internal.catalog.CatalogHealth;
+import com.oddin.oddsfeedsdk.internal.catalog.Heroes;
 import com.oddin.oddsfeedsdk.internal.catalog.MarketDescriptions;
 import com.oddin.oddsfeedsdk.internal.catalog.MatchStatusDescriptions;
 import com.oddin.oddsfeedsdk.internal.catalog.VoidReasons;
@@ -177,6 +178,7 @@ public record FeedCore(
         var markets = new MarketDescriptions(api, timeout, fetches, fetches, clock);
         var voidReasons = new VoidReasons(api, timeout, fetches, fetches, clock);
         var statuses = new MatchStatusDescriptions(api, timeout, fetches, fetches, clock);
+        var heroes = new Heroes(api, timeout, fetches, fetches, clock);
         var entities = new Entities(
                 matches,
                 profiles,
@@ -200,7 +202,7 @@ public record FeedCore(
                 statuses,
                 entities,
                 new SportsInfo(entities, api, locale),
-                new DescriptionManager(markets, voidReasons, locale, strategy, fetches),
+                new DescriptionManager(markets, voidReasons, heroes, locale, strategy, fetches),
                 new MessageFactory(entities, markets, strategy, locale),
                 // 0.0.x made every id of the replay list a match in the default locale
                 new Replay(api, id -> entities.match(id, inDefaultLocale), strategy),

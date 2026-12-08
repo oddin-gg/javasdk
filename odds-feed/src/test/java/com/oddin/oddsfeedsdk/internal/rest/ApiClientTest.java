@@ -20,6 +20,7 @@ import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
 import com.oddin.oddsfeedsdk.internal.SdkVersion;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RABookmakerDetail;
+import com.oddin.oddsfeedsdk.schema.rest.v1.RAHeroes;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMarketDescriptions;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAMatchSummaryEndpoint;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
@@ -117,6 +118,22 @@ class ApiClientTest {
                         "GET /v1/sports/en/players/od:player:4/profile",
                         "GET /v1/sports/en/sport_events/od:match:1/summary",
                         "GET /v1/replay?node_id=7");
+    }
+
+    @Test
+    void theHeroesAreReadFromTheOneListInNoLocale() {
+        ApiClient client = client(b -> b);
+        var heroes = client.fetchHeroes(Deadline.in(Duration.ofSeconds(10)));
+
+        assertThat(api.requests())
+                .extracting(r -> r.method() + " " + r.path())
+                .containsExactly("GET /v1/descriptions/heroes");
+        assertThat(heroes.getHero())
+                .extracting(RAHeroes.Hero::getId, RAHeroes.Hero::getKey, RAHeroes.Hero::getIconPath)
+                .containsExactly(
+                        tuple(1L, "npc_dota_hero_antimage", "https://cdn.example.com/heroes/antimage.png"),
+                        tuple(2L, "npc_dota_hero_axe", "https://cdn.example.com/heroes/axe.png"),
+                        tuple(3L, "npc_dota_hero_unknown", null));
     }
 
     @Test
