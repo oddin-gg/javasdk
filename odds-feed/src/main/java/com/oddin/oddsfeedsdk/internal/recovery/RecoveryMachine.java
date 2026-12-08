@@ -1279,13 +1279,17 @@ final class RecoveryMachine {
         if (subscribed) {
             track.safePoint = Math.max(track.safePoint, point);
         } else {
-            openProducerGap(track, point);
             Active active = track.active;
             if (active != null && active.accepted && received.mono() >= active.acceptedAt) {
+                // before the gap is opened, which numbers the producer's own gap anew, past what the recovery covers
+                askedAgainFrom(track, active);
+                openProducerGap(track, point);
                 // still unsubscribed after the producer took the request: it lost it, restarting say,
                 // and will send neither the snapshot nor its snapshot complete
                 giveUp(track, mono, "the producer says unsubscribed since it accepted it", false);
                 track.awaitsAlive = true;
+            } else {
+                openProducerGap(track, point);
             }
             markDown(track, StatusCause.UNSUBSCRIBED);
         }
@@ -2354,6 +2358,12 @@ final class RecoveryMachine {
                 long last = Math.max(track.lastAliveAt != 0 ? track.lastAliveAt : startedAt, track.enabledAt);
                 if (!track.inactive && mono - last > settings.maxInactivity().toMillis()) {
                     track.inactive = true;
+                    Active silent = track.active;
+                    if (silent != null) {
+                        // before the gap is opened, which numbers the producer's own gap anew, past what the
+                        // recovery covers
+                        askedAgainFrom(track, silent);
+                    }
                     openProducerGap(track, track.lastAliveMark);
                     // a producer that went silent while a recovery was in flight may have lost it
                     giveUp(track, mono, "the producer sent no alive for " + settings.maxInactivity(), false);
