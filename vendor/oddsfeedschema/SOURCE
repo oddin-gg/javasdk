@@ -1,5 +1,5 @@
 # Vendored from the oddsfeedschema repository. Do not edit these files by hand:
 # run scripts/refresh-schema.sh <tag or commit> and commit the result.
 repository https://github.com/oddin-gg/oddsfeedschema.git
-commit 3392d55ce1a124f7ae5056f6bb9b5b30af896338
-release v1.2.0
+commit 6ebaa13ee25feb0afa5f0f5030f32f8f608b0be9
+release none
