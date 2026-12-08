@@ -128,6 +128,54 @@ class DisabledPeriodTest {
         assertThat(requireNonNull(feed.lastStatus(LIVE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
     }
 
+    /**
+     * The first alive's clock correction numbers the producer's own gap anew while a clamped recovery that covers it
+     * is in flight: the client's start is 55 minutes old, the producer is disabled before its first alive and enabled
+     * seventy minutes on, the first alive is unsubscribed (the producer's gap opens at it), and the recovery that goes
+     * out is clamped to the window. A second alive shows the producer's clock ten minutes behind the first's placing,
+     * which takes the disable back; silence then gives the recovery up. The gap, which the recovery covers, still
+     * carries where it asked: the recovery asked for again starts no later than the clamped one.
+     */
+    @Test
+    @Timeout(60)
+    void aFirstAliveClockCorrectionWhileAClampedRecoveryIsInFlightKeepsWhereItAsked() {
+        var hourWindow = new Harness(Harness.settings(), false, 60);
+        hourWindow.producers.setProducerRecoveryFromTimestamp(
+                PRE, hourWindow.now() - Duration.ofMinutes(55).toMillis());
+        hourWindow.open(1, MessageInterest.ALL);
+        hourWindow.machine.start();
+        hourWindow.machine.connectionUp();
+        hourWindow.advance(Duration.ofSeconds(2));
+        hourWindow.producers.setProducerState(PRE, false);
+        hourWindow.advance(Duration.ofMinutes(70));
+        hourWindow.producers.setProducerState(PRE, true);
+        hourWindow.advance(Duration.ofSeconds(1));
+        hourWindow.unsubscribed(PRE);
+        var snapshots = hourWindow.snapshots(PRE);
+        assertThat(snapshots).as("a recovery asked for after the first alive").isNotEmpty();
+        var clamped = snapshots.getLast();
+        assertThat(clamped.after()).as("clamped to the window").isNotNull();
+        hourWindow.accept(clamped);
+        long behind = Duration.ofMinutes(10).toMillis();
+        hourWindow.advance(Duration.ofSeconds(1));
+        hourWindow.machine.alive(
+                PRE, hourWindow.now() - behind, hourWindow.now() - behind, hourWindow.feedClock.stamp(), true);
+        assertThat(hourWindow.machine.inFlightRecovery(PRE))
+                .as("still in flight")
+                .isEqualTo(clamped.requestId());
+
+        hourWindow.advance(Duration.ofSeconds(25));
+        assertThat(hourWindow.machine.inFlightRecovery(PRE))
+                .as("given up at the silence")
+                .isZero();
+        hourWindow.machine.alive(
+                PRE, hourWindow.now() - behind, hourWindow.now() - behind, hourWindow.feedClock.stamp(), true);
+
+        var again = hourWindow.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after()).as("no later than where the first asked").isBeforeOrEqualTo(clamped.after());
+    }
+
     @Test
     void aDisableLongerThanTheStatefulRecoveryWindowIsClampedToTheWindowAsAnyGapThatOld() {
         var hourWindow = new Harness(Harness.settings(), false, 60);
