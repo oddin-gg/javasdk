@@ -126,7 +126,9 @@ class HeroesTest {
         api.respond(HEROES, 200, list());
         assertThat(heroes.all()).as("an empty list replaces nothing").isEmpty();
         api.respond(HEROES, 200, list(hero(1, "Axe", "axe", null)));
-        time.advance(Duration.ofMinutes(5));
+        time.advance(Heroes.REFRESH_AGE.plusSeconds(1));
+        heroes.all();
+        runRefreshes();
         assertThat(heroes.hero("axe")).isNotNull();
         api.respond(HEROES, 200, list());
         time.advance(Heroes.REFRESH_AGE.plusSeconds(1));
@@ -206,19 +208,46 @@ class HeroesTest {
     }
 
     @Test
-    void aHeroNewUpstreamShowsUpBeforeTheNextRefreshAndAMissIsAskedForOncePerMinuteAtMost() {
+    void aKeyTheListDoesNotHaveFetchesNothingAndAHeroNewUpstreamShowsUpWithTheRefresh() {
         api.respond(HEROES, 200, list(hero(1, "Axe", "axe", null)));
         assertThat(heroes.hero("axe")).isNotNull();
         api.respond(HEROES, 200, list(hero(1, "Axe", "axe", null), hero(2, "Pudge", "pudge", null)));
+        time.advance(Duration.ofMinutes(5));
         assertThat(heroes.hero("pudge"))
-                .as("a miss on a fresh list fetches nothing")
+                .as("the API serves the list held for an hour: a miss does not ask it again")
+                .isNull();
+        time.advance(Heroes.REFRESH_AGE.minusMinutes(5));
+        assertThat(heroes.hero("pudge"))
+                .as("exactly an hour old: still the list held")
                 .isNull();
         assertThat(api.requests("GET", HEROES)).hasSize(1);
-        time.advance(Duration.ofMinutes(2));
-        assertThat(heroes.hero("pudge")).isNotNull();
-        assertThat(heroes.hero("nobody")).isNull();
-        assertThat(heroes.hero("nobody")).isNull();
+        assertThat(queuedRefreshes).isEmpty();
+        time.advance(Duration.ofSeconds(1));
+        assertThat(heroes.hero("pudge"))
+                .as("served stale while the refresh runs")
+                .isNull();
+        runRefreshes();
+        assertThat(requireNonNull(heroes.hero("pudge")).getId()).isEqualTo(2);
         assertThat(api.requests("GET", HEROES)).hasSize(2);
+    }
+
+    @Test
+    void anEmptyListOverAnEmptyListIsNoFailureAndAHeroListedLaterReplacesIt() {
+        api.respond(HEROES, 200, list());
+        assertThat(heroes.all()).isEmpty();
+        time.advance(Heroes.REFRESH_AGE.plusSeconds(1));
+        heroes.all();
+        runRefreshes();
+        assertThat(heroes.health().failedFetches())
+                .as("an empty list replaces an empty one: no failure")
+                .isZero();
+        assertThat(heroes.health().failing()).isZero();
+        assertThat(api.requests("GET", HEROES)).hasSize(2);
+        api.respond(HEROES, 200, list(hero(1, "Axe", "axe", null)));
+        time.advance(Heroes.REFRESH_AGE.plusSeconds(1));
+        heroes.all();
+        runRefreshes();
+        assertThat(heroes.all()).extracting(ListedHero::key).containsExactly("axe");
     }
 
     @Test

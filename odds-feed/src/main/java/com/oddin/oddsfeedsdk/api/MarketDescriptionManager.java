@@ -45,8 +45,8 @@ public interface MarketDescriptionManager {
 
     /**
      * The Dota 2 hero a market's specifier names by {@code key}, such as {@code pudge}; null for a
-     * key the list does not have. A hero new upstream is found within about a minute of being asked
-     * for. New in 1.0.
+     * key the list held does not have. A hero new upstream is found when the list is refreshed, within
+     * about an hour, as the API serves the same list for that long. New in 1.0.
      */
     default @Nullable Hero getHero(String key) {
         return null;
