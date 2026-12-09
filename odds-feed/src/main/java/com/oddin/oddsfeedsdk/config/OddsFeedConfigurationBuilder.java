@@ -375,7 +375,7 @@ public final class OddsFeedConfigurationBuilder {
     }
 
     /**
-     * How long a catalog - the market descriptions, the void reasons, the match statuses - may serve a
+     * How long a catalog - the market descriptions, the void reasons, the match statuses, the heroes - may serve a
      * value stale, its refreshes failing, before {@code getHealth()} counts it degraded. An hour
      * unless set. New in 1.0.
      *

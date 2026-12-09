@@ -16,7 +16,7 @@ public enum HealthComponent {
     TIMERS,
     /** The SDK's own threads, for a deadlock that holds one of them; one among the client's threads alone is none. */
     THREADS,
-    /** The market descriptions, void reasons and match statuses the SDK keeps from the API. */
+    /** The market descriptions, void reasons, match statuses and heroes the SDK keeps from the API. */
     CATALOGS,
     /**
      * The broker connection: degraded once it has been down for longer than its limit, until it is
