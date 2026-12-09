@@ -82,11 +82,15 @@ for (SportEvent tournament : sportsInfoManager.getActiveTournaments("Dota 2")) {
 The Dota 2 heroes are one list in no locale, held and refreshed hourly. A market's specifier names a hero only by its key, such as `hero=pudge`:
 ```java
 MarketDescriptionManager markets = oddsFeed.getMarketDescriptionManager();
-for (Hero hero : markets.getHeroes()) {
-    // id, name, key and the icon's full URL (null for a hero without one)
+// null under the CATCH strategy when the list cannot be loaded; under THROW the call throws
+List<Hero> heroes = markets.getHeroes();
+if (heroes != null) {
+    for (Hero hero : heroes) {
+        // id, name, key and the icon's full URL (null for a hero without one)
+    }
 }
 
-// null for a key the list does not have
+// null for a key the list does not have, and under CATCH when the list cannot be loaded
 Hero pudge = markets.getHero("pudge");
 ```
 
