@@ -2,6 +2,7 @@ package com.oddin.oddsfeedsdk.cache.market
 
 import com.oddin.oddsfeedsdk.api.ApiClient
 import com.oddin.oddsfeedsdk.api.HeroDescriptionManagerImpl
+import com.oddin.oddsfeedsdk.api.entities.Hero
 import com.oddin.oddsfeedsdk.config.ExceptionHandlingStrategy
 import com.oddin.oddsfeedsdk.config.OddsFeedConfiguration
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAHeroes
@@ -14,10 +15,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class HeroesCacheTest {
     private val hour = TimeUnit.HOURS.toNanos(1L)
+    private val minute = TimeUnit.MINUTES.toNanos(1L)
 
     private var now = 5_000_000_000L
     private val api = mockk<ApiClient>()
@@ -98,7 +102,7 @@ class HeroesCacheTest {
     }
 
     @Test
-    fun `a failed fetch keeps the old list and is not repeated within the hour`() {
+    fun `a failed fetch keeps the old list, is not repeated for a minute and then tries again`() {
         serving(hero(1, "axe"))
         cache.getHeroes()
 
@@ -106,34 +110,155 @@ class HeroesCacheTest {
         now += hour
         assertEquals(listOf("axe"), cache.getHeroes().map { it.key })
         assertEquals(1L, cache.getHero("axe")!!.id)
-        now += hour - 1
-        cache.getHeroes()
+        repeat(5) { assertEquals(listOf("axe"), cache.getHeroes().map { it.key }) }
+        coVerify(exactly = 2) { api.fetchHeroes() }
 
+        now += minute - 1
+        cache.getHeroes()
+        coVerify(exactly = 2) { api.fetchHeroes() }
+
+        now += 1
+        assertEquals(listOf("axe"), cache.getHeroes().map { it.key })
+        coVerify(exactly = 3) { api.fetchHeroes() }
+    }
+
+    @Test
+    fun `a list of one hero survives a failed or an empty refresh and is served while the next try waits`() {
+        serving(hero(1, "axe"))
+        cache.getHeroes()
+        coEvery { api.fetchHeroes() } throws RuntimeException("api down")
+        now += hour
+
+        repeat(2) { assertEquals(listOf("axe"), cache.getHeroes().map { it.key }) }
+
+        serving()
+        now += minute
+        repeat(2) { assertEquals(listOf("axe"), cache.getHeroes().map { it.key }) }
+        assertEquals(1L, cache.getHero("axe")!!.id)
+    }
+
+    @Test
+    fun `the hold-off after a failure counts from the end of the failed call`() {
+        coEvery { api.fetchHeroes() } coAnswers {
+            now += 30_000_000_000L // a slow failing call
+            throw RuntimeException("api down")
+        }
+        assertFails { cache.getHeroes() }
+
+        now += minute - 1
+        assertFails { cache.getHeroes() }
+        coVerify(exactly = 1) { api.fetchHeroes() }
+
+        now += 1
+        assertFails { cache.getHeroes() }
         coVerify(exactly = 2) { api.fetchHeroes() }
     }
 
     @Test
-    fun `a failed first fetch is thrown and the next call tries again`() {
+    fun `a failed first fetch is thrown again without a call during the hold-off and then tried again`() {
         coEvery { api.fetchHeroes() } throws RuntimeException("api down")
+        repeat(3) { assertFails { cache.getHeroes() } }
+        assertFails { cache.getHero("axe") }
+        coVerify(exactly = 1) { api.fetchHeroes() }
+
+        serving(hero(1, "axe"))
+        now += minute
+        assertEquals(listOf("axe"), cache.getHeroes().map { it.key })
+    }
+
+    private fun assertFails(call: () -> Unit) {
         try {
-            cache.getHeroes()
+            call()
             fail("the failure was swallowed")
         } catch (e: RuntimeException) {
             assertEquals("api down", e.message)
         }
+    }
+
+    @Test
+    fun `an empty first answer is an empty list, asked for again once the hold-off is over`() {
+        serving()
+        assertTrue(cache.getHeroes().isEmpty())
+        assertNull(cache.getHero("axe"))
+        coVerify(exactly = 1) { api.fetchHeroes() }
 
         serving(hero(1, "axe"))
+        assertNull(cache.getHero("axe"))
+        now += minute
+        assertEquals(1L, cache.getHero("axe")!!.id)
+    }
+
+    @Test
+    fun `clearing the cache ends the hold-off`() {
+        coEvery { api.fetchHeroes() } throws RuntimeException("api down")
+        assertFails { cache.getHeroes() }
+        serving(hero(1, "axe"))
+
+        cache.clearCache()
+
         assertEquals(listOf("axe"), cache.getHeroes().map { it.key })
     }
 
     @Test
-    fun `an empty first answer is an empty list, asked for again on the next call`() {
-        serving()
-        assertTrue(cache.getHeroes().isEmpty())
-        assertNull(cache.getHero("axe"))
+    fun `the list handed out cannot be changed by a caller`() {
+        serving(hero(1, "axe"), hero(2, "pudge"))
 
-        serving(hero(1, "axe"))
-        assertEquals(1L, cache.getHero("axe")!!.id)
+        val heroes = cache.getHeroes()
+
+        try {
+            @Suppress("UNCHECKED_CAST")
+            (heroes as MutableList<Hero>)[0] = heroes[1] // add and clear fail on a fixed-size list anyway
+            fail("the list the cache keeps could be changed")
+        } catch (e: UnsupportedOperationException) {
+            // read-only
+        }
+        assertEquals(listOf("axe", "pudge"), cache.getHeroes().map { it.key })
+        assertEquals(2L, cache.getHero("pudge")!!.id)
+    }
+
+    @Test
+    fun `concurrent first calls of getHeroes make one call to the API`() {
+        coEvery { api.fetchHeroes() } coAnswers {
+            Thread.sleep(300)
+            listOf(hero(1, "axe"))
+        }
+
+        val sizes = concurrently(8) { cache.getHeroes().size }
+
+        assertEquals(List(8) { 1 }, sizes)
+        coVerify(exactly = 1) { api.fetchHeroes() }
+    }
+
+    @Test
+    fun `concurrent first calls of getHero make one call to the API`() {
+        coEvery { api.fetchHeroes() } coAnswers {
+            Thread.sleep(300)
+            listOf(hero(1, "axe"))
+        }
+
+        val found = concurrently(8) { cache.getHero("axe")?.id?.toInt() ?: 0 }
+
+        assertEquals(List(8) { 1 }, found)
+        coVerify(exactly = 1) { api.fetchHeroes() }
+    }
+
+    // dedicated threads, started together
+    private fun <T> concurrently(count: Int, work: () -> T): List<T> {
+        val start = CountDownLatch(1)
+        val results = arrayOfNulls<Any>(count)
+        val threads = (0 until count).map { i ->
+            thread {
+                start.await()
+                results[i] = work()
+            }
+        }
+        start.countDown()
+        threads.forEach {
+            it.join(30_000)
+            assertTrue("a call did not end", !it.isAlive)
+        }
+        @Suppress("UNCHECKED_CAST")
+        return results.toList() as List<T>
     }
 
     @Test
@@ -161,13 +286,17 @@ class HeroesCacheTest {
     }
 
     @Test
-    fun `the cache keeps time with the system clock unless told otherwise`() {
+    fun `the cache keeps time with the monotonic system clock unless told otherwise`() {
         serving(hero(1, "axe"))
         val real = HeroesCacheImpl(api)
 
+        val before = System.nanoTime()
+        val read = real.clock()
+        val after = System.nanoTime()
+
+        assertTrue("the default clock is not System.nanoTime", read in before..after)
         real.getHeroes()
         real.getHero("axe")
-
         coVerify(exactly = 1) { api.fetchHeroes() }
     }
 
