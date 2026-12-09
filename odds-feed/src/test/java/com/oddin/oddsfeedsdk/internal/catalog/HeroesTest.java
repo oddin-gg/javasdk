@@ -104,13 +104,20 @@ class HeroesTest {
 
     @Test
     void theHeroesAreServedForAsLongAsTheyCannotBeFetched() {
+        api.respond(
+                HEROES,
+                200,
+                list(
+                        hero(1, "Anti-Mage", "antimage", null),
+                        hero(2, "Axe", "axe", null),
+                        hero(3, "Pudge", "pudge", null)));
         heroes.all();
         api.respond(HEROES, 404, Fixtures.read("rest/error/not_found.xml"));
         time.advance(Duration.ofDays(30));
         assertThat(heroes.all()).as("stale, not gone").hasSize(3);
         runRefreshes();
         assertThat(heroes.all()).hasSize(3);
-        assertThat(heroes.hero("npc_dota_hero_axe")).isNotNull();
+        assertThat(heroes.hero("axe")).isNotNull();
         assertThat(heroes.health().failing()).isEqualTo(1);
     }
 
@@ -127,6 +134,69 @@ class HeroesTest {
         runRefreshes();
         assertThat(heroes.all()).extracting(ListedHero::key).containsExactly("axe");
         assertThat(heroes.health().failedFetches()).isEqualTo(1);
+    }
+
+    @Test
+    void theRefreshAgeIsOneHourAndTheEdgeOfTheWindowIsExact() {
+        assertThat(Heroes.REFRESH_AGE).isEqualTo(Duration.ofHours(1));
+        heroes.all();
+        time.advance(Duration.ofHours(1));
+        heroes.all();
+        assertThat(queuedRefreshes)
+                .as("exactly one hour old: still served as it is")
+                .isEmpty();
+        time.advance(Duration.ofMillis(1));
+        heroes.all();
+        assertThat(queuedRefreshes)
+                .as("one millisecond past the hour: a refresh")
+                .hasSize(1);
+    }
+
+    @Test
+    void aFailedRefreshBacksTheNextOneOffFromTheFailureAndKeepsServingTheList() {
+        api.respond(HEROES, 200, list(hero(1, "Axe", "axe", null)));
+        heroes.all();
+        api.respond(HEROES, 404, Fixtures.read("rest/error/not_found.xml"));
+        time.advance(Heroes.REFRESH_AGE.plusSeconds(1));
+        assertThat(heroes.all()).as("a list of one hero is served").hasSize(1);
+        runRefreshes();
+        var fetched = api.requests("GET", HEROES).size();
+        for (int i = 0; i < 5; i++) {
+            assertThat(heroes.all()).hasSize(1);
+            assertThat(requireNonNull(heroes.hero("axe")).key()).isEqualTo("axe");
+        }
+        assertThat(queuedRefreshes).as("backing off: no refresh starts").isEmpty();
+        assertThat(api.requests("GET", HEROES)).hasSize(fetched);
+        time.advance(Duration.ofSeconds(1));
+        heroes.all();
+        assertThat(queuedRefreshes).as("the backoff ended: a refresh").hasSize(1);
+    }
+
+    @Test
+    void concurrentFirstReadsShareOneFetch() throws Exception {
+        var readers = 8;
+        var start = new java.util.concurrent.CountDownLatch(1);
+        var results = new ArrayList<java.util.concurrent.Future<List<ListedHero>>>();
+        for (int i = 0; i < readers; i++) {
+            results.add(threads.submit(() -> {
+                start.await();
+                return heroes.all();
+            }));
+        }
+        start.countDown();
+        for (var result : results) {
+            assertThat(result.get(30, java.util.concurrent.TimeUnit.SECONDS)).hasSize(3);
+        }
+        assertThat(api.requests("GET", HEROES))
+                .as("one fetch for %d readers", readers)
+                .hasSize(1);
+    }
+
+    @Test
+    void theListIsNotChangeableByAReader() {
+        var list = heroes.all();
+        assertThatThrownBy(list::clear).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(heroes.all()).hasSize(3);
     }
 
     @Test

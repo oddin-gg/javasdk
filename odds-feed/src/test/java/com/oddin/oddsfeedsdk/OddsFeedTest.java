@@ -73,6 +73,12 @@ class OddsFeedTest {
     @Test
     void theManagersWorkBeforeTheFeedOpens() {
         try (var api = FakeRestServer.start()) {
+            api.respond(
+                    "/v1/descriptions/heroes",
+                    200,
+                    "<heroes response_code=\"OK\"><hero id=\"1\" name=\"Anti-Mage\" key=\"antimage\"/>"
+                            + "<hero id=\"2\" name=\"Axe\" key=\"axe\"/>"
+                            + "<hero id=\"3\" name=\"Pudge\" key=\"pudge\"/></heroes>");
             var feed = feedAgainst(api);
             try {
                 assertThat(feed.getBookMakerDetail().getBookmakerId()).isEqualTo(53);
@@ -82,7 +88,7 @@ class OddsFeedTest {
                         .isEqualTo("Team Alpha vs Team Beta");
                 assertThat(feed.getMarketDescriptionManager().getMarketDescriptions())
                         .isNotEmpty();
-                assertThat(requireNonNull(feed.getMarketDescriptionManager().getHero("npc_dota_hero_axe"))
+                assertThat(requireNonNull(feed.getMarketDescriptionManager().getHero("axe"))
                                 .getName())
                         .isEqualTo("Axe");
                 assertThat(feed.getMarketDescriptionManager().getHeroes()).hasSize(3);

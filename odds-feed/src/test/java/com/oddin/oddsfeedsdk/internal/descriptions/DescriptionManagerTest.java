@@ -503,11 +503,17 @@ class DescriptionManagerTest {
 
     @Test
     void aHeroIsFoundByItsKeyAndAnUnknownKeyIsNullUnderEitherStrategy() {
+        // the key the API sends is the short one, the value a market specifier carries (hero=axe)
+        api.respond(
+                HEROES,
+                200,
+                "<heroes response_code=\"OK\"><hero id=\"1\" name=\"Anti-Mage\" key=\"antimage\"/>"
+                        + "<hero id=\"2\" name=\"Axe\" key=\"axe\" icon_path=\"https://x/axe.png\"/></heroes>");
         for (DescriptionManager manager : List.of(throwing, catching)) {
-            Hero axe = requireNonNull(manager.getHero("npc_dota_hero_axe"));
+            Hero axe = requireNonNull(manager.getHero("axe"));
             assertThat(axe.getId()).isEqualTo(2);
             assertThat(axe.getName()).isEqualTo("Axe");
-            assertThat(manager.getHero("npc_dota_hero_nobody")).isNull();
+            assertThat(manager.getHero("nobody")).isNull();
             assertThat(manager.getHero("")).isNull();
         }
         assertThat(api.requests("GET", HEROES)).as("one list, held").hasSize(1);
