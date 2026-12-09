@@ -1020,6 +1020,21 @@ class ApiClientTest {
         assertThat(api.requests("POST", PRODUCER_RECOVERY)).as("a 4xx is final").hasSize(1);
     }
 
+    /** A 404 with another body, or none, is not the API's answer to a start outside its range: it may clear. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "Not Found", "<error><message>The match was not found</message></error>"})
+    void aFourOhFourThatIsNotTheRangeAnswerIsNotRejected(String body) {
+        ApiClient client = client(b -> b);
+        api.respond(PRODUCER_RECOVERY, 404, body);
+        assertThatThrownBy(() -> client.postRecovery("pre", 1, Instant.ofEpochMilli(1_000L)))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> {
+                    assertThat(HttpStatusException.statusOf(e)).isEqualTo(404);
+                    assertThat(HttpStatusException.rejected(e)).isFalse();
+                });
+        assertThat(api.requests("POST", PRODUCER_RECOVERY)).as("a 4xx is final").hasSize(1);
+    }
+
     @Test
     void anApiErrorGivesTheExceptionItsMessageAsInZeroZeroX() {
         ApiClient client = client(b -> b);

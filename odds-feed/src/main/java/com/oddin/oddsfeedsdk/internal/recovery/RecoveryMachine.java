@@ -2170,11 +2170,12 @@ final class RecoveryMachine {
 
     /**
      * A request's outcome: accepted when {@code failure} is null. {@code rejected} says the API rejected the request
-     * itself, as it does one that asks from a start outside its range with a 404: it did not take it, and would not
-     * take one that asks for the same. It counts for a request of a producer that asks from a start. An event
-     * recovery is answered before the producers' requests are looked at, and a full snapshot asks from no start (0),
-     * so neither moves the producer's rejected start. A timeout, a 5xx, a failure with no answer and a refusal of the
-     * access or of the pace are not rejected: the API may have taken the request, or the start is no fault of it. The
+     * itself as one that asks from a start outside its range: it answered with a 404 that says so (any other 404 is
+     * no such answer), and it would not take a request that asks for the same. It counts for a request of a producer
+     * that asks from a start. An event recovery is answered before the producers' requests are looked at, and a full
+     * snapshot asks from no start (0), so neither moves the producer's rejected start. A timeout, a 5xx, a failure
+     * with no answer, a refusal of the access or of the pace, and a 404 that is not the range answer are not
+     * rejected: the API may have taken the request, or the failure is no fault of the start, and it may clear. The
      * machine knows nothing of the transport, so the actor, which reads what the call failed with, tells.
      */
     void answered(long requestId, @Nullable Exception failure, boolean rejected) {
@@ -2745,25 +2746,44 @@ final class RecoveryMachine {
      *
      * <p>A start the API rejected ({@link Track#rejectedUpTo}), and any before it, is treated as one before the window:
      * whatever holds it, the gap's own start included, the request asks from the edge instead, or from the earliest
-     * start inside the window past the rejected one.
+     * start inside the window past the rejected one, or from a millisecond past the rejected start where that lies
+     * later still; so does the request of a producer with no stateful window. After a step back of the producer's clock
+     * the mark can lie past the producer's now: no request then asks from the mark but from the producer's now, as the
+     * cap wins over the floor and a start past now asks for nothing ({@link #rejectedFloor}).
      */
     private long after(Track track, long oldestGap) {
         long after = oldestGap;
         long window = window(track);
-        if (after == 0 || window <= 0) {
+        long rejected = rejectedFloor(track);
+        if (after == 0) {
             return capped(track, after);
+        }
+        if (window <= 0) {
+            // no window to count from, but a start the API rejected is no start to ask from either
+            return Math.max(capped(track, after), rejected);
         }
         long windowStart = windowClock(track) - window;
         long edge = windowStart + edge(window);
         // the earliest start a request may ask from: the window's start, or past the last start the API rejected
-        long floor = track.rejectedUpTo > 0 ? Math.max(windowStart, saturated(track.rejectedUpTo, 1)) : windowStart;
+        long floor = Math.max(windowStart, rejected);
         if (after < floor) {
             // no later than the earliest start inside the window of another gap of the producer, or of a recovery that
             // a gap asks for again: the edge, a moment on, lies past it, and would skip what the API still holds. A
             // start the API rejected is no such start, nor is any before it: the edge, or what follows it
             return Math.min(Math.max(edge, floor), earliestInWindow(track, floor));
         }
+        // a start of the floor or later stays there: the cap is the producer's now, and the floor of a rejected start
+        // lies no later than that
         return Math.max(capped(track, after), Math.min(after, edge));
+    }
+
+    /**
+     * The start a request of the producer asks from at the earliest because the API rejected one: a millisecond past
+     * {@link Track#rejectedUpTo}, but no later than the producer's now, which a step back of its clock may have moved
+     * before the mark; 0 for no rejection.
+     */
+    private long rejectedFloor(Track track) {
+        return track.rejectedUpTo > 0 ? Math.min(saturated(track.rejectedUpTo, 1), pointNow(track)) : 0;
     }
 
     /**
@@ -4781,10 +4801,12 @@ final class RecoveryMachine {
         @Nullable
         Gap gap;
         /**
-         * The last start the API rejected (it answers one outside its range with a 404) of a request of the producer,
-         * or 0 for none: no request asks from it or from an earlier one, whatever still holds it ({@link Gap#asked}, a
-         * lane's owed or disabled starts), as the API would reject it again. Past the window the producer's clock
-         * moves, it says nothing.
+         * The last start the API rejected (it answers one outside its range with a 404 that says "Supported is only 3
+         * day range") of a request of the producer, or 0 for none: no request asks from it or from an earlier one,
+         * whatever still holds it ({@link Gap#asked}, a lane's owed or disabled starts), as the API would reject it
+         * again; see {@link #rejectedFloor} for what a step back of the producer's clock does to it. Past the window the
+         * producer's clock moves, it says nothing. Any other 404 does not set it: the start is kept, as the API may
+         * take it once the cause clears.
          */
         long rejectedUpTo;
         /** The start of the gap whose recovery was last clamped to the stateful window and warned of; 0 for none. */

@@ -3572,6 +3572,41 @@ class RecoveryActorTest {
     @ValueSource(ints = {400, 404})
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aStartTheApiAnsweredWithAStatusOfRejectionIsNotAskedAgain(int status) throws InterruptedException {
+        var asked = askedAgainAfterARefusalWith(status);
+        assertThat(asked.again().requestId())
+                .as("asked for again")
+                .isNotEqualTo(asked.first().requestId());
+        assertThat(asked.again().after())
+                .as("from the edge as it is five seconds on, not from the start the API rejected")
+                .isAfter(requireNonNull(asked.first().after()));
+    }
+
+    /**
+     * As above, the API answering with a 503, or with no status at all (the call never got an answer): the start is
+     * no rejected one, and the actor does not tell the machine it is. The recovery asked for again asks from the same
+     * start.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 503})
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aStartTheApiDidNotRejectIsAskedAgainFromTheSameStart(int status) throws InterruptedException {
+        var asked = askedAgainAfterARefusalWith(status);
+        assertThat(asked.again().requestId())
+                .as("asked for again")
+                .isNotEqualTo(asked.first().requestId());
+        assertThat(asked.again().after())
+                .as("from where the request asked")
+                .isEqualTo(requireNonNull(asked.first().after()));
+    }
+
+    private record AskedAgain(Request first, Request again) {}
+
+    /**
+     * The first recovery is clamped to the window and held while the client disables the producer and enables it
+     * again; the API then answers it with {@code status} (0 for a failure that has none), and the recovery is asked for
+     * again.
+     */
+    private AskedAgain askedAgainAfterARefusalWith(int status) throws InterruptedException {
         var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
         var clock = FeedClock.following(wall);
         producers.setProducerRecoveryFromTimestamp(
@@ -3611,12 +3646,7 @@ class RecoveryActorTest {
             actor.alive(PRE, later.wall(), later, true);
             awaitHandled(actor);
             wall.advance(Duration.ofMillis(100));
-
-            var again = api.next();
-            assertThat(again.requestId()).as("asked for again").isNotEqualTo(asked.requestId());
-            assertThat(again.after())
-                    .as("from the edge as it is five seconds on, not from the start the API rejected")
-                    .isAfter(requireNonNull(asked.after()));
+            return new AskedAgain(asked, api.next());
         } finally {
             held.countDown();
         }
@@ -5441,7 +5471,8 @@ class RecoveryActorTest {
                 if (status == 0) {
                     throw new ApiException("503");
                 }
-                var rejection = new HttpStatusException("POST", URI.create("https://api.invalid/recovery"), status);
+                var rejection = new HttpStatusException(
+                        "POST", URI.create("https://api.invalid/recovery"), status, status == 404);
                 throw new ApiException("answered " + status, null, rejection);
             }
         }
