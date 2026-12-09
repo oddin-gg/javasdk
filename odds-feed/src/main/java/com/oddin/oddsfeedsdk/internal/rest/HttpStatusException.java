@@ -12,7 +12,7 @@ public final class HttpStatusException extends IOException {
 
     private final int status;
 
-    HttpStatusException(String method, URI uri, int status) {
+    public HttpStatusException(String method, URI uri, int status) {
         super(method + " " + uri + " answered " + status);
         this.status = status;
     }
@@ -29,6 +29,15 @@ public final class HttpStatusException extends IOException {
             }
         }
         return 0;
+    }
+
+    /**
+     * Whether the API rejected the request itself as invalid, a 400: it did not take it, and a request that asks for
+     * the same would be rejected again. Not a 401 or 403 (the access token, or a quota), a 408 or 429 (not now), nor
+     * a 5xx or a failure with no answer, where the API may have taken the request.
+     */
+    public static boolean rejected(@Nullable Throwable failure) {
+        return statusOf(failure) == 400;
     }
 
     /** Whether the API refused the access token, which no retry changes. */

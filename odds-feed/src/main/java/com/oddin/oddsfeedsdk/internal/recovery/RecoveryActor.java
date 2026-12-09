@@ -9,6 +9,7 @@ import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.log.Throttle;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
 import com.oddin.oddsfeedsdk.internal.rest.Cancellation;
+import com.oddin.oddsfeedsdk.internal.rest.HttpStatusException;
 import com.oddin.oddsfeedsdk.internal.rest.RecoveryRequests;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
 import java.time.Duration;
@@ -1143,7 +1144,8 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                         machine.connectionDown();
                     }
                 }
-                case Fact.Answered(var requestId, var failure) -> machine.answered(requestId, failure);
+                case Fact.Answered(var requestId, var failure) ->
+                    machine.answered(requestId, failure, HttpStatusException.rejected(failure));
                 case Fact.ResetDone(var session, var number, var replaced, var ended, var queueEpoch) ->
                     machine.resetDone(session, number, replaced, ended, queueEpoch);
                 case Fact.RecoverEvent(var producer, var event, var stateful, var reply) ->

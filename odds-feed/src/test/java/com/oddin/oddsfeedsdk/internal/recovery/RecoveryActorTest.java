@@ -24,12 +24,14 @@ import com.oddin.oddsfeedsdk.internal.dispatch.ClockOffsets;
 import com.oddin.oddsfeedsdk.internal.producer.ProducerHooks;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
 import com.oddin.oddsfeedsdk.internal.rest.Cancellation;
+import com.oddin.oddsfeedsdk.internal.rest.HttpStatusException;
 import com.oddin.oddsfeedsdk.internal.rest.RecoveryRequests;
 import com.oddin.oddsfeedsdk.internal.xml.FeedDecoder;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducers;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -3559,6 +3561,66 @@ class RecoveryActorTest {
         awaitUp(PRE);
     }
 
+    /**
+     * The client's start, 70 hours old when it is set, lies before the window (three days) five hours on, so the first
+     * recovery is clamped to the window. While the API holds the answer the client disables the producer and enables it again: the
+     * lane's gap, which the recovery covers, takes the recovery's start. The API then answers 400: the actor tells the
+     * machine so, and the recovery asked for again does not ask from the start the API rejected but from the edge as it
+     * is a moment on.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aStartTheApiAnsweredWith400IsNotAskedAgain() throws InterruptedException {
+        var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
+        var clock = FeedClock.following(wall);
+        producers.setProducerRecoveryFromTimestamp(
+                PRE, wall.millis() - Duration.ofHours(70).toMillis());
+        var actor = new RecoveryActor(
+                producers,
+                settings(Duration.ofMillis(50), Harness.settings().staleWindow()),
+                api,
+                events(),
+                workers,
+                clock,
+                new Random(1),
+                RecoveryActor.CONTROL_CAPACITY,
+                RecoveryActor.SAMPLE_CAPACITY);
+        this.actor = actor;
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        wall.advance(Duration.ofHours(5));
+        var held = new CountDownLatch(1);
+        api.hold.set(held);
+        api.refuse.set(true);
+        api.refuseStatus.set(400);
+        try {
+            Stamp first = clock.stamp();
+            actor.alive(PRE, first.wall(), first, true);
+            var asked = api.next();
+            producers.setProducerState(PRE, false);
+            awaitHandled(actor);
+            producers.setProducerState(PRE, true);
+            awaitHandled(actor);
+            wall.advance(Duration.ofSeconds(5));
+            held.countDown();
+            awaitHandled(actor);
+            // an alive five seconds on, which the reissue's window counts back from, before its backoff has passed
+            Stamp later = clock.stamp();
+            actor.alive(PRE, later.wall(), later, true);
+            awaitHandled(actor);
+            wall.advance(Duration.ofMillis(100));
+
+            var again = api.next();
+            assertThat(again.requestId()).as("asked for again").isNotEqualTo(asked.requestId());
+            assertThat(again.after())
+                    .as("from the edge as it is five seconds on, not from the start the API rejected")
+                    .isAfter(requireNonNull(asked.after()));
+        } finally {
+            held.countDown();
+        }
+    }
+
     @Test
     void aRequestTheApiRefusedIsAskedForAgain() throws InterruptedException {
         RecoveryActor actor =
@@ -5317,6 +5379,8 @@ class RecoveryActorTest {
     private static final class Api implements RecoveryRequests {
         final BlockingQueue<Request> requests = new LinkedBlockingQueue<>();
         final AtomicBoolean refuse = new AtomicBoolean();
+        /** The status a refused request is answered with, as the transport reports it; 0 for a failure with none. */
+        final AtomicInteger refuseStatus = new AtomicInteger();
         /** Whether the next request fails with an error rather than the API's refusal. */
         final AtomicBoolean errorNext = new AtomicBoolean();
         /** What a request waits for before it answers; null for nothing. */
@@ -5372,7 +5436,12 @@ class RecoveryActorTest {
                 }
             }
             if (refuse.get()) {
-                throw new ApiException("503");
+                int status = refuseStatus.get();
+                if (status == 0) {
+                    throw new ApiException("503");
+                }
+                var rejection = new HttpStatusException("POST", URI.create("https://api.invalid/recovery"), status);
+                throw new ApiException("answered " + status, null, rejection);
             }
         }
     }
