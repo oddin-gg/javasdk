@@ -1017,6 +1017,28 @@ class ApiClientTest {
         assertThat(api.requests("GET", SUMMARY)).as("a 4xx is final").hasSize(1);
     }
 
+    /** A list the API sends with a refusing code is a failure, not a list: the heroes, the void reasons. */
+    @Test
+    void theHeroesAndTheVoidReasonsAnsweredWithACodeThatIsNotOkFailAsTheOtherListsDo() {
+        ApiClient client = client(b -> b);
+        api.respond(
+                "/v1/descriptions/heroes",
+                200,
+                "<heroes response_code=\"SERVICE_UNAVAILABLE\"><hero id=\"1\" name=\"Axe\" key=\"axe\"/></heroes>");
+        assertThatThrownBy(() -> client.fetchHeroes(Deadline.in(Duration.ofSeconds(10))))
+                .isInstanceOf(ApiException.class)
+                .hasMessage("Not acceptable response code from API: SERVICE_UNAVAILABLE");
+
+        api.respond(
+                "/v1/descriptions/void_reasons",
+                200,
+                "<void_reasons response_code=\"SERVICE_UNAVAILABLE\"><void_reason id=\"1\" name=\"NOT_PLAYED\"/></void_reasons>");
+        assertThatThrownBy(client::fetchMarketVoidReasons)
+                .isInstanceOf(ApiException.class)
+                .hasMessage("Not acceptable response code from API: SERVICE_UNAVAILABLE");
+        assertThat(events.received).as("neither is handed on").isEmpty();
+    }
+
     @Test
     void anAnswerThatIsNotOkOrNotReadableFails() {
         ApiClient client = client(b -> b);

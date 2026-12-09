@@ -154,6 +154,9 @@ class PublicShapeTest {
     /** Superclasses that differ on purpose, type to its new superclass. */
     private static final Map<String, String> SUPERTYPE_CHANGES = DIFFERENCES.supertypes();
 
+    /** Interfaces a type implements here that the baseline's did not, type to the interfaces. */
+    private static final Map<String, Set<String>> INTERFACE_ADDITIONS = DIFFERENCES.interfaces();
+
     /** Members deprecated here that the baseline did not deprecate. */
     private static final Set<String> NEWLY_DEPRECATED =
             DIFFERENCES.members("deprecated").keySet();
@@ -268,6 +271,15 @@ class PublicShapeTest {
                     .as("%s's superclass", name)
                     .contains(superclass);
         });
+        assertThat(INTERFACE_ADDITIONS).allSatisfy((name, added) -> {
+            assertThat(baseline).containsKey(ROOT + name);
+            assertThat(interfaces(baseline.get(ROOT + name)))
+                    .as("%s's interfaces", name)
+                    .doesNotContainAnyElementsOf(added);
+            assertThat(interfaces(current.get(ROOT + name)))
+                    .as("%s's interfaces", name)
+                    .containsAll(added);
+        });
         Set<String> baselineMembers = members(baseline);
         Set<String> currentMembers = members(current);
         assertThat(baselineMembers).containsAll(MEMBERS_NOT_HERE.keySet());
@@ -294,8 +306,10 @@ class PublicShapeTest {
         if (!expectedSuper.equals(newSuper)) {
             problems.add(name + ": extends " + newSuper + ", expected " + expectedSuper);
         }
-        if (!interfaces(old).equals(interfaces(now))) {
-            problems.add(name + ": implements " + interfaces(now) + ", was " + interfaces(old));
+        Set<String> expectedInterfaces = new TreeSet<>(interfaces(old));
+        expectedInterfaces.addAll(INTERFACE_ADDITIONS.getOrDefault(name, Set.of()));
+        if (!expectedInterfaces.equals(interfaces(now))) {
+            problems.add(name + ": implements " + interfaces(now) + ", expected " + expectedInterfaces);
         }
         if (!signature(old).equals(signature(now))) {
             problems.add(name + ": generic signature " + signature(now) + ", was " + signature(old));
@@ -691,9 +705,10 @@ class PublicShapeTest {
                     // every field, the reason above all, must say something
                     if (fields.length < 3
                             || Arrays.stream(fields).anyMatch(String::isBlank)
-                            || !Set.of("gone", "added", "signature", "supertype", "deprecated")
+                            || !Set.of("gone", "added", "signature", "supertype", "interface", "deprecated")
                                     .contains(fields[0])
-                            || (Set.of("signature", "supertype").contains(fields[0]) && fields.length < 4)) {
+                            || (Set.of("signature", "supertype", "interface").contains(fields[0])
+                                    && fields.length < 4)) {
                         throw new IllegalStateException(resource + ": cannot read the line: " + line);
                     }
                     entries.add(fields);
@@ -724,6 +739,16 @@ class PublicShapeTest {
             var supertypes = new TreeMap<String, String>();
             entries.stream().filter(e -> e[0].equals("supertype")).forEach(e -> supertypes.put(e[1], e[2]));
             return supertypes;
+        }
+
+        Map<String, Set<String>> interfaces() {
+            var interfaces = new TreeMap<String, Set<String>>();
+            entries.stream()
+                    .filter(e -> e[0].equals("interface"))
+                    .forEach(e -> interfaces
+                            .computeIfAbsent(e[1], name -> new TreeSet<>())
+                            .add(ROOT + e[2]));
+            return interfaces;
         }
 
         private Map<String, String> select(String kind, boolean members) {

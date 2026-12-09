@@ -113,6 +113,7 @@
     <jaxb:bindings node="//xs:element[@name='void_reasons']">
       <jaxb:class name="RAMarketVoidReasons"/>
       <jaxb:factoryMethod name="MarketVoidReasons"/>
+      <inheritance:implements>com.oddin.oddsfeedsdk.api.ResponseWithCode</inheritance:implements>
     </jaxb:bindings>
     <jaxb:bindings node="//xs:element[@name='void_reason']/xs:complexType">
       <jaxb:class name="VoidReason"/>
@@ -128,6 +129,7 @@
     <jaxb:bindings node="//xs:element[@name='heroes']">
       <jaxb:class name="RAHeroes"/>
       <jaxb:factoryMethod name="Heroes"/>
+      <inheritance:implements>com.oddin.oddsfeedsdk.api.ResponseWithCode</inheritance:implements>
     </jaxb:bindings>
     <jaxb:bindings node="//xs:element[@name='hero']/xs:complexType">
       <jaxb:class name="Hero"/>
