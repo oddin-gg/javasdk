@@ -2218,8 +2218,8 @@ final class RecoveryMachine {
                     // its start may lie before the API's window by an alive's delay: the reissues read the latest clock
                     track.refused = true;
                     if (rejected) {
-                        // the API said no to this start: the gaps that took it from the recovery do not ask from it
-                        askedNoMore(track, active.after);
+                        // the API said no to this start: no request of the producer asks from it or from an earlier one
+                        track.rejectedUpTo = Math.max(track.rejectedUpTo, active.after);
                     }
                     failed(track, active, mono, "the API did not accept it: " + failure.getMessage());
                 }
@@ -2740,6 +2740,10 @@ final class RecoveryMachine {
      * <p>A start before the window's start goes to the edge past it, but no later than the earliest start inside the
      * window of any other gap of the producer ({@link #earliestInWindow}): the margin is the cost of a gap older than
      * the window alone, and a gap that began inside it, a lane's or the producer's, keeps its start beside it.
+     *
+     * <p>A start the API rejected ({@link Track#rejectedUpTo}), and any before it, is treated as one before the window:
+     * whatever holds it, the gap's own start included, the request asks from the edge instead, or from the earliest
+     * start inside the window past the rejected one.
      */
     private long after(Track track, long oldestGap) {
         long after = oldestGap;
@@ -2749,35 +2753,39 @@ final class RecoveryMachine {
         }
         long windowStart = windowClock(track) - window;
         long edge = windowStart + edge(window);
-        if (after < windowStart) {
+        // the earliest start a request may ask from: the window's start, or past the last start the API rejected
+        long floor = track.rejectedUpTo > 0 ? Math.max(windowStart, saturated(track.rejectedUpTo, 1)) : windowStart;
+        if (after < floor) {
             // no later than the earliest start inside the window of another gap of the producer, or of a recovery that
-            // a gap asks for again: the edge, a moment on, lies past it, and would skip what the API still holds
-            return Math.min(edge, earliestInWindow(track, windowStart));
+            // a gap asks for again: the edge, a moment on, lies past it, and would skip what the API still holds. A
+            // start the API rejected is no such start, nor is any before it: the edge, or what follows it
+            return Math.min(Math.max(edge, floor), earliestInWindow(track, floor));
         }
         return Math.max(capped(track, after), Math.min(after, edge));
     }
 
     /**
-     * The earliest start at or after {@code windowStart} of the producer's gap and of its lanes' gaps, and of the
-     * {@link Gap#asked} of those; {@link Long#MAX_VALUE} for none.
+     * The earliest start at or after {@code floor} of the producer's gap and of its lanes' gaps, and of the
+     * {@link Gap#asked} of those; {@link Long#MAX_VALUE} for none. The floor is the window's start, or past a start
+     * the API rejected, which no holder of a start needs cleaning of.
      */
-    private long earliestInWindow(Track track, long windowStart) {
+    private long earliestInWindow(Track track, long floor) {
         long earliest = Long.MAX_VALUE;
         if (track.gap != null) {
-            earliest = inWindow(track.gap, windowStart, earliest);
+            earliest = inWindow(track.gap, floor, earliest);
         }
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.gap != null) {
-                earliest = inWindow(lane.gap, windowStart, earliest);
+                earliest = inWindow(lane.gap, floor, earliest);
             }
         }
         return earliest;
     }
 
-    private static long inWindow(Gap gap, long windowStart, long earliest) {
-        long start = gap.from >= windowStart ? gap.from : Long.MAX_VALUE;
-        return Math.min(earliest, Math.min(start, gap.asked.earliestFrom(windowStart)));
+    private static long inWindow(Gap gap, long floor, long earliest) {
+        long start = gap.from >= floor ? gap.from : Long.MAX_VALUE;
+        return Math.min(earliest, Math.min(start, gap.asked.earliestFrom(floor)));
     }
 
     /**
@@ -3159,27 +3167,6 @@ final class RecoveryMachine {
             Gap gap = lane == null ? null : lane.gap;
             if (gap != null && gap.seq <= active.covers) {
                 gap.asked = gap.asked.with(asked);
-            }
-        }
-    }
-
-    /**
-     * A start the API rejected is no longer one a gap asks again from: the request that asks from it is rejected
-     * again, and the edge's start, which the reissue after a refusal takes, is the one the API holds. Any other
-     * failure keeps it: a timeout, a 5xx or no answer may mean the API took the request. Of every gap of the
-     * producer, as the one that is numbered anew while the request is out has taken it ({@link #openGap(Track, Gap,
-     * long, boolean)}), and the ones the request covered.
-     */
-    private void askedNoMore(Track track, long start) {
-        Gap producerGap = track.gap;
-        if (producerGap != null) {
-            producerGap.asked = producerGap.asked.without(start);
-        }
-        for (SessionState session : sessions.values()) {
-            Lane lane = session.lanes.get(track.id);
-            Gap gap = lane == null ? null : lane.gap;
-            if (gap != null) {
-                gap.asked = gap.asked.without(start);
             }
         }
     }
@@ -4791,6 +4778,12 @@ final class RecoveryMachine {
         /** What every session misses because the producer stopped sending; null for nothing. */
         @Nullable
         Gap gap;
+        /**
+         * The last start the API rejected as invalid (a 400) of a request of the producer, or 0 for none: no request
+         * asks from it or from an earlier one, whatever still holds it ({@link Gap#asked}, a lane's owed or disabled
+         * starts), as the API would reject it again. Past the window the producer's clock moves, it says nothing.
+         */
+        long rejectedUpTo;
         /** The start of the gap whose recovery was last clamped to the stateful window and warned of; 0 for none. */
         long clampWarnedFrom;
         /** The resume point last published, or {@link #NO_POINT}. */
@@ -5252,7 +5245,7 @@ final class RecoveryMachine {
      * hides none of the later ones. At most {@link #KEPT}: past them the earliest goes, as it leaves the window first.
      * Never changed.
      */
-    static final class Starts {
+    private static final class Starts {
         static final Starts NONE = new Starts(new long[0]);
         /** More than a lane's queue holds the recoveries of, or a gap asks again for, but for a flood. */
         private static final int KEPT = 8;
@@ -5278,17 +5271,6 @@ final class RecoveryMachine {
             all[insert] = start;
             System.arraycopy(values, insert, all, insert + 1, values.length - insert);
             return new Starts(all.length <= KEPT ? all : Arrays.copyOfRange(all, all.length - KEPT, all.length));
-        }
-
-        Starts without(long start) {
-            int at = Arrays.binarySearch(values, start);
-            if (at < 0) {
-                return this;
-            }
-            var rest = new long[values.length - 1];
-            System.arraycopy(values, 0, rest, 0, at);
-            System.arraycopy(values, at + 1, rest, at, rest.length - at);
-            return rest.length == 0 ? NONE : new Starts(rest);
         }
 
         Starts with(Starts more) {
