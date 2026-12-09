@@ -269,6 +269,10 @@ class ApiClientImpl @Inject constructor(
 
     override suspend fun fetchHeroes(): List<RAHeroes.Hero> {
         val data: RAHeroes = fetchData("/descriptions/heroes")
+        // the answer may leave the code out; one that is there must be OK
+        if (data.responseCode != null && data.responseCode != RAResponseCode.OK) {
+            throw ApiException("Not acceptable response code from API: ${data.responseCode}")
+        }
         return data.hero
     }
 
