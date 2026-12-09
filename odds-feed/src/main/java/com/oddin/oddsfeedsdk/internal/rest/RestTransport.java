@@ -327,7 +327,8 @@ public final class RestTransport implements AutoCloseable {
                 report(method, uri, status, started, attempt, null);
                 return new Answer(uri, answer.body());
             }
-            var error = new HttpStatusException(method, uri, status);
+            var error = new HttpStatusException(
+                    method, uri, status, status == 404 && HttpStatusException.rangeAnswer(answer.body()));
             ApiCall call = report(method, uri, status, started, attempt, broken != null ? broken : error);
             if (status / 100 == 2 && broken != null) {
                 // a success that broke off fails by what cut it, not by its status

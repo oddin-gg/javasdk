@@ -439,9 +439,14 @@ final class Harness {
         machine.answered(call.requestId(), new ApiException("503"));
     }
 
-    /** The API answered the request with {@code status}, as the transport reports it. */
+    /** The API answered the request with {@code status}, as the transport reports it: a 404 with its range answer. */
     void refuse(Outbox.Call call, int status) {
-        var failure = new HttpStatusException("POST", URI.create("https://api.invalid/recovery"), status);
+        refuse(call, status, status == 404);
+    }
+
+    /** The API answered the request with {@code status}, and a body that is its range answer when {@code range}. */
+    void refuse(Outbox.Call call, int status, boolean range) {
+        var failure = new HttpStatusException("POST", URI.create("https://api.invalid/recovery"), status, range);
         var refused = new ApiException("answered " + status, null, failure);
         machine.answered(call.requestId(), refused, HttpStatusException.rejected(refused));
     }

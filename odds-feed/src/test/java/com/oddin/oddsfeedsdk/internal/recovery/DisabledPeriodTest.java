@@ -133,8 +133,10 @@ class DisabledPeriodTest {
      * is in flight: the client's start is 55 minutes old, the producer is disabled before its first alive and enabled
      * seventy minutes on, the first alive is unsubscribed (the producer's gap opens at it), and the recovery that goes
      * out is clamped to the window. A second alive shows the producer's clock ten seconds behind the first's placing,
-     * which takes the disable back; silence then gives the recovery up. The gap, which the recovery covers, still
-     * carries where it asked: the recovery asked for again starts no later than the clamped one.
+     * which takes the disable back. Session 1 closes then, and with it the lane's gap, which would carry where the
+     * recovery asked as well; session 2, which opens after the recovery was asked, has a gap that does not. The
+     * producer's gap alone carries it, and the API's refusal (a 503) asks for the recovery again from no later than the
+     * clamped one.
      */
     @Test
     @Timeout(60)
@@ -155,7 +157,6 @@ class DisabledPeriodTest {
         assertThat(snapshots).as("a recovery asked for after the first alive").isNotEmpty();
         var clamped = snapshots.getLast();
         assertThat(clamped.after()).as("clamped to the window").isNotNull();
-        hourWindow.accept(clamped);
         long behind = Duration.ofSeconds(10).toMillis();
         hourWindow.advance(Duration.ofSeconds(1));
         hourWindow.machine.alive(
@@ -164,10 +165,13 @@ class DisabledPeriodTest {
                 .as("still in flight")
                 .isEqualTo(clamped.requestId());
 
-        hourWindow.advance(Duration.ofSeconds(25));
-        assertThat(hourWindow.machine.inFlightRecovery(PRE))
-                .as("given up at the silence")
-                .isZero();
+        hourWindow.close(1);
+        hourWindow.open(2, MessageInterest.ALL);
+        assertThat(hourWindow.machine.gapFrom(2, PRE))
+                .as("the new session's gap is the recovery's start or later: it holds nothing the clamped one asked")
+                .isGreaterThan(requireNonNull(clamped.after()).toEpochMilli());
+        hourWindow.refuse(clamped, 503);
+        hourWindow.advance(Duration.ofSeconds(5));
         hourWindow.machine.alive(
                 PRE, hourWindow.now() - behind, hourWindow.now() - behind, hourWindow.feedClock.stamp(), true);
 

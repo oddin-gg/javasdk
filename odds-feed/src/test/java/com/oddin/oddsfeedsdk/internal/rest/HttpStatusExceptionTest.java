@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -12,21 +13,58 @@ import org.junit.jupiter.params.provider.ValueSource;
 class HttpStatusExceptionTest {
 
     private static ApiException failedWith(int status) {
-        var cause = new HttpStatusException("POST", URI.create("https://api.invalid/recovery"), status);
+        return failedWith(status, false);
+    }
+
+    private static ApiException failedWith(int status, boolean rangeAnswer) {
+        var cause = new HttpStatusException("POST", URI.create("https://api.invalid/recovery"), status, rangeAnswer);
         return new ApiException("answered " + status, null, cause);
     }
 
-    /** The API answers a start outside its range with a 404; a 400 is taken alike. */
+    /** The API answers a start outside its range with a 404 that says so; a 400 is taken alike. */
     @ParameterizedTest
     @ValueSource(ints = {400, 404})
     void aRequestTheApiDoesNotTakeIsRejected(int status) {
-        assertThat(HttpStatusException.rejected(failedWith(status))).isTrue();
+        assertThat(HttpStatusException.rejected(failedWith(status, true))).isTrue();
+    }
+
+    /** Any other 404 may clear: a plain one, or one with another body or none, is not rejected. */
+    @Test
+    void aFourOhFourThatIsNotTheRangeAnswerIsNotRejected() {
+        assertThat(HttpStatusException.rejected(failedWith(404))).isFalse();
+        assertThat(HttpStatusException.rejected(new ApiException(
+                        "answered 404", null, new HttpStatusException("GET", URI.create("https://a"), 404))))
+                .isFalse();
+    }
+
+    @Test
+    void aFourHundredIsRejectedWhateverItsBody() {
+        assertThat(HttpStatusException.rejected(failedWith(400))).isTrue();
     }
 
     @ParameterizedTest
     @ValueSource(ints = {301, 401, 403, 405, 408, 409, 429, 500, 502, 503, 504})
     void anyOtherAnswerIsNotRejected(int status) {
-        assertThat(HttpStatusException.rejected(failedWith(status))).isFalse();
+        assertThat(HttpStatusException.rejected(failedWith(status, true))).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "Supported is only 3 day range",
+                "SUPPORTED IS ONLY 3 DAY RANGE",
+                "<response><message>Supported is only 3 day range.</message></response>"
+            })
+    void theRangeAnswerIsReadFromTheBodyWhateverItsCase(String body) {
+        assertThat(HttpStatusException.rangeAnswer(body.getBytes(StandardCharsets.UTF_8)))
+                .isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "Not Found", "<response><message>Match not found</message></response>", "3 days"})
+    void anyOtherBodyIsNotTheRangeAnswer(String body) {
+        assertThat(HttpStatusException.rangeAnswer(body.getBytes(StandardCharsets.UTF_8)))
+                .isFalse();
     }
 
     @Test
