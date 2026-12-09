@@ -47,6 +47,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The REST client against the fake API: each rule of the call policy, and what it sends. */
 class ApiClientTest {
@@ -1004,6 +1006,18 @@ class ApiClientTest {
         }
         assertThat(api.requests("GET", WHOAMI)).as("never retried").hasSize(2);
         assertThat(events.refused).extracting(ApiCall::status).containsExactly(401, 403);
+    }
+
+    /** The API answers a recovery from a start outside its range with a 404: not retried, and rejected for the machine. */
+    @ParameterizedTest
+    @ValueSource(ints = {400, 404})
+    void aRecoveryFromAStartTheApiRejectsFailsAsRejected(int status) {
+        ApiClient client = client(b -> b);
+        api.respond(PRODUCER_RECOVERY, status, "Supported is only 3 day range");
+        assertThatThrownBy(() -> client.postRecovery("pre", 1, Instant.ofEpochMilli(1_000L)))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> assertThat(HttpStatusException.rejected(e)).isTrue());
+        assertThat(api.requests("POST", PRODUCER_RECOVERY)).as("a 4xx is final").hasSize(1);
     }
 
     @Test
