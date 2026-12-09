@@ -52,7 +52,10 @@ class MainInjectionModule(
         ).`in`(Singleton::class.java)
         bind(MarketFactory::class.java).to(MarketFactoryImpl::class.java)
         bind(MarketDataFactory::class.java).to(MarketDataFactoryImpl::class.java)
-        bind(ApiClient::class.java).to(ApiClientImpl::class.java).`in`(Singleton::class.java)
+        // one client for both: the heroes call is not on ApiClient, see HeroesApi
+        bind(ApiClientImpl::class.java).`in`(Singleton::class.java)
+        bind(ApiClient::class.java).to(ApiClientImpl::class.java)
+        bind(HeroesApi::class.java).to(ApiClientImpl::class.java)
         bind(TaskManager::class.java).to(TaskManagerImpl::class.java).`in`(Singleton::class.java)
         bind(SportsInfoManager::class.java).to(SportsInfoManagerImpl::class.java).`in`(Singleton::class.java)
         bind(MarketDescriptionManager::class.java).to(MarketDescriptionManagerImpl::class.java)

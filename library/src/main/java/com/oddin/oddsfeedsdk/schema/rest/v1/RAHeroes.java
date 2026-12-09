@@ -7,6 +7,7 @@
 
 package com.oddin.oddsfeedsdk.schema.rest.v1;
 
+import com.oddin.oddsfeedsdk.api.ResponseWithCode;
 import java.util.ArrayList;
 import java.util.List;
 import javax.xml.bind.annotation.XmlAccessType;
@@ -53,7 +54,7 @@ import javax.xml.bind.annotation.XmlType;
         "hero"
 })
 @XmlRootElement(name = "heroes")
-public class RAHeroes {
+public class RAHeroes implements ResponseWithCode {
 
     @XmlElement(name = "hero")
     protected List<Hero> hero;

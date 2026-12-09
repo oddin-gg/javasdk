@@ -54,14 +54,6 @@ interface ApiClient {
     suspend fun fetchMarketDescriptions(locale: Locale): List<RAMarketDescription>
     suspend fun fetchMarketDescriptionsWithDynamicOutcomes(marketTypeId: Int, marketVariant: String, locale: Locale): List<RAMarketDescription>
     suspend fun fetchMarketVoidReasons(): List<RAMarketVoidReasons.VoidReason>
-    /**
-     * Added after the interface was published, so an implementation compiled against an earlier
-     * version keeps working; ApiClientImpl overrides it.
-     */
-    suspend fun fetchHeroes(): List<RAHeroes.Hero> {
-        throw UnsupportedOperationException("fetchHeroes is not supported by this ApiClient")
-    }
-
     suspend fun postReplayClear(nodeId: Int?): Boolean
     suspend fun postReplayStop(nodeId: Int?): Boolean
     suspend fun fetchReplaySetContent(nodeId: Int?): List<RAReplayEvent>
@@ -86,7 +78,7 @@ private val logger = KotlinLogging.logger {}
 class ApiClientImpl @Inject constructor(
     oddsFeedConfiguration: OddsFeedConfiguration,
     private val dispatchManager: DispatchManager
-) : ApiClient {
+) : ApiClient, HeroesApi {
     // Serialized: onNext is called from every thread that issues an API call, and
     // the observeOn queues downstream are single-producer.
     private val publisher = PublishSubject.create<Any>().toSerialized()
@@ -269,10 +261,6 @@ class ApiClientImpl @Inject constructor(
 
     override suspend fun fetchHeroes(): List<RAHeroes.Hero> {
         val data: RAHeroes = fetchData("/descriptions/heroes")
-        // the answer may leave the code out; one that is there must be OK
-        if (data.responseCode != null && data.responseCode != RAResponseCode.OK) {
-            throw ApiException("Not acceptable response code from API: ${data.responseCode}")
-        }
         return data.hero
     }
 

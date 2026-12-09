@@ -61,36 +61,73 @@ class ApiClientHeroesTest {
         }
     }
 
-    private fun fetch(answer: String) = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).let { server ->
-        server.createContext("/") {
-            val bytes = answer.toByteArray()
-            it.responseHeaders.add("Content-Type", "application/xml")
-            it.sendResponseHeaders(200, bytes.size.toLong())
-            it.responseBody.use { out -> out.write(bytes) }
+    private fun <T> serve(answer: String, call: suspend (ApiClientImpl) -> T): T =
+        HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).let { server ->
+            server.createContext("/") {
+                val bytes = answer.toByteArray()
+                it.responseHeaders.add("Content-Type", "application/xml")
+                it.sendResponseHeaders(200, bytes.size.toLong())
+                it.responseBody.use { out -> out.write(bytes) }
+            }
+            server.start()
+            val client = ApiClientImpl(config, mockk<DispatchManager>(relaxed = true))
+            try {
+                client.fuel.basePath = "http://127.0.0.1:${server.address.port}/v1"
+                runBlocking { call(client) }
+            } finally {
+                client.close()
+                server.stop(0)
+            }
         }
-        server.start()
-        val client = ApiClientImpl(config, mockk<DispatchManager>(relaxed = true))
+
+    private fun fetch(answer: String) = serve(answer) { it.fetchHeroes() }
+
+    private fun fetchVoidReasons(answer: String) = serve(answer) { it.fetchMarketVoidReasons() }
+
+    private fun assertRefused(code: String, call: () -> Unit) {
         try {
-            client.fuel.basePath = "http://127.0.0.1:${server.address.port}/v1"
-            runBlocking { client.fetchHeroes() }
-        } finally {
-            client.close()
-            server.stop(0)
+            call()
+            fail("an answer with the code $code was accepted")
+        } catch (e: ApiException) {
+            assertEquals("Not acceptable response code from API: $code", e.message)
         }
     }
 
     @Test(timeout = 60_000)
     fun `an answer with a response code that is not OK is a failure, not a list`() {
-        try {
+        assertRefused("FORBIDDEN") {
             fetch("""<heroes response_code="FORBIDDEN"><hero id="1" name="A" key="a"/></heroes>""")
-            fail("a heroes list with a response code that is not OK was accepted")
-        } catch (e: ApiException) {
-            assertTrue(e.message!!.contains("FORBIDDEN"))
+        }
+        assertRefused("SERVICE_UNAVAILABLE") {
+            fetch("""<heroes response_code="SERVICE_UNAVAILABLE"><hero id="1" name="A" key="a"/></heroes>""")
         }
     }
 
     @Test(timeout = 60_000)
-    fun `an answer without a response code is accepted`() {
-        assertEquals(listOf("a"), fetch("""<heroes><hero id="1" name="A" key="a"/></heroes>""").map { it.key })
+    fun `an answer without a response code is refused as the other lists are`() {
+        assertRefused("null") { fetch("""<heroes><hero id="1" name="A" key="a"/></heroes>""") }
+    }
+
+    @Test(timeout = 60_000)
+    fun `the void reasons with a response code that is not OK are a failure, not a list`() {
+        assertRefused("SERVICE_UNAVAILABLE") {
+            fetchVoidReasons(
+                """<void_reasons response_code="SERVICE_UNAVAILABLE"><void_reason id="1" name="NOT_PLAYED"/></void_reasons>"""
+            )
+        }
+        assertRefused("null") {
+            fetchVoidReasons("""<void_reasons><void_reason id="1" name="NOT_PLAYED"/></void_reasons>""")
+        }
+        val reasons = fetchVoidReasons(
+            """<void_reasons response_code="OK"><void_reason id="1" name="NOT_PLAYED"/></void_reasons>"""
+        )
+        assertEquals(listOf("NOT_PLAYED"), reasons.map { it.name })
+    }
+
+    @Test
+    fun `the heroes call is not on ApiClient, so that interface keeps the shape it was published with`() {
+        assertTrue(ApiClient::class.java.methods.none { it.name == "fetchHeroes" })
+        assertTrue(HeroesApi::class.java.isAssignableFrom(ApiClientImpl::class.java))
+        assertTrue(ApiClient::class.java.isAssignableFrom(ApiClientImpl::class.java))
     }
 }
