@@ -132,7 +132,7 @@ class DisabledPeriodTest {
      * The first alive's clock correction numbers the producer's own gap anew while a clamped recovery that covers it
      * is in flight: the client's start is 55 minutes old, the producer is disabled before its first alive and enabled
      * seventy minutes on, the first alive is unsubscribed (the producer's gap opens at it), and the recovery that goes
-     * out is clamped to the window. A second alive shows the producer's clock ten minutes behind the first's placing,
+     * out is clamped to the window. A second alive shows the producer's clock ten seconds behind the first's placing,
      * which takes the disable back; silence then gives the recovery up. The gap, which the recovery covers, still
      * carries where it asked: the recovery asked for again starts no later than the clamped one.
      */
@@ -156,7 +156,7 @@ class DisabledPeriodTest {
         var clamped = snapshots.getLast();
         assertThat(clamped.after()).as("clamped to the window").isNotNull();
         hourWindow.accept(clamped);
-        long behind = Duration.ofMinutes(10).toMillis();
+        long behind = Duration.ofSeconds(10).toMillis();
         hourWindow.advance(Duration.ofSeconds(1));
         hourWindow.machine.alive(
                 PRE, hourWindow.now() - behind, hourWindow.now() - behind, hourWindow.feedClock.stamp(), true);

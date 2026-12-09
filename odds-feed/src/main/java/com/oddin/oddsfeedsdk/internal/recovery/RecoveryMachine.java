@@ -1263,7 +1263,7 @@ final class RecoveryMachine {
                 Active active = requireNonNull(track.active);
                 long disable = unrecoveredStart(track, pointAt(track, track.revisableDisable));
                 if (disable < recoveryStart(track, active)) {
-                    track.gap = openGap(track.gap, disable, false);
+                    track.gap = openGap(track, track.gap, disable, false);
                 }
             }
         } else {
