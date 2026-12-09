@@ -2170,10 +2170,12 @@ final class RecoveryMachine {
 
     /**
      * A request's outcome: accepted when {@code failure} is null. {@code rejected} says the API rejected the request
-     * itself as invalid, as for a start outside its window: it did not take it, and would not take one that asks for
-     * the same. A timeout, a 5xx, a failure with no answer and a refusal of the access or of the pace are not: the API
-     * may have taken the request, or the start is no fault of it. The machine knows nothing of the transport, so the
-     * actor, which reads what the call failed with, tells.
+     * itself, as it does one that asks from a start outside its range with a 404: it did not take it, and would not
+     * take one that asks for the same. It counts for a request of a producer that asks from a start. An event
+     * recovery is answered before the producers' requests are looked at, and a full snapshot asks from no start (0),
+     * so neither moves the producer's rejected start. A timeout, a 5xx, a failure with no answer and a refusal of the
+     * access or of the pace are not rejected: the API may have taken the request, or the start is no fault of it. The
+     * machine knows nothing of the transport, so the actor, which reads what the call failed with, tells.
      */
     void answered(long requestId, @Nullable Exception failure, boolean rejected) {
         long mono = mono();
@@ -4779,9 +4781,10 @@ final class RecoveryMachine {
         @Nullable
         Gap gap;
         /**
-         * The last start the API rejected as invalid (a 400) of a request of the producer, or 0 for none: no request
-         * asks from it or from an earlier one, whatever still holds it ({@link Gap#asked}, a lane's owed or disabled
-         * starts), as the API would reject it again. Past the window the producer's clock moves, it says nothing.
+         * The last start the API rejected (it answers one outside its range with a 404) of a request of the producer,
+         * or 0 for none: no request asks from it or from an earlier one, whatever still holds it ({@link Gap#asked}, a
+         * lane's owed or disabled starts), as the API would reject it again. Past the window the producer's clock
+         * moves, it says nothing.
          */
         long rejectedUpTo;
         /** The start of the gap whose recovery was last clamped to the stateful window and warned of; 0 for none. */

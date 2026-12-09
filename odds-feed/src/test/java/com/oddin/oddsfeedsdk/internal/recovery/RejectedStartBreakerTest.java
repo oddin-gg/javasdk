@@ -14,7 +14,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Tries to break the rule that a start the API rejected (a 400) is not asked again, while any other failure keeps it:
+ * Tries to break the rule that a start the API rejected (it answers one outside its range with a 404) is not asked again, while any other failure keeps it:
  * the start is kept by more holders than the gaps' {@code asked} the rejection cleans.
  */
 class RejectedStartBreakerTest {
@@ -50,17 +50,18 @@ class RejectedStartBreakerTest {
     /**
      * Session 2, which takes no snapshot complete, is disabled-for with the clamped recovery in flight: the disabled
      * start keeps the recovery's start ({@code disabledAsked}), which the gap takes at the enable. The API rejects the
-     * request (400) while the producer is disabled: the reissue after the enable must not ask from that start.
+     * request (404) while the producer is disabled: the reissue after the enable must not ask from that start.
      */
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {400, 404})
     @Timeout(60)
-    void aStartTheApiRejectedIsNotAskedAgainFromADisabledStartThatKeptIt() {
+    void aStartTheApiRejectedIsNotAskedAgainFromADisabledStartThatKeptIt(int status) {
         var split = new Harness(Harness.settings(), false, 60);
         var clamped = clampedRecoveryLowPriorityMayHold(split);
         split.advance(Duration.ofSeconds(2));
         split.producers.setProducerState(PRE, false);
 
-        split.refuse(clamped, 400);
+        split.refuse(clamped, status);
         split.advance(Duration.ofSeconds(5));
         split.producers.setProducerState(PRE, true);
         split.advance(Duration.ofSeconds(1));
@@ -79,7 +80,7 @@ class RejectedStartBreakerTest {
     /**
      * The clamped recovery completed on session 1; session 2 (no snapshot complete) may still hold what it sent, so
      * its lane owes the recovery's start. Session 2's queue is lost: its gap asks again from that start, and the API
-     * rejects it (400). The lane still owes the start: a second loss of the queue, before the reissue, must not bring
+     * rejects it (404). The lane still owes the start: a second loss of the queue, before the reissue, must not bring
      * it back as a start.
      */
     @Test
@@ -96,7 +97,7 @@ class RejectedStartBreakerTest {
         assertThat(second.requestId()).as("session 2's loss asked again").isNotEqualTo(clamped.requestId());
         assertThat(second.after()).as("from where the completed one asked").isEqualTo(clamped.after());
 
-        split.refuse(second, 400);
+        split.refuse(second, 404);
         split.machine.channelLost(2);
         split.machine.channelReopened(2);
         split.advance(Duration.ofSeconds(10));
@@ -120,7 +121,7 @@ class RejectedStartBreakerTest {
         split.machine.channelReopened(2);
         var second = split.lastSnapshot(PRE);
 
-        split.refuse(second, 400);
+        split.refuse(second, 404);
         split.advance(Duration.ofSeconds(10));
         split.alive(PRE);
 
@@ -132,7 +133,7 @@ class RejectedStartBreakerTest {
     /**
      * As above, and session 2's lane, which still owes the rejected start, is found late while the request from it is
      * out: the lane keeps the start as part of its late start ({@code Lane.lateAsked}), which the lane's gap takes
-     * when it is on time again. The API rejects the request (400) before that: the reissue must not ask from it.
+     * when it is on time again. The API rejects the request (404) before that: the reissue must not ask from it.
      */
     @Test
     @Timeout(60)
@@ -152,7 +153,7 @@ class RejectedStartBreakerTest {
                 .as("session 2's lane is late")
                 .isNotNull();
 
-        split.refuse(second, 400);
+        split.refuse(second, 404);
         split.live(2, PRE, Duration.ZERO);
         split.advance(Duration.ofSeconds(10));
         split.alive(PRE);
@@ -168,7 +169,7 @@ class RejectedStartBreakerTest {
 
     /**
      * A gap that began inside the window (a window of a minute, its edge fifteen seconds in), when the feed opened: the
-     * recovery asks from the gap's own start, which the API rejects (400). The reissue five seconds on must not ask
+     * recovery asks from the gap's own start, which the API rejects (404). The reissue five seconds on must not ask
      * from the same start. With {@code tens} of 5 the start lies before the edge, which the reissue takes.
      */
     @ParameterizedTest
@@ -189,7 +190,7 @@ class RejectedStartBreakerTest {
         shortWindow.machine.channelReopened(1);
         var first = shortWindow.lastSnapshot(PRE);
 
-        shortWindow.refuse(first, 400);
+        shortWindow.refuse(first, 404);
         shortWindow.advance(Duration.ofSeconds(5));
         shortWindow.alive(PRE);
 

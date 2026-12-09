@@ -266,6 +266,24 @@ class RecoveryMachineTest {
         }
     }
 
+    /** A 404 of a recovery that asks from no start says nothing of a start: it is asked for again, still a full one. */
+    @Test
+    void aFullSnapshotThatAnsweredWith404IsAskedForAgainAsAFullSnapshot() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(PRE);
+        var first = feed.lastSnapshot(PRE);
+        assertThat(first.after()).as("a full snapshot").isNull();
+
+        feed.refuse(first, 404);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(first.requestId());
+        assertThat(again.after()).as("still a full snapshot").isNull();
+    }
+
     @Test
     void aStartCappedAtTheProducersNowIsNoClamp() {
         // the client's start is an hour ahead of the producer's clock: the recovery asks from its now

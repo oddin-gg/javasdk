@@ -971,16 +971,17 @@ class RecoveryWindowStartTest {
     /**
      * The clamped recovery of a disabled time is out, and a disable and an enable number the lane's gap anew before the
      * API answers: the gap takes the recovery's start, so that a recovery given up is asked again from it. The API
-     * then rejects the request as invalid (a 400): the start is one it said no to, and the reissue asks from the edge
+     * then rejects the request (a 404, as it answers a start outside its range): the start is one it said no to, and the reissue asks from the edge
      * as it is five seconds on, inside the API's window, not again from the start it rejected.
      */
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {400, 404})
     @Timeout(60)
-    void aStartTheApiRejectedIsNotAskedAgainAfterADisableAndAnEnableNumberedTheGapAnew() {
+    void aStartTheApiRejectedIsNotAskedAgainAfterADisableAndAnEnableNumberedTheGapAnew(int status) {
         var refused = new Harness(Harness.settings(), false, 60);
         var clamped = clampedRecoveryOfADisabledTimeThenADisableAndAnEnable(refused);
 
-        refused.refuse(clamped, 400);
+        refused.refuse(clamped, status);
         refused.advance(Duration.ofSeconds(5));
 
         var again = refused.lastSnapshot(PRE);
@@ -997,7 +998,7 @@ class RecoveryWindowStartTest {
      * reissue asks from where the request asked, which is still inside the window.
      */
     @ParameterizedTest
-    @ValueSource(ints = {0, 403, 408, 429, 500, 503})
+    @ValueSource(ints = {0, 401, 403, 408, 429, 500, 503})
     @Timeout(60)
     void aStartTheApiDidNotRejectIsAskedAgainAfterADisableAndAnEnableNumberedTheGapAnew(int status) {
         var refused = new Harness(Harness.settings(), false, 60);
@@ -1008,6 +1009,29 @@ class RecoveryWindowStartTest {
         } else {
             refused.refuse(clamped, status);
         }
+        refused.advance(Duration.ofSeconds(5));
+
+        var again = refused.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after()).as("from where the request asked").isEqualTo(clamped.after());
+    }
+
+    /**
+     * As above, an event recovery of the producer refused with a 404 while the clamped recovery is out: a 404 is
+     * a rejection of a start for a request that asks from one, and an event recovery asks from none. When the clamped
+     * recovery then fails with a 503, the one asked for again asks from where it asked.
+     */
+    @Test
+    @Timeout(60)
+    void aMissingEventDoesNotRejectTheStartOfARecoveryOfTheProducer() {
+        var refused = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryOfADisabledTimeThenADisableAndAnEnable(refused);
+        assertThat(refused.recoverEvent(PRE)).isNotDone();
+        var event = refused.calls.getLast();
+        assertThat(event).isNotSameAs(clamped);
+
+        refused.refuse(event, 404);
+        refused.refuse(clamped, 503);
         refused.advance(Duration.ofSeconds(5));
 
         var again = refused.lastSnapshot(PRE);
@@ -1104,7 +1128,7 @@ class RecoveryWindowStartTest {
 
     /**
      * As above, the API not having taken the request, and the producer's gap numbered anew by the unsubscribed alive
-     * while it is out: the gap takes the request's start. The API then rejects the request as invalid (a 400), and the
+     * while it is out: the gap takes the request's start. The API then rejects the request (a 404, as it answers a start outside its range), and the
      * reissue asks from the edge as it is five seconds on, not from the start it rejected.
      */
     @Test
@@ -1114,7 +1138,7 @@ class RecoveryWindowStartTest {
         feed.advance(Duration.ofSeconds(1));
         feed.unsubscribed(PRE);
 
-        feed.refuse(clamped, 400);
+        feed.refuse(clamped, 404);
         feed.advance(Duration.ofSeconds(5));
         feed.alive(PRE);
 

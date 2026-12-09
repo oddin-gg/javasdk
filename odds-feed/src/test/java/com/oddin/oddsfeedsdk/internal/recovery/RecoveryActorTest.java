@@ -3564,13 +3564,14 @@ class RecoveryActorTest {
     /**
      * The client's start, 70 hours old when it is set, lies before the window (three days) five hours on, so the first
      * recovery is clamped to the window. While the API holds the answer the client disables the producer and enables it again: the
-     * lane's gap, which the recovery covers, takes the recovery's start. The API then answers 400: the actor tells the
+     * lane's gap, which the recovery covers, takes the recovery's start. The API then answers 404 (or 400, as a proxy may): the actor tells the
      * machine so, and the recovery asked for again does not ask from the start the API rejected but from the edge as it
      * is a moment on.
      */
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {400, 404})
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-    void aStartTheApiAnsweredWith400IsNotAskedAgain() throws InterruptedException {
+    void aStartTheApiAnsweredWithAStatusOfRejectionIsNotAskedAgain(int status) throws InterruptedException {
         var wall = new MovableClock(Instant.ofEpochMilli(System.currentTimeMillis()));
         var clock = FeedClock.following(wall);
         producers.setProducerRecoveryFromTimestamp(
@@ -3593,7 +3594,7 @@ class RecoveryActorTest {
         var held = new CountDownLatch(1);
         api.hold.set(held);
         api.refuse.set(true);
-        api.refuseStatus.set(400);
+        api.refuseStatus.set(status);
         try {
             Stamp first = clock.stamp();
             actor.alive(PRE, first.wall(), first, true);
