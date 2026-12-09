@@ -19,7 +19,8 @@ import org.jspecify.annotations.Nullable;
 /**
  * The Dota 2 heroes: one list, in no locale, fetched whole, refreshed after {@link #REFRESH_AGE}
  * and served while a refresh runs and for as long as refreshes fail; see {@link Catalog}. A refresh
- * replaces the list; a key missing from it fetches the list again when it is a minute old.
+ * replaces the list. A key missing from it fetches nothing: the API serves the same list for up to
+ * an hour, so a fetch sooner finds no hero new upstream.
  *
  * <p>Safe for concurrent use.
  */
@@ -48,12 +49,12 @@ public final class Heroes {
     }
 
     /**
-     * The hero with this key, or null when the list does not have it.
+     * The hero with this key, or null when the list held does not have it.
      *
      * @throws ApiException when the list is not held and cannot be fetched
      */
     public @Nullable ListedHero hero(String key) {
-        return list.find(Whole.LIST, key, (listed, wanted) -> listed.byKey().get(wanted));
+        return list.get(Whole.LIST).byKey().get(key);
     }
 
     public CatalogHealth health() {
