@@ -1,6 +1,6 @@
 package com.oddin.oddsfeedsdk.cache.market
 
-import com.oddin.oddsfeedsdk.api.ApiClient
+import com.oddin.oddsfeedsdk.api.HeroesApi
 import com.oddin.oddsfeedsdk.api.HeroDescriptionManagerImpl
 import com.oddin.oddsfeedsdk.api.entities.Hero
 import com.oddin.oddsfeedsdk.config.ExceptionHandlingStrategy
@@ -17,6 +17,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class HeroesCacheTest {
@@ -24,13 +25,18 @@ class HeroesCacheTest {
     private val minute = TimeUnit.MINUTES.toNanos(1L)
 
     private var now = 5_000_000_000L
-    private val api = mockk<ApiClient>()
+    private val api = mockk<HeroesApi>()
     private val cache = HeroesCacheImpl(api).also { it.clock = { now } }
 
-    private fun hero(id: Long, key: String, icon: String? = "https://cdn.example.com/$key.png") =
+    private fun hero(
+        id: Long,
+        key: String,
+        icon: String? = "https://cdn.example.com/$key.png",
+        name: String = "Hero $id"
+    ) =
         RAHeroes.Hero().apply {
             this.id = id
-            this.name = "Hero $id"
+            this.name = name
             this.key = key
             this.iconPath = icon
         }
@@ -50,6 +56,15 @@ class HeroesCacheTest {
         assertEquals("axe", heroes[0].key)
         assertEquals("https://cdn.example.com/axe.png", heroes[0].iconPath)
         assertNull(heroes[1].iconPath)
+    }
+
+    @Test
+    fun `the list is in id order, which is neither the order the API gave nor the name or key order`() {
+        // by key and by name the order would be 10, 7, 2; as text 10, 2, 7; the API's own is 10, 2, 7
+        serving(hero(10, "axe", name = "Axe"), hero(2, "zeus", name = "Zeus"), hero(7, "lina", name = "Lina"))
+
+        assertEquals(listOf(2L, 7L, 10L), cache.getHeroes().map { it.id })
+        assertEquals(listOf("zeus", "lina", "axe"), cache.getHeroes().map { it.key })
     }
 
     @Test
@@ -218,11 +233,6 @@ class HeroesCacheTest {
 
     @Test
     fun `concurrent first calls of getHeroes make one call to the API`() {
-        coEvery { api.fetchHeroes() } coAnswers {
-            Thread.sleep(300)
-            listOf(hero(1, "axe"))
-        }
-
         val sizes = concurrently(8) { cache.getHeroes().size }
 
         assertEquals(List(8) { 1 }, sizes)
@@ -231,28 +241,41 @@ class HeroesCacheTest {
 
     @Test
     fun `concurrent first calls of getHero make one call to the API`() {
-        coEvery { api.fetchHeroes() } coAnswers {
-            Thread.sleep(300)
-            listOf(hero(1, "axe"))
-        }
-
         val found = concurrently(8) { cache.getHero("axe")?.id?.toInt() ?: 0 }
 
         assertEquals(List(8) { 1 }, found)
         coVerify(exactly = 1) { api.fetchHeroes() }
     }
 
-    // dedicated threads, started together
+    /**
+     * Dedicated threads call together while the first fetch is held in the API: the others are
+     * waiting for the lock, or, were there none, in a fetch of their own. Nobody sleeps: the fetch
+     * is released once seven callers are blocked or a second fetch has begun.
+     */
     private fun <T> concurrently(count: Int, work: () -> T): List<T> {
-        val start = CountDownLatch(1)
-        val results = arrayOfNulls<Any>(count)
-        val threads = (0 until count).map { i ->
-            thread {
-                start.await()
-                results[i] = work()
-            }
+        val fetches = AtomicInteger()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        coEvery { api.fetchHeroes() } coAnswers {
+            fetches.incrementAndGet()
+            entered.countDown()
+            release.await(30, TimeUnit.SECONDS)
+            listOf(hero(1, "axe"))
         }
-        start.countDown()
+        val results = arrayOfNulls<Any>(count)
+        val threads = (0 until count).map { i -> thread { results[i] = work() } }
+        try {
+            assertTrue("no call reached the API", entered.await(30, TimeUnit.SECONDS))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (fetches.get() == 1 &&
+                threads.count { it.state == Thread.State.BLOCKED } < count - 1 &&
+                System.nanoTime() < deadline
+            ) {
+                Thread.yield()
+            }
+        } finally {
+            release.countDown()
+        }
         threads.forEach {
             it.join(30_000)
             assertTrue("a call did not end", !it.isAlive)
@@ -298,6 +321,22 @@ class HeroesCacheTest {
         real.getHeroes()
         real.getHero("axe")
         coVerify(exactly = 1) { api.fetchHeroes() }
+    }
+
+    @Test
+    fun `the default clock counts nanoseconds of real time, which the hour is measured in`() {
+        val real = HeroesCacheImpl(api)
+        val start = real.clock()
+        val began = System.nanoTime()
+        // five milliseconds of real time, spent busy until the monotonic clock says so
+        while (System.nanoTime() - began < 5_000_000L) {
+            Thread.yield()
+        }
+
+        val advanced = real.clock() - start
+
+        // a clock that does not move advances 0, one in milliseconds about 5
+        assertTrue("the default clock advanced $advanced in 5 ms", advanced >= 5_000_000L)
     }
 
     private fun manager(strategy: ExceptionHandlingStrategy) = HeroDescriptionManagerImpl(

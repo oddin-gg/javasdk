@@ -8,6 +8,7 @@
 
 package com.oddin.oddsfeedsdk.schema.rest.v1;
 
+import com.oddin.oddsfeedsdk.api.ResponseWithCode;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
@@ -70,7 +71,7 @@ import javax.xml.bind.annotation.XmlValue;
         "voidReason"
 })
 @XmlRootElement(name = "void_reasons")
-public class RAMarketVoidReasons {
+public class RAMarketVoidReasons implements ResponseWithCode {
 
     @XmlElement(name = "void_reason")
     protected List<VoidReason> voidReason;

@@ -1,7 +1,7 @@
 package com.oddin.oddsfeedsdk.cache.market
 
 import com.google.inject.Inject
-import com.oddin.oddsfeedsdk.api.ApiClient
+import com.oddin.oddsfeedsdk.api.HeroesApi
 import com.oddin.oddsfeedsdk.api.entities.Hero
 import kotlinx.coroutines.runBlocking
 import mu.KotlinLogging
@@ -24,7 +24,7 @@ interface HeroesCache {
  * failure it had instead of waiting on the API again at every call.
  */
 class HeroesCacheImpl @Inject constructor(
-    private val apiClient: ApiClient
+    private val heroesApi: HeroesApi
 ) : HeroesCache {
     private val lock = Any()
 
@@ -73,7 +73,7 @@ class HeroesCacheImpl @Inject constructor(
         }
 
         val fetched = try {
-            runBlocking { apiClient.fetchHeroes() }
+            runBlocking { heroesApi.fetchHeroes() }
         } catch (e: Exception) {
             failed(e)
             if (heroes == null) {
