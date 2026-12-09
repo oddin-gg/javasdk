@@ -10,6 +10,8 @@ import java.time.Duration;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tries to break the rule that a start the API rejected (a 400) is not asked again, while any other failure keeps it:
@@ -66,9 +68,12 @@ class RejectedStartBreakerTest {
 
         var again = split.lastSnapshot(PRE);
         assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        // the reissue goes out at the enable, a second before the alive: the edge of that moment, past the rejected
+        // start
         assertThat(again.after())
                 .as("from the edge as it is then, not the rejected start")
-                .isEqualTo(edge(split));
+                .isAfter(requireStart(clamped))
+                .isBetween(edge(split).minusSeconds(1), edge(split));
     }
 
     /**
@@ -124,23 +129,57 @@ class RejectedStartBreakerTest {
         assertThat(third.after()).as("not from the rejected start").isAfter(requireStart(second));
     }
 
+    /**
+     * As above, and session 2's lane, which still owes the rejected start, is found late while the request from it is
+     * out: the lane keeps the start as part of its late start ({@code Lane.lateAsked}), which the lane's gap takes
+     * when it is on time again. The API rejects the request (400) before that: the reissue must not ask from it.
+     */
+    @Test
+    @Timeout(60)
+    void aStartTheApiRejectedIsNotAskedAgainFromTheLateStartOfALaneThatOwedIt() {
+        var split = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryLowPriorityMayHold(split);
+        split.complete(clamped, 1);
+        split.advance(Duration.ofSeconds(2));
+        split.live(2, PRE, Duration.ZERO);
+        split.machine.channelLost(2);
+        split.machine.channelReopened(2);
+        var second = split.lastSnapshot(PRE);
+        assertThat(second.after()).as("from where the completed one asked").isEqualTo(clamped.after());
+        split.live(2, PRE, Duration.ofSeconds(25));
+        split.advance(Duration.ofMillis(10));
+        assertThat(split.machine.lateFrom(2, PRE))
+                .as("session 2's lane is late")
+                .isNotNull();
+
+        split.refuse(second, 400);
+        split.live(2, PRE, Duration.ZERO);
+        split.advance(Duration.ofSeconds(10));
+        split.alive(PRE);
+
+        var third = split.lastSnapshot(PRE);
+        assertThat(third.requestId()).as("asked for again").isNotEqualTo(second.requestId());
+        assertThat(third.after()).as("not from the rejected start").isAfter(requireStart(second));
+    }
+
     private static Instant requireStart(Outbox.Call.Snapshot call) {
         return java.util.Objects.requireNonNull(call.after());
     }
 
     /**
-     * A gap that began inside the window, ten seconds before its start plus the minute (a window of a minute): the
+     * A gap that began inside the window (a window of a minute, its edge fifteen seconds in), when the feed opened: the
      * recovery asks from the gap's own start, which the API rejects (400). The reissue five seconds on must not ask
-     * from the same start.
+     * from the same start. With {@code tens} of 5 the start lies before the edge, which the reissue takes.
      */
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {4, 5})
     @Timeout(60)
-    void aStartInsideTheWindowThatTheApiRejectedIsNotAskedAgain() {
+    void aStartInsideTheWindowThatTheApiRejectedIsNotAskedAgain(int tens) {
         var shortWindow = new Harness(Harness.settings(), false, 1);
         shortWindow.open(1, MessageInterest.ALL);
         shortWindow.start();
         shortWindow.bothUp(1);
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < tens; i++) {
             shortWindow.advance(Duration.ofSeconds(10));
             shortWindow.alive(PRE);
             shortWindow.alive(LIVE);
@@ -156,6 +195,8 @@ class RejectedStartBreakerTest {
 
         var again = shortWindow.lastSnapshot(PRE);
         assertThat(again.requestId()).as("asked for again").isNotEqualTo(first.requestId());
-        assertThat(again.after()).as("not from the start the API rejected").isNotEqualTo(first.after());
+        assertThat(again.after())
+                .as("later than the start the API rejected, which may lie past the edge: the edge alone would go back")
+                .isAfter(requireStart(first));
     }
 }
