@@ -11,6 +11,7 @@
 # supertype   a type whose superclass changed on purpose; the third field is the new one. Members
 #             count where a caller finds them, declared or inherited, so a getter that moved between
 #             a class and its superclass is not a difference
+# interface   a type that implements an interface here that 0.0.61's did not; the third field is it
 # deprecated  a member deprecated here that 0.0.61 did not deprecate
 #
 # Types are internal names relative to com/oddin/oddsfeedsdk/; members add ".name descriptor".
@@ -435,3 +436,4 @@ signature | schema/rest/v1/RACompetitorProfileEndpoint.setPlayers (Ljava/util/Li
 signature | schema/rest/v1/RASportsEndpoint.getSport ()Ljava/util/List; | ()Ljava/util/List<Lcom/oddin/oddsfeedsdk/schema/rest/v1/RASportExtended;>; | the sports list type of the aligned schema, RASportExtended extends RASport
 supertype | schema/rest/v1/RAPeriodScore | java/lang/Object | the aligned schema has one type here; the superclass getters are declared on it
 supertype | schema/rest/v1/RASportEventStatus | java/lang/Object | the aligned schema has one type here; the superclass getters are declared on it
+interface | schema/rest/v1/RAMarketVoidReasons | api/ResponseWithCode | the answer's response code is checked as for the other lists; the class had the getter already

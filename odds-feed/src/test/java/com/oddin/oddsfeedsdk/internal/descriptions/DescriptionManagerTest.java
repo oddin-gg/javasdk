@@ -528,6 +528,25 @@ class DescriptionManagerTest {
         assertThat(catching.getHero("axe")).isNull();
     }
 
+    /** A list with a refusing code and a hero is no list, held or not: a cold read fails as a failed fetch does. */
+    @Test
+    void aListAnsweredWithACodeThatIsNotOkFailsTheColdReadUnderEitherStrategy() {
+        api.respond(
+                HEROES,
+                200,
+                "<heroes response_code=\"SERVICE_UNAVAILABLE\"><hero id=\"1\" name=\"Axe\" key=\"axe\"/></heroes>");
+        api.respond(
+                VOID_REASONS,
+                200,
+                "<void_reasons response_code=\"SERVICE_UNAVAILABLE\"><void_reason id=\"1\" name=\"NOT_PLAYED\"/></void_reasons>");
+        assertThatThrownBy(throwing::getHeroes).isExactlyInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> throwing.getHero("axe")).isExactlyInstanceOf(ApiException.class);
+        assertThat(catching.getHeroes()).isNull();
+        assertThat(catching.getHero("axe")).isNull();
+        assertThatThrownBy(throwing::getMarketVoidReasons).isExactlyInstanceOf(ApiException.class);
+        assertThat(catching.getMarketVoidReasons()).isNull();
+    }
+
     @Test
     void aManagerWrittenFor0xCompilesAndAnswersTheHeroesWithNothing() {
         com.oddin.oddsfeedsdk.api.MarketDescriptionManager written =
