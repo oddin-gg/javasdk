@@ -2163,8 +2163,19 @@ final class RecoveryMachine {
 
     // ---- the REST workers and the client
 
-    /** A request's outcome: accepted when {@code failure} is null. */
+    /** A request's outcome: accepted when {@code failure} is null; a failure is none the API rejected as invalid. */
     void answered(long requestId, @Nullable Exception failure) {
+        answered(requestId, failure, false);
+    }
+
+    /**
+     * A request's outcome: accepted when {@code failure} is null. {@code rejected} says the API rejected the request
+     * itself as invalid, as for a start outside its window: it did not take it, and would not take one that asks for
+     * the same. A timeout, a 5xx, a failure with no answer and a refusal of the access or of the pace are not: the API
+     * may have taken the request, or the start is no fault of it. The machine knows nothing of the transport, so the
+     * actor, which reads what the call failed with, tells.
+     */
+    void answered(long requestId, @Nullable Exception failure, boolean rejected) {
         long mono = mono();
         CompletableFuture<@Nullable Long> reply = replies.remove(requestId);
         if (reply != null) {
@@ -2206,6 +2217,10 @@ final class RecoveryMachine {
                 } else {
                     // its start may lie before the API's window by an alive's delay: the reissues read the latest clock
                     track.refused = true;
+                    if (rejected) {
+                        // the API said no to this start: the gaps that took it from the recovery do not ask from it
+                        askedNoMore(track, active.after);
+                    }
                     failed(track, active, mono, "the API did not accept it: " + failure.getMessage());
                 }
                 return;
@@ -3144,6 +3159,27 @@ final class RecoveryMachine {
             Gap gap = lane == null ? null : lane.gap;
             if (gap != null && gap.seq <= active.covers) {
                 gap.asked = gap.asked.with(asked);
+            }
+        }
+    }
+
+    /**
+     * A start the API rejected is no longer one a gap asks again from: the request that asks from it is rejected
+     * again, and the edge's start, which the reissue after a refusal takes, is the one the API holds. Any other
+     * failure keeps it: a timeout, a 5xx or no answer may mean the API took the request. Of every gap of the
+     * producer, as the one that is numbered anew while the request is out has taken it ({@link #openGap(Track, Gap,
+     * long, boolean)}), and the ones the request covered.
+     */
+    private void askedNoMore(Track track, long start) {
+        Gap producerGap = track.gap;
+        if (producerGap != null) {
+            producerGap.asked = producerGap.asked.without(start);
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            Gap gap = lane == null ? null : lane.gap;
+            if (gap != null) {
+                gap.asked = gap.asked.without(start);
             }
         }
     }
@@ -5216,7 +5252,7 @@ final class RecoveryMachine {
      * hides none of the later ones. At most {@link #KEPT}: past them the earliest goes, as it leaves the window first.
      * Never changed.
      */
-    private static final class Starts {
+    static final class Starts {
         static final Starts NONE = new Starts(new long[0]);
         /** More than a lane's queue holds the recoveries of, or a gap asks again for, but for a flood. */
         private static final int KEPT = 8;
@@ -5242,6 +5278,17 @@ final class RecoveryMachine {
             all[insert] = start;
             System.arraycopy(values, insert, all, insert + 1, values.length - insert);
             return new Starts(all.length <= KEPT ? all : Arrays.copyOfRange(all, all.length - KEPT, all.length));
+        }
+
+        Starts without(long start) {
+            int at = Arrays.binarySearch(values, start);
+            if (at < 0) {
+                return this;
+            }
+            var rest = new long[values.length - 1];
+            System.arraycopy(values, 0, rest, 0, at);
+            System.arraycopy(values, at + 1, rest, at, rest.length - at);
+            return rest.length == 0 ? NONE : new Starts(rest);
         }
 
         Starts with(Starts more) {

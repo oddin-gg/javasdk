@@ -6,6 +6,7 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.oddin.oddsfeed.fakes.FeedMessages;
+import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import com.oddin.oddsfeedsdk.internal.amqp.Queues;
 import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
 import com.oddin.oddsfeedsdk.internal.amqp.SessionQueue;
@@ -38,6 +39,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The window's start a recovery asks from no earlier than, as the alives of the last minute show the
@@ -954,6 +957,86 @@ class RecoveryWindowStartTest {
     }
 
     /**
+     * As {@link #clampedRecoveryOfADisabledTime(Harness)}, and ten seconds on, before the API has answered, the client
+     * disables prematch and enables it again: the lane's gap, which the recovery covers, is numbered anew.
+     */
+    private static Outbox.Call.Snapshot clampedRecoveryOfADisabledTimeThenADisableAndAnEnable(Harness slow) {
+        var clamped = clampedRecoveryOfADisabledTime(slow);
+        tenSeconds(slow);
+        slow.producers.setProducerState(PRE, false);
+        slow.producers.setProducerState(PRE, true);
+        return clamped;
+    }
+
+    /**
+     * The clamped recovery of a disabled time is out, and a disable and an enable number the lane's gap anew before the
+     * API answers: the gap takes the recovery's start, so that a recovery given up is asked again from it. The API
+     * then rejects the request as invalid (a 400): the start is one it said no to, and the reissue asks from the edge
+     * as it is five seconds on, inside the API's window, not again from the start it rejected.
+     */
+    @Test
+    @Timeout(60)
+    void aStartTheApiRejectedIsNotAskedAgainAfterADisableAndAnEnableNumberedTheGapAnew() {
+        var refused = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryOfADisabledTimeThenADisableAndAnEnable(refused);
+
+        refused.refuse(clamped, 400);
+        refused.advance(Duration.ofSeconds(5));
+
+        var again = refused.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("the window's start and the edge's minute, as they are five seconds on")
+                .isEqualTo(
+                        Instant.ofEpochMilli(refused.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+    }
+
+    /**
+     * As above, where the API did not say no to the start: no status at all (the call never got an answer), and a 403,
+     * 408, 429, 500 or 503, none of which says the start is wrong, or that the API did not take the request. The
+     * reissue asks from where the request asked, which is still inside the window.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 403, 408, 429, 500, 503})
+    @Timeout(60)
+    void aStartTheApiDidNotRejectIsAskedAgainAfterADisableAndAnEnableNumberedTheGapAnew(int status) {
+        var refused = new Harness(Harness.settings(), false, 60);
+        var clamped = clampedRecoveryOfADisabledTimeThenADisableAndAnEnable(refused);
+
+        if (status == 0) {
+            refused.machine.answered(clamped.requestId(), new ApiException("the call failed"));
+        } else {
+            refused.refuse(clamped, status);
+        }
+        refused.advance(Duration.ofSeconds(5));
+
+        var again = refused.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after()).as("from where the request asked").isEqualTo(clamped.after());
+    }
+
+    /**
+     * As above, with the API taking the request and no snapshot complete coming within the timeout (thirty-five seconds
+     * here): a recovery that timed out is asked again from where it asked, however its gap was numbered meanwhile.
+     */
+    @Test
+    @Timeout(60)
+    void aClampedRecoveryThatTimesOutAfterADisableAndAnEnableNumberedTheGapAnewIsAskedAgainFromWhereItAsked() {
+        var slow = new Harness(Harness.settings(Duration.ofHours(6), Duration.ofSeconds(35)), false, 60);
+        var clamped = clampedRecoveryOfADisabledTimeThenADisableAndAnEnable(slow);
+        slow.accept(clamped);
+        for (int i = 0; i < 5 && slow.machine.inFlightRecovery(PRE) == clamped.requestId(); i++) {
+            tenSeconds(slow);
+        }
+        assertThat(slow.machine.inFlightRecovery(PRE)).as("timed out").isNotEqualTo(clamped.requestId());
+        tenSeconds(slow);
+
+        var again = slow.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after()).as("from where it asked").isEqualTo(clamped.after());
+    }
+
+    /**
      * Prematch is silent for seventy minutes, so the producer's own gap is older than the window, and the next alive
      * asks for it clamped to the window, from its start and the edge's minute. The API takes the request. Ten seconds
      * on, prematch says unsubscribed: it lost the request, and the machine gives it up. The recovery asked for again
@@ -1016,6 +1099,86 @@ class RecoveryWindowStartTest {
         assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
         assertThat(again.after())
                 .as("from where the given-up recovery asked, not from the edge twenty-six seconds on")
+                .isEqualTo(clamped.after());
+    }
+
+    /**
+     * As above, the API not having taken the request, and the producer's gap numbered anew by the unsubscribed alive
+     * while it is out: the gap takes the request's start. The API then rejects the request as invalid (a 400), and the
+     * reissue asks from the edge as it is five seconds on, not from the start it rejected.
+     */
+    @Test
+    @Timeout(60)
+    void aStartTheApiRejectedIsNotAskedAgainFromTheProducersGapThatWasNumberedAnew() {
+        var clamped = askedClampedRecoveryOfTheProducersOwnGap();
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+
+        feed.refuse(clamped, 400);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("the window's start and the edge's minute, as they are six seconds on")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+    }
+
+    /** As above, the API answering with a 503: it may have taken the request, and its start is kept. */
+    @Test
+    @Timeout(60)
+    void aStartTheApiAnsweredWithA503ToIsAskedAgainFromTheProducersGapThatWasNumberedAnew() {
+        var clamped = askedClampedRecoveryOfTheProducersOwnGap();
+        feed.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+
+        feed.refuse(clamped, 503);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after()).as("from where the request asked").isEqualTo(clamped.after());
+    }
+
+    /**
+     * The client's own start (a rewind) is 55 minutes old when it is set, and ten minutes pass before the feed opens:
+     * two sessions' lane gaps start from it, older than the window, and the recovery asked for at the first alive,
+     * which the producer sends in time, is clamped to the window. The API takes it, session 1 closes, and the
+     * recovery is given up at the silence. The recovery asked for again asks from where the given-up one asked, which
+     * session 2's gap, the one left, carries: the rewind is the start of every lane's gap, no mark of one session,
+     * and it is not lost with the session that closed. The producer has no gap of its own, which would carry it.
+     */
+    @Test
+    @Timeout(60)
+    void aRewindOlderThanTheWindowIsAskedAgainFromWhereItAskedWhenTheSessionThatCarriedItClosedBeforeTheGiveUp() {
+        var rewound = new Harness(Harness.settings(), false, 60);
+        rewound.producers.setProducerRecoveryFromTimestamp(
+                PRE, rewound.now() - Duration.ofMinutes(55).toMillis());
+        rewound.clock.advance(Duration.ofMinutes(10));
+        rewound.open(1, MessageInterest.ALL);
+        rewound.open(2, MessageInterest.ALL);
+        rewound.start();
+        rewound.alive(PRE);
+        var clamped = rewound.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute, not the rewind, which lies before the window")
+                .isEqualTo(
+                        Instant.ofEpochMilli(rewound.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        rewound.accept(clamped);
+        rewound.close(1);
+
+        rewound.advance(Duration.ofSeconds(25));
+        assertThat(rewound.machine.inFlightRecovery(PRE))
+                .as("given up at the silence")
+                .isZero();
+        rewound.alive(PRE);
+
+        var again = rewound.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for again").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("from where the given-up recovery asked, not from the edge twenty-five seconds on")
                 .isEqualTo(clamped.after());
     }
 

@@ -6,10 +6,12 @@ import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.producer.Producers;
+import com.oddin.oddsfeedsdk.internal.rest.HttpStatusException;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducers;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
@@ -435,6 +437,13 @@ final class Harness {
 
     void refuse(Outbox.Call call) {
         machine.answered(call.requestId(), new ApiException("503"));
+    }
+
+    /** The API answered the request with {@code status}, as the transport reports it. */
+    void refuse(Outbox.Call call, int status) {
+        var failure = new HttpStatusException("POST", URI.create("https://api.invalid/recovery"), status);
+        var refused = new ApiException("answered " + status, null, failure);
+        machine.answered(call.requestId(), refused, HttpStatusException.rejected(refused));
     }
 
     /** The recovery accepted, and its snapshot complete seen by these sessions. */
