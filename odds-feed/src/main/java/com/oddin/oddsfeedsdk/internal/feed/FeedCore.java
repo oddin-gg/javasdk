@@ -62,6 +62,7 @@ public record FeedCore(
         MarketDescriptions markets,
         VoidReasons voidReasons,
         MatchStatusDescriptions statuses,
+        Heroes heroes,
         Entities entities,
         SportsInfo sportsInfo,
         DescriptionManager descriptions,
@@ -200,6 +201,7 @@ public record FeedCore(
                 markets,
                 voidReasons,
                 statuses,
+                heroes,
                 entities,
                 new SportsInfo(entities, api, locale),
                 new DescriptionManager(markets, voidReasons, heroes, locale, strategy, fetches),
@@ -248,12 +250,13 @@ public record FeedCore(
 
     /**
      * How each catalog is doing, for {@code getHealth()}: the market descriptions and their variants,
-     * the void reasons and the match statuses, in that order.
+     * the void reasons, the match statuses and the heroes, in that order.
      */
     public List<CatalogHealth> catalogs() {
         var all = new ArrayList<CatalogHealth>(markets.health());
         all.add(voidReasons.health());
         all.add(statuses.health());
+        all.add(heroes.health());
         return all;
     }
 

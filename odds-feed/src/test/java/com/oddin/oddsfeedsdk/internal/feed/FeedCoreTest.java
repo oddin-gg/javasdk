@@ -1,10 +1,14 @@
 package com.oddin.oddsfeedsdk.internal.feed;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.oddin.oddsfeed.fakes.FakeRestServer;
+import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeedsdk.OddsFeed;
+import com.oddin.oddsfeedsdk.config.OddsFeedConfiguration;
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
+import com.oddin.oddsfeedsdk.internal.catalog.CatalogHealth;
 import com.oddin.oddsfeedsdk.internal.clock.SplitClock;
 import com.oddin.oddsfeedsdk.internal.events.EventsDispatcher;
 import com.oddin.oddsfeedsdk.internal.rest.Deadline;
@@ -152,6 +156,77 @@ class FeedCoreTest {
                 core.close();
             }
         }
+    }
+
+    /**
+     * The heroes are one of the catalogs the health shows, and count by the feed's clock: moved on
+     * its wall side only, no read of the held list is stale, and moved on its monotonic side only,
+     * the next is.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void theHeroesAreOnTheFeedsClockAndInTheCatalogsOfTheHealth() throws Exception {
+        var split = new SplitClock();
+        try (var api = FakeRestServer.start()) {
+            var core = FeedCore.start(
+                    configuration(api),
+                    new EventsDispatcher(new Quiet(), null, id -> null),
+                    client -> {},
+                    split.clock());
+            try {
+                core.heroes().all();
+
+                split.stepWall(Duration.ofHours(3));
+                core.heroes().all();
+                assertThat(heroesOf(core).servedStale())
+                        .as("three hours on by the wall clock only")
+                        .isZero();
+
+                split.advanceMono(Duration.ofHours(3));
+                split.stepWall(Duration.ofHours(-3));
+                core.heroes().all();
+                assertThat(heroesOf(core).servedStale())
+                        .as("three hours on by the monotonic clock: the list is served stale")
+                        .isEqualTo(1);
+            } finally {
+                core.close();
+            }
+        }
+    }
+
+    /** A list of heroes that cannot be fetched shows in the health under the heroes' name. */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aFailedFetchOfTheHeroesIsCountedInTheCatalogsOfTheHealth() throws Exception {
+        try (var api = FakeRestServer.start()) {
+            var core = FeedCore.start(
+                    configuration(api), new EventsDispatcher(new Quiet(), null, id -> null), client -> {});
+            try {
+                assertThat(heroesOf(core).failedFetches())
+                        .as("listed before a read")
+                        .isZero();
+                api.respond("/v1/descriptions/heroes", 404, Fixtures.read("rest/error/not_found.xml"));
+                assertThatThrownBy(() -> core.heroes().all()).isInstanceOf(ApiException.class);
+                assertThat(heroesOf(core).failedFetches()).isEqualTo(1);
+                assertThat(heroesOf(core).failing()).isEqualTo(1);
+            } finally {
+                core.close();
+            }
+        }
+    }
+
+    private static OddsFeedConfiguration configuration(FakeRestServer api) {
+        return OddsFeed.getOddsFeedConfigurationBuilder()
+                .selectEnvironment("127.0.0.1", api.apiHost(), 1)
+                .setAccessToken("token")
+                .build();
+    }
+
+    private static CatalogHealth heroesOf(FeedCore core) {
+        return core.catalogs().stream()
+                .filter(catalog -> catalog.name().equals("heroes"))
+                .findFirst()
+                .orElseThrow();
     }
 
     /**

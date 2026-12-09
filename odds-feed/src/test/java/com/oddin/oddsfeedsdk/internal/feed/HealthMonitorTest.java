@@ -813,7 +813,11 @@ class HealthMonitorTest {
                 assertThat(notOpen.catalogs())
                         .extracting(FeedHealth.Catalog::name)
                         .containsExactly(
-                                "market descriptions", "market variants", "void reasons", "match status descriptions");
+                                "market descriptions",
+                                "market variants",
+                                "void reasons",
+                                "match status descriptions",
+                                "heroes");
                 assertThat(notOpen.sessions()).isEmpty();
                 assertThat(notOpen.transport()).isEqualTo(new FeedHealth.Transport(false, 0, 0));
 

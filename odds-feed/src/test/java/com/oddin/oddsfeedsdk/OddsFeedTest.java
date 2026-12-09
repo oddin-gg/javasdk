@@ -18,6 +18,7 @@ import com.oddin.oddsfeedsdk.schema.utils.URN;
 import com.oddin.oddsfeedsdk.subscribe.ApiCallEvent;
 import com.oddin.oddsfeedsdk.subscribe.CallbackFailure;
 import com.oddin.oddsfeedsdk.subscribe.ConnectionStateChange;
+import com.oddin.oddsfeedsdk.subscribe.FeedHealth;
 import com.oddin.oddsfeedsdk.subscribe.GlobalEventsListener;
 import com.oddin.oddsfeedsdk.subscribe.HealthComponent;
 import com.oddin.oddsfeedsdk.subscribe.HealthEvent;
@@ -134,7 +135,12 @@ class OddsFeedTest {
                                 Map.entry(HealthComponent.THREADS, HealthState.HEALTHY),
                                 Map.entry(HealthComponent.CATALOGS, HealthState.HEALTHY),
                                 Map.entry(HealthComponent.API, HealthState.HEALTHY));
-                assertThat(started.catalogs()).hasSize(4);
+                assertThat(started.catalogs())
+                        .extracting(FeedHealth.Catalog::name)
+                        .as(
+                                "the market descriptions and their variants, the void reasons, the match statuses, the heroes")
+                        .hasSize(5)
+                        .endsWith("heroes");
                 assertThat(started.sessions()).as("none before the feed opens").isEmpty();
                 assertThat(started.transport().connected()).isFalse();
                 assertThat(started.counters()).containsEntry("catalog.market_descriptions.state", 0L);
