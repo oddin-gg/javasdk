@@ -260,6 +260,28 @@ that arrives after `close()` has begun is dropped unacknowledged, and the resume
 So a correct client treats `onProducerStatusChange` (down and up) as part of the data stream: down
 means messages may be missing, and up means they have been recovered.
 
+What is ordered against what, for a client that buffers live messages until the recovery is done:
+
+- The up of `onProducerStatusChange` after a recovery, and `onEventRecoveryCompleted` for an event
+  recovery, are called only after **every session has returned from the callback of every message of that
+  recovery that it took**. That includes the low priority session next to a high priority one: it takes
+  no snapshot complete of its own, so the SDK cannot tell from one when it has the whole recovery.
+  Instead the completion waits until that session has taken a live message or an alive stamped past the
+  maximum inactivity (20 s by default) after the producer's clock at the moment the recovery completed,
+  which queues behind everything the recovery sent, or until the session closes. With such a layout
+  the producer is therefore up that much later than the recovery itself, and an event recovery
+  completes that much later.
+- The status of an event recovery (`getEventRecoveryStatus`) does not wait: it reads completed once the
+  sessions that take snapshot completes have seen it, before `onEventRecoveryCompleted`.
+- A session reset by the safety net while it is waited for keeps the wait, which then ends with what the
+  new queue takes, and the reset's own recovery follows.
+- `onEventRecoveryCompleted` is never dropped for a full events queue: it is queued whatever the queue
+  holds, after the events reported before it. The producer's status is never dropped either, but a
+  newer status replaces one still queued.
+- Nothing is ordered between sessions, or between the messages of one session and callbacks of the
+  global listener beyond that: a live message another session takes meanwhile may be heard before or
+  after the up.
+
 Fixture changes are the one place the SDK drops a message itself: the same change (producer, event
 id and change timestamp) is delivered once per feed, whichever session it comes in, for as long as
 the feed remembers it: an hour, and no more than 100 000 changes at a time. A change forgotten for

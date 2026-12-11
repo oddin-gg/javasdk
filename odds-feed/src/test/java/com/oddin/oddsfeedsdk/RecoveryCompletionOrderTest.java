@@ -33,7 +33,6 @@ import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.Timeout.ThreadMode;
@@ -48,11 +47,12 @@ import org.junit.jupiter.api.Timeout.ThreadMode;
  * actor of a snapshot complete only after the callback of every message before it has returned. The
  * global listener's callbacks run on the events thread, which the recovery actor feeds. So within
  * one session the completion follows the replay, by construction, and the first two tests below
- * prove it. Across sessions there is no order: a low priority session beside a high priority one
- * takes no snapshot complete, so the request completes on the high priority session's, while the
- * replay of the low priority one may still be queued or running. And the control queue of the events
- * thread is bounded, and drops an event recovery's completion when it is full. Those two tests state
- * what a client needs and are disabled, as they fail: they are the gap.
+ * prove it. Across sessions the machine has to make it so: a low priority session beside a high
+ * priority one takes no snapshot complete, so the request completes on the high priority session's,
+ * while the replay of the low priority one may still be queued or running. The recovery machine
+ * holds the completion until that session has taken a message queued behind the replay (see {@code
+ * ReplayHoldTest}), and the third test states it. And the control queue of the events thread is
+ * bounded: an event recovery's completion is queued past its bound, and the fourth test states that.
  *
  * <p>Each test makes the replay message's callback wait for the completion to be heard, up to
  * {@link #HOLD}, and notes the two in the order they happen. Where the order holds the wait runs out
@@ -150,8 +150,6 @@ class RecoveryCompletionOrderTest {
      * it. A client that buffers live messages until the producer is up flushes them ahead of that
      * message.
      */
-    @Disabled("known gap: the completion of a request overtakes the replay still on a session that takes no"
-            + " snapshot complete")
     @Test
     @Timeout(value = 90, threadMode = ThreadMode.SEPARATE_THREAD)
     void theProducerIsNotUpBeforeTheReplayMessagesOfASessionThatTakesNoSnapshotComplete() throws Exception {
@@ -171,6 +169,7 @@ class RecoveryCompletionOrderTest {
                 long request = askForProducerOne(api);
                 broker().publish("lo" + routingKeyOf(replayOf(request, 1)).substring(2), replayOf(request, 1));
                 broker().publish(FeedMessages.snapshotComplete(1, request));
+                pastTheMark();
 
                 assertThat(next()).isEqualTo("low message " + request);
                 assertThat(next()).isEqualTo("producer up");
@@ -190,7 +189,6 @@ class RecoveryCompletionOrderTest {
      * producer's status, which has a slot of its own that the newest report fills, is never dropped:
      * see {@code EventsDispatcherTest}.)
      */
-    @Disabled("known gap: an event recovery's completion is dropped when the control queue is full")
     @Test
     @Timeout(value = 90, threadMode = ThreadMode.SEPARATE_THREAD)
     void anEventRecoveryCompletionIsNotDroppedByAFullControlQueue() throws Exception {
@@ -247,6 +245,16 @@ class RecoveryCompletionOrderTest {
     }
 
     // ---- support
+
+    /**
+     * An alive of producer 1 stamped past the mark of the request that completed (the producer's clock
+     * and the maximum inactivity, twenty seconds): it queues behind the replay on every session, and the
+     * session that took no snapshot complete passes the mark with it.
+     */
+    private static void pastTheMark() {
+        var alive = FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis() + 60_000);
+        broker().publishAsIs(alive);
+    }
 
     /** An alive of producer 1, and the request its recovery goes out with. */
     private static long askForProducerOne(FakeRestServer api) throws InterruptedException {

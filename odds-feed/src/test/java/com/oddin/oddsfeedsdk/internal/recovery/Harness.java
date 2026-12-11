@@ -164,6 +164,9 @@ final class Harness {
         };
         this.machine = new RecoveryMachine(
                 producers, settings, outbox, recorded, feedClock, counters, recoveryStatuses, new Random(42));
+        // the tests of what a low priority session's discard asks for do not wait for it to pass a completed
+        // request's mark; the tests of that wait ask for it
+        this.machine.holdsForReplay = false;
         // as the actor hands the changes over, but at once: the client's call is the fact
         producers.listen((id, enabled) -> heard(id, enabled, this::changed));
     }
@@ -206,6 +209,12 @@ final class Harness {
             changed(change);
         }
         held.clear();
+    }
+
+    /** From now on the machine tells a completed request once the sessions with no snapshot complete passed its mark. */
+    Harness holding() {
+        machine.holdsForReplay = true;
+        return this;
     }
 
     /** The design's numbers, with 0.0.x's defaults for what the configuration sets. */

@@ -190,6 +190,11 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Runnable beforeSampleHandled = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
+
+    /** A test's hook, set before the actor starts: see {@link RecoveryMachine#holdsForReplay}. */
+    void holdsForReplay(boolean holds) {
+        machine.holdsForReplay = holds;
+    }
     /** A test's hook, run before each take from the event recovery requests. */
     volatile Runnable beforeRequestPoll = () -> {};
     /** A test's hook, run in start() once it has the start, before the thread starts. */

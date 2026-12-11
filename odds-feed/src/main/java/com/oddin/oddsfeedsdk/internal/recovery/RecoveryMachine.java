@@ -254,6 +254,14 @@ final class RecoveryMachine {
     private final Map<Long, CompletableFuture<@Nullable Long>> replies = new LinkedHashMap<>();
     /** Event recoveries asked for while a session that would receive them was being reset. */
     private final List<DeferredEvent> deferred = new ArrayList<>();
+    /**
+     * A test's hook: off, a completed request is told at once, whatever a session with no snapshot complete may
+     * still run, as before {@link #holdForReplay}. For tests of what such a session's discard asks for, which the
+     * wait does not concern.
+     */
+    boolean holdsForReplay = true;
+    /** What the client is told of a completed request once the sessions with no snapshot complete have passed its mark. */
+    private final List<ReplayHold> holds = new ArrayList<>();
     /** The API's refusals of event recoveries, which the caller hears of only as null. */
     private final Throttle refusedByApi = new Throttle();
     /** The deferred event recoveries that expired while a reset they waited for never ended. */
@@ -384,6 +392,8 @@ final class RecoveryMachine {
                 }
             }
         }
+        // the session that closed no longer holds what a completed request sent
+        releaseHolds();
     }
 
     /**
@@ -1456,6 +1466,7 @@ final class RecoveryMachine {
                 observeLate(session, lane, track, generatedAt, taken, from, asked);
                 sample(session, lane, track, generatedAt, taken);
             }
+            releaseHolds();
         }
     }
 
@@ -1511,6 +1522,7 @@ final class RecoveryMachine {
             observeLate(session, lane, track, generatedAt, taken, from, asked);
             sample(session, lane, track, generatedAt, taken);
         }
+        releaseHolds();
     }
 
     /**
@@ -3096,12 +3108,86 @@ final class RecoveryMachine {
         if (hasDownGaps(track)) {
             maybeRequest(track, mono);
         } else if (delivered) {
-            bringUp(track, StatusCause.RECOVERY_COMPLETED);
+            if (!holdForReplay(track, marked, null)) {
+                bringUp(track, StatusCause.RECOVERY_COMPLETED);
+            }
         } else {
             // it delivered nothing: up only for nothing missing, as when the last session closes, so not before the
             // producer's first recovery
             upIfNothingMissing(track);
         }
+    }
+
+    /**
+     * The client hears a completed request - the producer up, or an event recovery completed - after the callbacks
+     * of everything the request sent. A session that took the snapshot complete has returned from them: it told
+     * the machine of the snapshot complete after the message before it. One that takes none (see {@link
+     * SessionInfo#takesSnapshotComplete}) may still be running them: the request completed on another session's
+     * marker. What it may still hold of the request is what {@link Lane#owed} says of a snapshot recovery, and the
+     * same mark ({@link #owedUntil}) bounds the wait: the completion is held until each such session has taken a
+     * live message or a subscribed alive stamped past the mark, which queues behind what the request sent, or has
+     * left. No mark with no session that saw the snapshot complete: nothing says when the request's messages are
+     * all published, and the client hears its completion as it did.
+     *
+     * @param event the event recovery that completed, null for a recovery whose producer comes up
+     * @return whether the completion waits: {@link #releaseHolds} tells it
+     */
+    private boolean holdForReplay(Track track, boolean marked, @Nullable EventRecovery event) {
+        if (!holdsForReplay || !marked) {
+            return false;
+        }
+        long until = owedUntil(track, true);
+        Set<Integer> waiting = new HashSet<>();
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && !session.info.takesSnapshotComplete()) {
+                waiting.add(session.info.id());
+            }
+        }
+        if (waiting.isEmpty()) {
+            return false;
+        }
+        holds.add(new ReplayHold(track.id, waiting, until, event));
+        return true;
+    }
+
+    /**
+     * Tells what waits for a session that took no snapshot complete: for each hold, the sessions that closed or
+     * passed the mark leave it, and with none left the completion is told. The producer's coming up is left to
+     * {@link #upIfNothingKeepsItDown}, as at any other time: with a recovery in flight, a gap or another cause that
+     * keeps it down, it comes up when that is over, and not before the hold of any other recovery of it ends. A
+     * session whose queue was reset stays: what it takes from the new queue passes the mark as it would have, and
+     * the reset has left a gap that a recovery covers. Once the feed is closing nothing is told.
+     */
+    private void releaseHolds() {
+        if (holds.isEmpty()) {
+            return;
+        }
+        for (ReplayHold hold : new ArrayList<>(holds)) {
+            if (closing) {
+                holds.remove(hold);
+                continue;
+            }
+            hold.waiting.removeIf(id -> {
+                SessionState session = sessions.get(id);
+                Lane lane = session == null ? null : session.lanes.get(hold.producerId);
+                return lane == null || lane.stamped >= hold.until;
+            });
+            if (!hold.waiting.isEmpty()) {
+                continue;
+            }
+            holds.remove(hold);
+            if (hold.event != null) {
+                events.eventRecoveryCompleted(hold.producerId, hold.event.eventId, hold.event.requestId);
+            } else {
+                upIfNothingKeepsItDown(track(hold.producerId));
+            }
+        }
+    }
+
+    /** Whether the producer's coming up waits for a session that took no snapshot complete: see {@link #holdForReplay}. */
+    private boolean upIsHeld(Track track) {
+        return holds.stream().anyMatch(hold -> hold.event == null && hold.producerId == track.id);
     }
 
     /**
@@ -3342,7 +3428,9 @@ final class RecoveryMachine {
             outbox.reply(reply, recovery.requestId);
         }
         LOG.info("Event recovery {} of {} completed", recovery.requestId, recovery.eventId);
-        events.eventRecoveryCompleted(recovery.producerId, recovery.eventId, recovery.requestId);
+        if (!holdForReplay(track(recovery.producerId), true, recovery)) {
+            events.eventRecoveryCompleted(recovery.producerId, recovery.eventId, recovery.requestId);
+        }
     }
 
     /** The event recovery's status says it ended, now, in {@code state}. */
@@ -4378,7 +4466,8 @@ final class RecoveryMachine {
                 && track.everRecovered
                 && track.active == null
                 && track.cause != StatusCause.PROCESSING_DELAY
-                && !hasDownGaps(track)) {
+                && !hasDownGaps(track)
+                && !upIsHeld(track)) {
             // nothing is missing: what failed before does not count against what comes next
             rearm(track);
             bringUp(track, StatusCause.RECOVERY_COMPLETED);
@@ -5263,6 +5352,27 @@ final class RecoveryMachine {
      * asked from.
      */
     private record Owed(long from, Starts asked, long until) {}
+
+    /**
+     * A completed request whose completion is not told yet: the sessions that take no snapshot complete and may still
+     * run what it sent, and the mark ({@link #owedUntil}) each passes with the stamp of what it takes. For an event
+     * recovery its completion waits; for a recovery the producer's coming up.
+     */
+    private static final class ReplayHold {
+        final long producerId;
+        final Set<Integer> waiting;
+        final long until;
+
+        @Nullable
+        final EventRecovery event;
+
+        ReplayHold(long producerId, Set<Integer> waiting, long until, @Nullable EventRecovery event) {
+            this.producerId = producerId;
+            this.waiting = waiting;
+            this.until = until;
+            this.event = event;
+        }
+    }
 
     /**
      * What recoveries asked from ({@link Active#after}), each on its own, ascending: a recovery that asks for their

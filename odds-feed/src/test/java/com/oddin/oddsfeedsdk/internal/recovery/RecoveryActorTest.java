@@ -863,6 +863,7 @@ class RecoveryActorTest {
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aLowPrioritySessionsDiscardOfACompletedEventRecoveryAsksForNothing() throws Exception {
         RecoveryActor actor = actor(settings());
+        actor.holdsForReplay(false);
         SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
         SessionFacts low =
                 actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
@@ -942,6 +943,7 @@ class RecoveryActorTest {
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aLowPrioritySessionsDiscardOfAForgottenRecoveryOfTheProducerAsksForItAgain() throws Exception {
         RecoveryActor actor = actor(withInactivity(Harness.settings().maxInactivity(), Duration.ofHours(1)));
+        actor.holdsForReplay(false);
         SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
         SessionFacts low =
                 actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
@@ -3372,6 +3374,7 @@ class RecoveryActorTest {
     void aDiscardLeftQueuedWhenTheTimeToFinishRunsOutTakesThePointBackToWhereItsRecoveryBegan()
             throws InterruptedException {
         RecoveryActor actor = actor(settings());
+        actor.holdsForReplay(false);
         SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
         SessionFacts low = actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), transport);
         actor.start();

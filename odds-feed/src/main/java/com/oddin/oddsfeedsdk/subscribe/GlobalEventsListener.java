@@ -19,6 +19,15 @@ import org.jspecify.annotations.Nullable;
  * it are delivered as usual.
  */
 public interface GlobalEventsListener {
+    /**
+     * A producer went down or came back. The up that ends a recovery is called only after every session has
+     * returned from the callback of every message of that recovery it took, so a client that buffers live
+     * messages until the producer is up can release them then, behind the recovery's own. For the low priority
+     * session next to a high priority one, which takes no snapshot complete, the SDK waits until that session
+     * has taken a message stamped more than the maximum inactivity past the producer's clock at the completion, or
+     * has closed: the producer is up that much later than the recovery itself. Nothing is ordered between the
+     * messages one session takes meanwhile and this callback, which runs on the events thread.
+     */
     void onProducerStatusChange(ProducerStatus producerStatus);
 
     /**
@@ -30,6 +39,15 @@ public interface GlobalEventsListener {
      */
     void onConnectionDown();
 
+    /**
+     * An event recovery completed: called only after every session has returned from the callback of every
+     * message of it that it took, as for the up of {@link #onProducerStatusChange}, so a client that buffers an
+     * event's live messages until then releases them behind the recovery's own. Never dropped for a full queue of
+     * events, whatever the callbacks before it do: it is queued in its place in the order. An event recovery that
+     * fails or is given up is not reported here. Its status, {@code RecoveryManager.getEventRecoveryStatus},
+     * does not wait for the low priority session: it reads completed once the sessions that take snapshot
+     * completes have seen it.
+     */
     void onEventRecoveryCompleted(URN eventId, long requestId);
 
     /**
