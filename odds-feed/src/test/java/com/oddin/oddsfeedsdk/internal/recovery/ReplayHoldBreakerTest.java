@@ -1,0 +1,300 @@
+package com.oddin.oddsfeedsdk.internal.recovery;
+
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.MATCH;
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import java.time.Duration;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+/**
+ * Cases that try to bring the producer up, or complete an event recovery, before the low priority session (2)
+ * has returned from the replay that the high priority session's (1) snapshot complete says is published: the
+ * producer's other ways up, a second request while the first is held, the marks of two holds, a session whose
+ * queue is lost, a producer disabled, a lost connection. The clock is the producer's, as in {@link ReplayHoldTest}.
+ */
+@Timeout(60)
+class ReplayHoldBreakerTest {
+
+    private final Harness feed = new Harness().holding();
+
+    private void openBoth() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.alive(PRE);
+    }
+
+    private boolean up() {
+        return !feed.producers.isProducerDown(PRE);
+    }
+
+    private long upCount() {
+        return feed.statuses(PRE).stream().filter(change -> !change.down()).count();
+    }
+
+    /** The producer up for its first recovery, the low priority session past its mark. */
+    private void upAndSteady() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        assertThat(up()).isTrue();
+    }
+
+    // ---- the other ways up
+
+    /**
+     * The producer is down for a processing delay, the recovery of what the delay may have dropped completes on the
+     * high priority session's marker, and the low priority session, on time again, is still short of the mark: the
+     * delay's own way up ({@code DELAY_STABILIZED}) is not the hold's.
+     */
+    @Test
+    void aProcessingDelayThatEndsDoesNotBringTheProducerUpBeforeTheHoldEnds() {
+        upAndSteady();
+        // the low priority session takes a message 30 s old: late
+        feed.live(2, PRE, Duration.ofSeconds(30));
+        feed.advance(Duration.ofMillis(10));
+        assertThat(up()).as("down for the delay").isFalse();
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+        // on time again, which opens the recovery of what the lateness may have dropped
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(2, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        var before = feed.snapshots(PRE).size();
+        assertThat(before).as("the delay's recovery is asked for").isGreaterThan(1);
+
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        for (int i = 0; i < 5; i++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.live(2, PRE, Duration.ofSeconds(1));
+        }
+
+        assertThat(up())
+                .as("the low priority session has not passed the recovery's mark: %s", feed.statuses(PRE))
+                .isFalse();
+    }
+
+    /**
+     * A first recovery is held for the low priority session; the high priority session closes, the producer is
+     * unsubscribed and asks again, and the second request, which no session is awaited for, completes with no snapshot
+     * complete seen: it is told as it was before the hold, and brings the producer up while the first one's replay may
+     * still run on the low priority session.
+     */
+    @Test
+    void aSecondRecoveryThatNoSessionMarkedDoesNotBringTheProducerUpBeforeTheFirstHoldEnds() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(up()).isFalse();
+        feed.close(1);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.unsubscribed(PRE);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.snapshots(PRE)).as("asked again").hasSize(2);
+
+        feed.complete(feed.lastSnapshot(PRE));
+        assertThat(feed.counters.completed()).as("the second request completed").isEqualTo(2);
+
+        assertThat(up())
+                .as("the first request's replay may still run on session 2: %s", feed.statuses(PRE))
+                .isFalse();
+    }
+
+    /** As above, the second request marked by session 1: its own hold, and the first one's, end together. */
+    @Test
+    void twoHeldRecoveriesBringTheProducerUpOnceWhenTheLaterMarkIsPassed() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.unsubscribed(PRE);
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(up()).isFalse();
+
+        // past the first mark, short of the second
+        feed.clock.advance(Duration.ofSeconds(19));
+        feed.alive(PRE);
+        feed.sessionAlive(2, PRE);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(up()).as("the later mark is not passed").isFalse();
+
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.alive(PRE);
+        feed.sessionAlive(2, PRE);
+
+        assertThat(up()).isTrue();
+        assertThat(upCount()).as("told once").isEqualTo(1);
+    }
+
+    // ---- what passes a mark
+
+    @Test
+    void aLiveMessageStampedExactlyAtTheMarkPassesIt() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        feed.live(2, PRE, Duration.ofSeconds(-20));
+
+        assertThat(up()).isTrue();
+    }
+
+    @Test
+    void aLiveMessageStampedAMillisecondShortOfTheMarkDoesNotPassIt() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        feed.live(2, PRE, Duration.ofMillis(-19_999));
+
+        assertThat(up()).isFalse();
+    }
+
+    @Test
+    void aReplayMessageOfTheLowPrioritySessionStampedPastTheMarkDoesNotPassIt() {
+        openBoth();
+        var recovery = feed.lastSnapshot(PRE);
+        feed.complete(recovery, 1);
+
+        feed.machine.processed(2, PRE, feed.now() + 60_000, feed.feedClock.stamp(), recovery.requestId());
+
+        assertThat(up()).isFalse();
+    }
+
+    @Test
+    void anAliveThatSaysUnsubscribedDoesNotPassTheMark() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        feed.machine.sessionAlive(2, PRE, feed.now() + 60_000, feed.feedClock.stamp(), false);
+
+        assertThat(up()).isFalse();
+    }
+
+    @Test
+    void aMessageStampedMoreThanADayAheadIsNoClockAndDoesNotPassTheMark() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        feed.live(2, PRE, Duration.ofDays(-3));
+
+        assertThat(up()).isFalse();
+    }
+
+    // ---- the low priority session's queue
+
+    /**
+     * The session's queue is lost, a message of the old queue still comes through the dispatcher stamped past the
+     * mark: the hold ends, but the lost queue's gap is recovered, which keeps the producer down.
+     */
+    @Test
+    void aMessageOfTheLostQueueStampedPastTheMarkDoesNotBringTheProducerUpWhileItsGapIsRecovered() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.machine.channelLost(2, 1);
+        feed.machine.channelReopened(2, 2);
+
+        feed.machine.processed(2, PRE, feed.now() + 30_000, feed.now() + 30_000, feed.feedClock.stamp(), 1, 0);
+
+        assertThat(up()).as("%s", feed.statuses(PRE)).isFalse();
+    }
+
+    // ---- the connection and the producer
+
+    @Test
+    void aLostConnectionDuringTheHoldKeepsTheProducerDownWhenTheMarkIsPassed() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        feed.machine.connectionDown();
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+
+        assertThat(up()).isFalse();
+        assertThat(upCount()).isZero();
+    }
+
+    @Test
+    void aProducerDisabledDuringTheHoldIsNotToldUpByTheEndOfIt() {
+        upAndSteady();
+        feed.live(2, PRE, Duration.ofSeconds(30));
+        feed.advance(Duration.ofSeconds(1));
+        var before = upCount();
+        feed.producers.setProducerState(PRE, false);
+        feed.producers.setProducerState(PRE, true);
+        feed.advance(Duration.ofMillis(10));
+        var recovery = feed.lastSnapshot(PRE);
+        feed.complete(recovery, 1);
+
+        assertThat(upCount()).as("held for session 2: %s", feed.statuses(PRE)).isEqualTo(before);
+    }
+
+    // ---- the event recoveries' marks
+
+    @Test
+    void eachEventRecoveryIsToldWhenItsOwnMarkIsPassed() {
+        upAndSteady();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        var first = feed.calls.getLast().requestId();
+        feed.clock.advance(Duration.ofSeconds(10));
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        var second = feed.calls.getLast().requestId();
+        assertThat(feed.events).isEmpty();
+
+        // past the first mark, short of the second
+        feed.live(2, PRE, Duration.ofSeconds(-15));
+        assertThat(feed.events).containsExactly("event recovery " + first + " of " + MATCH + " completed");
+
+        feed.live(2, PRE, Duration.ofSeconds(-20));
+        assertThat(feed.events)
+                .containsExactly(
+                        "event recovery " + first + " of " + MATCH + " completed",
+                        "event recovery " + second + " of " + MATCH + " completed");
+    }
+
+    @Test
+    void anEventRecoveryIsToldOnceWhenTheSessionClosesAfterItPassedTheMark() {
+        upAndSteady();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        feed.close(2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+
+        assertThat(feed.events).hasSize(1);
+    }
+
+    @Test
+    void anEventRecoveryIsHeldWhileASnapshotRecoveryIsHeldAndBothAreToldOnce() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        assertThat(feed.events).isEmpty();
+        assertThat(up()).isFalse();
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+
+        assertThat(feed.events).hasSize(1);
+        assertThat(upCount()).isEqualTo(1);
+    }
+
+    @Test
+    void anEventRecoveryOfTheSessionsOnlyLowPriorityTrafficIsNotToldBeforeTheMarkWhateverTheSnapshotsHoldDid() {
+        // session 2 alone takes the snapshot complete as there is no high priority session next to it: nothing waits
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, true));
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 2);
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 2);
+
+        assertThat(feed.events).hasSize(1);
+    }
+}
