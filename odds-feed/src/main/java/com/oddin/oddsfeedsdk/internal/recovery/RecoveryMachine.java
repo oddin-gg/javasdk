@@ -4466,8 +4466,7 @@ final class RecoveryMachine {
                 && track.everRecovered
                 && track.active == null
                 && track.cause != StatusCause.PROCESSING_DELAY
-                && !hasDownGaps(track)
-                && !upIsHeld(track)) {
+                && !hasDownGaps(track)) {
             // nothing is missing: what failed before does not count against what comes next
             rearm(track);
             bringUp(track, StatusCause.RECOVERY_COMPLETED);
@@ -4542,10 +4541,13 @@ final class RecoveryMachine {
 
     /**
      * Up for {@code cause}; the first time since the feed opened, whatever brought it up, it is up
-     * for its first recovery, which the client hears of once per producer, as in 0.0.x.
+     * for its first recovery, which the client hears of once per producer, as in 0.0.x. Every way up ends here, so
+     * the one place that keeps it down while a completed recovery's replay may still run on a session that took no
+     * snapshot complete ({@link #upIsHeld}): the hold's end ({@link #releaseHolds}) brings it up again, and the tick
+     * does for a processing delay, which still ends by then.
      */
     private void markUp(Track track, StatusCause given) {
-        if (!enabledAsHeard(track) || !track.down) {
+        if (!enabledAsHeard(track) || !track.down || upIsHeld(track)) {
             return;
         }
         StatusCause cause = track.reportedUp ? given : StatusCause.FIRST_RECOVERY_COMPLETED;
