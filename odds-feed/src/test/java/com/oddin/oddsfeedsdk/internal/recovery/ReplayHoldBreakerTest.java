@@ -46,13 +46,8 @@ class ReplayHoldBreakerTest {
 
     // ---- the other ways up
 
-    /**
-     * The producer is down for a processing delay, the recovery of what the delay may have dropped completes on the
-     * high priority session's marker, and the low priority session, on time again, is still short of the mark: the
-     * delay's own way up ({@code DELAY_STABILIZED}) is not the hold's.
-     */
-    @Test
-    void aProcessingDelayThatEndsDoesNotBringTheProducerUpBeforeTheHoldEnds() {
+    /** Down for a processing delay, its recovery completed on session 1's marker; session 2 is short of the mark. */
+    private void delayRecoveredHeldForTheLowSession() {
         upAndSteady();
         // the low priority session takes a message 30 s old: late
         feed.live(2, PRE, Duration.ofSeconds(30));
@@ -71,10 +66,34 @@ class ReplayHoldBreakerTest {
             feed.advance(Duration.ofSeconds(1));
             feed.live(2, PRE, Duration.ofSeconds(1));
         }
+    }
+
+    /**
+     * The producer is down for a processing delay, the recovery of what the delay may have dropped completes on the
+     * high priority session's marker, and the low priority session, on time again, is still short of the mark: the
+     * delay's own way up ({@code DELAY_STABILIZED}) is not the hold's.
+     */
+    @Test
+    void aProcessingDelayThatEndsDoesNotBringTheProducerUpBeforeTheHoldEnds() {
+        delayRecoveredHeldForTheLowSession();
 
         assertThat(up())
                 .as("the low priority session has not passed the recovery's mark: %s", feed.statuses(PRE))
                 .isFalse();
+    }
+
+    /** The hold ends: the delay's way up, at the tick, with its own cause, once. */
+    @Test
+    void aProcessingDelayThatEndedIsToldUpWhenTheHoldEndsForTheDelaysCause() {
+        delayRecoveredHeldForTheLowSession();
+        var upBefore = upCount();
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(up()).as("%s", feed.statuses(PRE)).isTrue();
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.DELAY_STABILIZED);
+        assertThat(upCount()).isEqualTo(upBefore + 1);
     }
 
     /**
@@ -83,8 +102,7 @@ class ReplayHoldBreakerTest {
      * complete seen: it is told as it was before the hold, and brings the producer up while the first one's replay may
      * still run on the low priority session.
      */
-    @Test
-    void aSecondRecoveryThatNoSessionMarkedDoesNotBringTheProducerUpBeforeTheFirstHoldEnds() {
+    private void secondUnmarkedRecoveryCompletedWhileTheFirstIsHeld() {
         openBoth();
         feed.complete(feed.lastSnapshot(PRE), 1);
         assertThat(up()).isFalse();
@@ -98,10 +116,26 @@ class ReplayHoldBreakerTest {
 
         feed.complete(feed.lastSnapshot(PRE));
         assertThat(feed.counters.completed()).as("the second request completed").isEqualTo(2);
+    }
+
+    @Test
+    void aSecondRecoveryThatNoSessionMarkedDoesNotBringTheProducerUpBeforeTheFirstHoldEnds() {
+        secondUnmarkedRecoveryCompletedWhileTheFirstIsHeld();
 
         assertThat(up())
                 .as("the first request's replay may still run on session 2: %s", feed.statuses(PRE))
                 .isFalse();
+    }
+
+    @Test
+    void theEndOfTheFirstHoldBringsTheProducerUpOnceAfterTheSecondRecoveryCompleted() {
+        secondUnmarkedRecoveryCompletedWhileTheFirstIsHeld();
+
+        feed.live(2, PRE, Duration.ofMinutes(-1));
+
+        assertThat(up()).as("%s", feed.statuses(PRE)).isTrue();
+        assertThat(upCount()).isEqualTo(1);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
     }
 
     /** As above, the second request marked by session 1: its own hold, and the first one's, end together. */
