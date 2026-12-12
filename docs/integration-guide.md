@@ -275,17 +275,25 @@ What is ordered against what, for a client that buffers live messages until the 
   specified matches session with no events) is not waited for, as no replay reaches it. Nor is a session opened
   after the request: the recovery that covers what it missed is its own.
 - A session that closes, or whose queue is lost (a channel the broker took, a reset of the safety net), leaves
-  the wait: a closed session delivers nothing more, and the recoveries that waited for a lost queue's copy are
-  given up and asked for again. A `snapshot_complete` that a full queue refuses counts as that queue's loss.
+  the wait: a closed session delivers nothing more, and the recoveries of a producer that waited for a lost
+  queue's copy are given up and asked for again. An event recovery that waited for it is not: it ends as `FAILED`,
+  and the client asks for the event again if it still needs it. A `snapshot_complete` that a full queue refuses
+  counts as that queue's loss.
 - A slow callback keeps the completion back for as long as it runs, within the recovery's deadline: a request
   whose snapshot complete the SDK has not seen from a session it still waits for, nor anything of the request on
-  that session's queue, for five minutes (the snapshot complete timeout, as for any recovery) times out and is
-  asked for again, as does one that runs past the maximum recovery time (`setMaxRecoveryExecutionMinutes`). A
-  session that keeps taking messages is a sign of life and puts the deadline off. The deadline is what ends the
+  that session's queue, for five minutes (the snapshot complete timeout, as for any recovery) times out, as does
+  one that runs past the maximum recovery time (`setMaxRecoveryExecutionMinutes`). A recovery of a producer is
+  then asked for again; an event recovery ends as `TIMED_OUT` and is not asked for again. A session that keeps
+  taking messages, or tells the SDK it dropped one while the producer is disabled, is a sign of life and puts the
+  deadline off. The deadline is what ends the
   wait for a copy the broker dropped: a queue that is longer than its length limit loses its oldest messages
   without telling anyone.
-- The status of an event recovery (`getEventRecoveryStatus`) reads completed when `onEventRecoveryCompleted`
-  is called, not before: the status and the callback wait for the same copies.
+- The status of an event recovery (`getEventRecoveryStatus`) reads completed, and `onEventRecoveryCompleted` is
+  queued for the events thread, at the same moment: when the last awaited copy has been taken. Neither is
+  before it. The status is set first and the callback is delivered afterwards, on the events thread, so a status
+  that reads completed does not say the callback has run: it may still wait behind other events, or behind a
+  callback of yours that is running, and an ended status is forgotten five minutes after it ended, whether or not
+  the callback has run. Use the callback, not the status, as the sign that it ran.
 - The producer's coming up is not told while the client has it disabled. The sessions drop what a disabled
   producer sends, and tell the SDK so with the first message of a recovery they drop and with each copy of the
   `snapshot_complete`, after the callback they were running returned, so an event recovery whose replay a
