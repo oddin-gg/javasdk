@@ -17,6 +17,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -274,6 +275,8 @@ final class RecoveryMachine {
     int completionCapacity = MAX_PENDING_COMPLETIONS;
     /** What the client is told of a completed request once the sessions with no snapshot complete have passed its mark. */
     private final List<ReplayHold> holds = new ArrayList<>();
+    /** The last number of a barrier asked of a session, which names the question and its answer. */
+    private long lastBarrier;
     /** The API's refusals of event recoveries, which the caller hears of only as null. */
     private final Throttle refusedByApi = new Throttle();
     /** The event recoveries refused for want of room for their completions. */
@@ -2074,7 +2077,7 @@ final class RecoveryMachine {
             return;
         }
         track.disabled = true;
-        endEventHolds(track);
+        drainEventHolds(track);
         long cap = Long.MAX_VALUE;
         if (track.lastAliveAt == 0) {
             if (track.disabledClock == null) {
@@ -2125,6 +2128,12 @@ final class RecoveryMachine {
             // before the clock is read, which can fail: the gaps are the enable's whatever follows, and the next
             // alive asks for them
             track.disabled = false;
+            for (ReplayHold hold : holds) {
+                if (hold.producerId == track.id) {
+                    // what the sessions had queued is no longer all they will take: the mark ends the wait now
+                    hold.barriers.clear();
+                }
+            }
             for (SessionState session : sessions.values()) {
                 Lane lane = session.lanes.get(track.id);
                 if (lane != null && lane.disabledFrom != NOT_DISABLED) {
@@ -3202,7 +3211,13 @@ final class RecoveryMachine {
         if (waiting.isEmpty()) {
             return false;
         }
-        holds.add(new ReplayHold(track.id, waiting, until, event));
+        var hold = new ReplayHold(track.id, waiting, until, event);
+        holds.add(hold);
+        if (event != null && track.disabled) {
+            // the producer is disabled already, the sessions drop what would pass the mark: they say when they have
+            // run or discarded what they had queued, as at the disable
+            drainHold(hold);
+        }
         return true;
     }
 
@@ -3259,21 +3274,52 @@ final class RecoveryMachine {
     /**
      * The client disabled the producer: its sessions drop everything of it from now on, a live message or an alive that
      * would pass a mark among it, with no word to the machine, so what an event recovery's completion waits for can no
-     * longer come. The replay that has not reached the client is dropped too, so no callback of it starts after this
-     * (one that is running as the client disables is no more ordered against it than against any other callback of
-     * another session): the completion is told now. A producer's coming up waits as before: it is not told while
-     * disabled, and an enable opens the gap that a recovery covers.
+     * longer come. What the sessions had queued, the recovery's replay among it, may still run, or be discarded, when
+     * the session's thread takes it: each session a hold of an event recovery waits for is asked to say when it has
+     * got through everything queued so far ({@link Outbox#barrier}), and the hold ends with the last of them
+     * ({@link #drained}), or at a close. A producer's coming up waits as before: it is not told while disabled, and an
+     * enable opens the gap that a recovery covers.
      */
-    private void endEventHolds(Track track) {
+    private void drainEventHolds(Track track) {
         if (closing) {
             return;
         }
         for (ReplayHold hold : new ArrayList<>(holds)) {
-            EventRecovery event = hold.event;
-            if (event != null && hold.producerId == track.id) {
-                holds.remove(hold);
-                events.eventRecoveryCompleted(hold.producerId, event.eventId, event.requestId);
+            if (hold.event != null && hold.producerId == track.id) {
+                drainHold(hold);
             }
+        }
+    }
+
+    /** Asks each session the hold waits for, and has not asked yet, to say when it has got through what it queued. */
+    private void drainHold(ReplayHold hold) {
+        for (int session : List.copyOf(hold.waiting)) {
+            if (!hold.barriers.containsKey(session)) {
+                long token = ++lastBarrier;
+                hold.barriers.put(session, token);
+                outbox.barrier(session, token);
+            }
+        }
+    }
+
+    /**
+     * The session has got through everything it had queued when it was asked ({@link Outbox#barrier}): each delivery
+     * before the barrier has returned from its callback or been discarded. A hold that waits for it and asked for this
+     * barrier needs no more of it. An answer to a barrier asked for before the producer was enabled again, or of a hold
+     * gone, is none: the enable took the question back ({@link #producerEnabled}), as the sessions take what comes
+     * from then on, and the mark ends the wait.
+     */
+    void drained(int session, long token) {
+        boolean ended = false;
+        for (ReplayHold hold : holds) {
+            Long asked = hold.barriers.get(session);
+            if (asked != null && asked == token) {
+                hold.barriers.remove(session);
+                ended |= hold.waiting.remove(session);
+            }
+        }
+        if (ended) {
+            releaseHolds();
         }
     }
 
@@ -5455,6 +5501,8 @@ final class RecoveryMachine {
     private static final class ReplayHold {
         final long producerId;
         final Set<Integer> waiting;
+        /** The barrier each session was asked for while the producer was disabled, by session, until it answers. */
+        final Map<Integer, Long> barriers = new HashMap<>();
         /** {@link #UNARMED} until the producer's clock is known. */
         long until;
 

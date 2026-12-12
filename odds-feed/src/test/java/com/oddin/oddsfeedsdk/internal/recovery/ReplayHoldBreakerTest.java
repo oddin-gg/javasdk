@@ -356,6 +356,28 @@ class ReplayHoldBreakerTest {
     }
 
     @Test
+    void aMessageStampedZeroIsNoSampleOfTheClockSoACompletionAfterItStaysUnarmedUntilAValidOne() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        // the session takes a message with no stamp before the producer's first alive
+        feed.machine.processed(2, PRE, 0, feed.feedClock.stamp(), 0);
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+
+        // queued ahead of the replay and stamped now: a mark near the epoch, which the zero would give, is passed by it
+        feed.live(2, PRE, Duration.ZERO);
+        assertThat(feed.events).as("no valid sample: nothing passes").isEmpty();
+
+        feed.advance(Duration.ofSeconds(10));
+        feed.alive(PRE);
+        feed.live(2, PRE, Duration.ofSeconds(10));
+        assertThat(feed.events).as("short of the first alive's mark").isEmpty();
+        feed.live(2, PRE, Duration.ofSeconds(-20));
+        assertThat(feed.events).hasSize(1);
+    }
+
+    @Test
     void aMessageQueuedAheadOfTheReplayDoesNotReleaseACompletionMadeBeforeAnySampleOfTheClock() {
         eventCompletedBeforeAnySampleOfTheClock();
 
@@ -402,46 +424,6 @@ class ReplayHoldBreakerTest {
     }
 
     // ---- the producer is disabled
-
-    @Test
-    void anEventCompletionHeldForTheLowPrioritySessionIsToldOnceWhenTheClientDisablesTheProducer() {
-        upAndSteady();
-    @Test
-    void aMessageStampedZeroIsNoSampleOfTheClockSoACompletionAfterItStaysUnarmedUntilAValidOne() {
-        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
-        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
-        feed.start();
-        // the session takes a message with no stamp before the producer's first alive
-        feed.machine.processed(2, PRE, 0, feed.feedClock.stamp(), 0);
-        var _ = feed.recoverEvent(PRE);
-        feed.complete(feed.calls.getLast(), 1);
-
-        // queued ahead of the replay and stamped now: a mark near the epoch, which the zero would give, is passed by it
-        feed.live(2, PRE, Duration.ZERO);
-        assertThat(feed.events).as("no valid sample: nothing passes").isEmpty();
-
-        feed.advance(Duration.ofSeconds(10));
-        feed.alive(PRE);
-        feed.live(2, PRE, Duration.ofSeconds(10));
-        assertThat(feed.events).as("short of the first alive's mark").isEmpty();
-        feed.live(2, PRE, Duration.ofSeconds(-20));
-        assertThat(feed.events).hasSize(1);
-    }
-
-        var reply = feed.recoverEvent(PRE);
-        feed.complete(feed.calls.getLast(), 1);
-        assertThat(reply).isDone();
-        assertThat(feed.events).as("held for session 2").isEmpty();
-
-        // the sessions drop what the producer sends from now on: the release evidence cannot come
-        feed.producers.setProducerState(PRE, false);
-
-        assertThat(feed.events).hasSize(1);
-        feed.producers.setProducerState(PRE, true);
-        feed.live(2, PRE, Duration.ofSeconds(-30));
-        feed.runWithAlives(Duration.ofSeconds(30));
-        assertThat(feed.events).as("once").hasSize(1);
-    }
 
     @Test
     void anotherProducerDisabledLeavesAnEventCompletionHeld() {

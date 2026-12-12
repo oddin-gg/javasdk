@@ -49,6 +49,9 @@ final class Harness {
     /** The request ids the machine told the outbox it no longer tracks, in order. */
     final List<Long> cancelled = new ArrayList<>();
 
+    /** The questions the machine asked the sessions' queues, in order: each answers with {@link #drain}. */
+    final List<Barrier> barriers = new ArrayList<>();
+
     final List<Integer> resets = new ArrayList<>();
     final List<Long> resetNumbers = new ArrayList<>();
     /** The callers' futures the machine handed to the outbox, completed or failed, in that order. */
@@ -122,6 +125,11 @@ final class Harness {
                 onReset.run();
                 resets.add(session);
                 resetNumbers.add(number);
+            }
+
+            @Override
+            public void barrier(int session, long token) {
+                barriers.add(new Barrier(session, token));
             }
 
             @Override
@@ -515,6 +523,14 @@ final class Harness {
         var reply = new CompletableFuture<@Nullable Long>();
         machine.recoverEvent(producer, MATCH, false, reply);
         return reply;
+    }
+
+    /** A question to a session's queue: see {@link Outbox#barrier}. */
+    record Barrier(int session, long token) {}
+
+    /** The session's thread has got through what it queued when it was asked the question at {@code index}. */
+    void drain(int index) {
+        machine.drained(barriers.get(index).session(), barriers.get(index).token());
     }
 
     /** A clock the test moves. */
