@@ -203,6 +203,8 @@ final class RecoveryMachine {
 
     /** No sample of the producer's clock yet: see {@link Track#projection}. */
     private static final long NO_PROJECTION = Long.MIN_VALUE;
+    /** A replay hold's mark before the producer's clock is known: see {@link #holdForReplay}. */
+    private static final long UNARMED = Long.MIN_VALUE;
 
     /**
      * The queue epoch of a session's fact told without one: later than any queue, so the fact is
@@ -1203,6 +1205,7 @@ final class RecoveryMachine {
             return;
         }
         sampled(track, generatedAt, received);
+        armHolds(track);
         long mono = mono();
         // the alive after the one that gave a recovery up: it may be asked for again
         track.awaitsAlive = false;
@@ -2055,6 +2058,7 @@ final class RecoveryMachine {
             return;
         }
         track.disabled = true;
+        endEventHolds(track);
         long cap = Long.MAX_VALUE;
         if (track.lastAliveAt == 0) {
             if (track.disabledClock == null) {
@@ -3127,7 +3131,14 @@ final class RecoveryMachine {
      * same mark ({@link #owedUntil}) bounds the wait: the completion is held until each such session has taken a
      * live message or a subscribed alive stamped past the mark, which queues behind what the request sent, or has
      * left. No mark with no session that saw the snapshot complete: nothing says when the request's messages are
-     * all published, and the client hears its completion as it did.
+     * all published, and the client hears its completion as it did. A session bound to the alives alone, which no
+     * replay can reach, is not waited for ({@link SessionInfo#receivesReplay}).
+     *
+     * <p>The mark is the producer's clock and a margin, no marker of the request: the low priority queue has none.
+     * With no sample of that clock yet the hold has no mark either, and a stamp passes nothing: {@link #armHolds}
+     * sets it from the first alive the SDK's own channel receives, which counts from when it came. That the mark
+     * falls short is possible only if every sample of the clock the machine has had was delayed by more than the
+     * margin, which the margin does not cover (see {@link #owedUntil}).
      *
      * @param event the event recovery that completed, null for a recovery whose producer comes up
      * @return whether the completion waits: {@link #releaseHolds} tells it
@@ -3136,11 +3147,11 @@ final class RecoveryMachine {
         if (!holdsForReplay || !marked) {
             return false;
         }
-        long until = owedUntil(track, true);
+        long until = track.projection == NO_PROJECTION ? UNARMED : owedUntil(track, true);
         Set<Integer> waiting = new HashSet<>();
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
-            if (lane != null && !session.info.takesSnapshotComplete()) {
+            if (lane != null && !session.info.takesSnapshotComplete() && session.info.receivesReplay()) {
                 waiting.add(session.info.id());
             }
         }
@@ -3171,7 +3182,7 @@ final class RecoveryMachine {
             hold.waiting.removeIf(id -> {
                 SessionState session = sessions.get(id);
                 Lane lane = session == null ? null : session.lanes.get(hold.producerId);
-                return lane == null || lane.stamped >= hold.until;
+                return lane == null || (hold.armed() && lane.stamped >= hold.until);
             });
             if (!hold.waiting.isEmpty()) {
                 continue;
@@ -3181,6 +3192,43 @@ final class RecoveryMachine {
                 events.eventRecoveryCompleted(hold.producerId, hold.event.eventId, hold.event.requestId);
             } else {
                 upIfNothingKeepsItDown(track(hold.producerId));
+            }
+        }
+    }
+
+    /**
+     * The producer's clock is known now: the holds that had no mark when they were made count it from this alive, which
+     * reached the SDK just now and is no older than the clock it shows. One a session took late is not used, as a
+     * message that sat in a queue shows the clock as it was when the replay may have been published already.
+     */
+    private void armHolds(Track track) {
+        if (track.projection == NO_PROJECTION) {
+            return;
+        }
+        for (ReplayHold hold : holds) {
+            if (hold.producerId == track.id && !hold.armed()) {
+                hold.until = owedUntil(track, true);
+            }
+        }
+    }
+
+    /**
+     * The client disabled the producer: its sessions drop everything of it from now on, a live message or an alive that
+     * would pass a mark among it, with no word to the machine, so what an event recovery's completion waits for can no
+     * longer come. The replay that has not reached the client is dropped too, so no callback of it starts after this
+     * (one that is running as the client disables is no more ordered against it than against any other callback of
+     * another session): the completion is told now. A producer's coming up waits as before: it is not told while
+     * disabled, and an enable opens the gap that a recovery covers.
+     */
+    private void endEventHolds(Track track) {
+        if (closing) {
+            return;
+        }
+        for (ReplayHold hold : new ArrayList<>(holds)) {
+            EventRecovery event = hold.event;
+            if (event != null && hold.producerId == track.id) {
+                holds.remove(hold);
+                events.eventRecoveryCompleted(hold.producerId, event.eventId, event.requestId);
             }
         }
     }
@@ -5363,7 +5411,8 @@ final class RecoveryMachine {
     private static final class ReplayHold {
         final long producerId;
         final Set<Integer> waiting;
-        final long until;
+        /** {@link #UNARMED} until the producer's clock is known. */
+        long until;
 
         @Nullable
         final EventRecovery event;
@@ -5373,6 +5422,10 @@ final class RecoveryMachine {
             this.waiting = waiting;
             this.until = until;
             this.event = event;
+        }
+
+        boolean armed() {
+            return until != UNARMED;
         }
     }
 

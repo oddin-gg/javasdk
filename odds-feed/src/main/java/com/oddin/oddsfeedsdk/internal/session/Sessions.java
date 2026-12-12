@@ -123,7 +123,8 @@ public final class Sessions {
 
         /** The session as the recovery actor knows it; not asked for on a replay feed, which runs no recovery. */
         public SessionInfo info() {
-            return new SessionInfo(spec.id(), spec.interest(), takesSnapshotComplete);
+            return new SessionInfo(
+                    spec.id(), spec.interest(), takesSnapshotComplete, RoutingKeys.carriesMessages(routingKeys));
         }
     }
 }

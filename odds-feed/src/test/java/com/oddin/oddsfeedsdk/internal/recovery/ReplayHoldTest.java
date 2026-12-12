@@ -167,6 +167,98 @@ class ReplayHoldTest {
         assertThat(up()).as("and brings it up").isTrue();
     }
 
+    // ---- a session no replay can reach
+
+    @Test
+    void aSessionBoundToTheAlivesAloneIsNotWaitedFor() {
+        // an empty specified matches session takes the alives and nothing else: no replay reaches it
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.SPECIFIED_MATCHES_ONLY, false, false));
+        feed.start();
+        feed.alive(PRE);
+
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        assertThat(up()).as("nothing the recovery sent can queue on session 2").isTrue();
+    }
+
+    @Test
+    void aSpecifiedMatchesSessionBoundToEventsIsWaitedForAsAnyWithNoSnapshotComplete() {
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.SPECIFIED_MATCHES_ONLY, false, true));
+        feed.start();
+        feed.alive(PRE);
+
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        assertThat(up()).isFalse();
+    }
+
+    // ---- two sessions in one wait set
+
+    /** Session 1 takes the snapshot complete; sessions 2 and 3 take none, and are both waited for. */
+    private void upWithTwoSessionsThatTakeNoSnapshotComplete() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.open(new SessionInfo(3, MessageInterest.ALL, false));
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        assertThat(up()).as("both past the mark of the first recovery").isTrue();
+    }
+
+    @Test
+    void theProducerStaysDownWhileOneOfTwoSessionsIsShortOfTheMarkAndIsToldOnceWhenTheOtherPassesIt() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.open(new SessionInfo(3, MessageInterest.ALL, false));
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        assertThat(up()).as("session 3 is short of the mark").isFalse();
+        feed.live(2, PRE, Duration.ofSeconds(-40));
+        assertThat(up()).as("session 2 passing it again changes nothing").isFalse();
+
+        feed.live(3, PRE, Duration.ofSeconds(-30));
+
+        assertThat(up()).isTrue();
+        assertThat(feed.statuses(PRE)).as("told once").hasSize(1);
+    }
+
+    @Test
+    void anEventRecoveryIsToldOnceWhenTheLastOfTwoSessionsPassesTheMark() {
+        upWithTwoSessionsThatTakeNoSnapshotComplete();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+
+        feed.live(3, PRE, Duration.ofSeconds(-30));
+        assertThat(feed.events).as("session 2 is short of the mark").isEmpty();
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        assertThat(feed.events).hasSize(1);
+        feed.live(2, PRE, Duration.ofMinutes(-1));
+        feed.live(3, PRE, Duration.ofMinutes(-1));
+        assertThat(feed.events).as("once").hasSize(1);
+    }
+
+    @Test
+    void anEventRecoveryIsToldOnceWhenTheLastOfTwoSessionsCloses() {
+        upWithTwoSessionsThatTakeNoSnapshotComplete();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        assertThat(feed.events).as("session 3 is short of the mark").isEmpty();
+
+        feed.close(3);
+        assertThat(feed.events).hasSize(1);
+        feed.close(2);
+        assertThat(feed.events).as("once").hasSize(1);
+    }
+
     // ---- 3: the low priority session leaves
 
     @Test
@@ -260,6 +352,10 @@ class ReplayHoldTest {
                 .as("the caller heard the API took it")
                 .isCompletedWithValue(feed.calls.getLast().requestId());
         assertThat(feed.events).as("no completion yet").isEmpty();
+        assertThat(requireNonNull(feed.recoveryStatuses.get(feed.calls.getLast().requestId()))
+                        .state())
+                .as("the status, which does not wait for the low priority session, reads completed at the marker")
+                .isEqualTo(EventRecoveryStatus.State.COMPLETED);
 
         feed.runWithAlives(Duration.ofSeconds(19));
         assertThat(feed.events).as("the mark not passed").isEmpty();

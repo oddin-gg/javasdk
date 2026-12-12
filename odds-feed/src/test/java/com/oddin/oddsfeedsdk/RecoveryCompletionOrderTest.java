@@ -30,6 +30,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -169,6 +170,10 @@ class RecoveryCompletionOrderTest {
                 long request = askForProducerOne(api);
                 broker().publish("lo" + routingKeyOf(replayOf(request, 1)).substring(2), replayOf(request, 1));
                 broker().publish(FeedMessages.snapshotComplete(1, request));
+                // the alive below is stamped past the mark of the completed recovery, which is made when the actor
+                // completes it: an alive of the SDK's own channel that the actor handled before would move the
+                // clock the mark counts from past it
+                awaitRecoveryCompleted(feed);
                 pastTheMark();
 
                 assertThat(next()).isEqualTo("low message " + request);
@@ -254,6 +259,20 @@ class RecoveryCompletionOrderTest {
     private static void pastTheMark() {
         var alive = FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis() + 60_000);
         broker().publishAsIs(alive);
+    }
+
+    /**
+     * Waits for the recovery actor to have completed a recovery, as the feed's health counts it. The actor completes it
+     * and holds its completion in one step, and handles what comes after in a later one.
+     */
+    private static void awaitRecoveryCompleted(OddsFeed feed) {
+        long until = System.nanoTime() + WAIT.toNanos();
+        while (feed.getHealth().recovery().completed() < 1) {
+            assertThat(System.nanoTime())
+                    .as("a recovery completed within " + WAIT)
+                    .isLessThan(until);
+            LockSupport.parkNanos(1_000_000);
+        }
     }
 
     /** An alive of producer 1, and the request its recovery goes out with. */
