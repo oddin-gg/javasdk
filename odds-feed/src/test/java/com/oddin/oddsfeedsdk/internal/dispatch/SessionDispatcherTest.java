@@ -511,7 +511,7 @@ class SessionDispatcherTest {
             Queues.offer(
                     transport.queue(), delivery(replay.getBytes(StandardCharsets.UTF_8), FakeFeed.routingKey(replay)));
             world.producers.setProducerState(2, false);
-            assertThat(transport.queue().barrier(() -> {
+            assertThat(transport.queue().barrier(2, () -> {
                         facts.facts.add("barrier");
                         reached.countDown();
                     }))

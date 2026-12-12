@@ -253,11 +253,11 @@ class RecoveryCompletionOrderTest {
 
     /**
      * An alive of producer 1 stamped past the mark of the request that completed (the producer's clock
-     * and the maximum inactivity, twenty seconds): it queues behind the replay on every session, and the
+     * and the maximum inactivity, twenty seconds, and no more than twice that ahead of the clock, which a hold counts): it queues behind the replay on every session, and the
      * session that took no snapshot complete passes the mark with it.
      */
     private static void pastTheMark() {
-        var alive = FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis() + 60_000);
+        var alive = FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis() + 30_000);
         broker().publishAsIs(alive);
     }
 

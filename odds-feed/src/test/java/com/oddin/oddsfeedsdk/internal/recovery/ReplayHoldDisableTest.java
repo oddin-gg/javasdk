@@ -230,6 +230,116 @@ class ReplayHoldDisableTest {
         assertThat(feed.events).hasSize(1);
     }
 
+    // ---- the enable the machine has not heard of yet
+
+    /**
+     * The client's enable is published before the machine is told: the session reaches the barrier of the disable and
+     * answers while the producer is enabled already, and the replay queued behind the barrier may be taken now, with
+     * the callbacks of the client still to run.
+     */
+    @Test
+    void anAnswerWhileTheProducerIsEnabledButTheMachineHasNotHeardIsNone() {
+        eventHeldForTheLowSession();
+        feed.producers.setProducerState(PRE, false);
+        assertThat(feed.barriers).hasSize(1);
+        feed.holdChanges();
+        feed.producers.setProducerState(PRE, true);
+
+        feed.drain(0);
+
+        assertThat(feed.events)
+                .as("the producer is enabled: what queued behind the barrier is not the disabled producer's to drop")
+                .isEmpty();
+
+        feed.handOverChanges();
+        feed.drain(0);
+        assertThat(feed.events)
+                .as("and the enable the machine hears takes the question back")
+                .isEmpty();
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        assertThat(feed.events).as("the mark ends the wait").hasSize(1);
+    }
+
+    /** The producer is disabled again by the time of the answer: the epoch is another, so the question is not its. */
+    @Test
+    void anAnswerToTheQuestionOfAnEarlierDisableWhileADisableOfALaterEpochIsPublishedIsNone() {
+        eventHeldForTheLowSession();
+        feed.producers.setProducerState(PRE, false);
+        feed.holdChanges();
+        feed.producers.setProducerState(PRE, true);
+        feed.producers.setProducerState(PRE, false);
+
+        feed.drain(0);
+
+        assertThat(feed.events).isEmpty();
+
+        feed.handOverChanges();
+        assertThat(feed.barriers).as("the disable the machine hears asks again").hasSize(2);
+        feed.drain(1);
+        assertThat(feed.events).hasSize(1);
+    }
+
+    // ---- the question that has no room, and holds that share one
+
+    @Test
+    void aQuestionTheQueueHasNoRoomForIsAskedAgainAtTheNextTickWhileTheProducerIsDisabled() {
+        eventHeldForTheLowSession();
+        feed.refuseBarriers = true;
+
+        feed.producers.setProducerState(PRE, false);
+        assertThat(feed.barriers).isEmpty();
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.barriers).as("still no room").isEmpty();
+        assertThat(feed.events).isEmpty();
+
+        feed.refuseBarriers = false;
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(feed.barriers).extracting(Harness.Barrier::session).containsExactly(2);
+        feed.advance(Duration.ofSeconds(1));
+        assertThat(feed.barriers).as("asked once").hasSize(1);
+        feed.drain(0);
+        assertThat(feed.events).hasSize(1);
+    }
+
+    @Test
+    void aQuestionTheQueueHadNoRoomForIsNotAskedAgainOnceTheProducerIsEnabled() {
+        eventHeldForTheLowSession();
+        feed.refuseBarriers = true;
+        feed.producers.setProducerState(PRE, false);
+        feed.producers.setProducerState(PRE, true);
+        feed.refuseBarriers = false;
+
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(feed.barriers).isEmpty();
+    }
+
+    @Test
+    void theHoldsOfAProducerThatExistAtTheDisableShareOneQuestionAndALaterOneAsksItsOwn() {
+        upAndSteady();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        var _ = feed.recoverEvent(PRE);
+        var second = feed.calls.getLast();
+        feed.complete(second, 1);
+        assertThat(feed.events).isEmpty();
+        var _ = feed.recoverEvent(PRE);
+        var third = feed.calls.getLast();
+
+        feed.producers.setProducerState(PRE, false);
+
+        assertThat(feed.barriers).as("one question of the session for both").hasSize(1);
+        feed.complete(third, 1);
+        assertThat(feed.barriers).as("the third asks behind its own replay").hasSize(2);
+
+        feed.drain(1);
+
+        assertThat(feed.events)
+                .as("the later answer tells as much as the earlier one: all three are told")
+                .hasSize(3);
+    }
+
     // ---- the feed closes
 
     @Test
