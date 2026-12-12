@@ -3429,7 +3429,10 @@ final class RecoveryMachine {
     /**
      * The session has got through everything it had queued when it was asked ({@link Outbox#barrier}): each delivery
      * before the barrier has returned from its callback or been discarded. A hold that waits for it and asked for this
-     * barrier, or an earlier one of the same producer, which the queue replaced, needs no more of it. An answer is
+     * barrier, or an earlier one, needs no more of it: the queue runs its barriers in the order they were put in, so
+     * an earlier one is behind nothing this one is not, and one of the same producer that this one replaced is never
+     * answered. The hold that asked this very barrier may be gone, ended by the mark, while an older hold's question
+     * was replaced by it, so the answer is not matched to the producer of a hold that holds its token. An answer is
      * none for a hold when the producer is no longer disabled in the epoch the question was asked in, whether the
      * machine has heard of the enable or not: the client's enable is published before it is posted, and replay
      * queued behind the barrier may be taken now. An answer to a barrier asked for before the producer was enabled
@@ -3437,24 +3440,14 @@ final class RecoveryMachine {
      * sessions take what comes from then on, and the mark ends the wait.
      */
     void drained(int session, long token) {
-        long producerId = -1;
-        for (ReplayHold hold : holds) {
-            Question asked = hold.barriers.get(session);
-            if (asked != null && asked.token() == token) {
-                producerId = hold.producerId;
-                break;
-            }
-        }
-        if (producerId < 0) {
+        if (token > lastBarrier) {
+            // no question of the machine's
             return;
         }
         boolean ended = false;
         for (ReplayHold hold : holds) {
             Question asked = hold.barriers.get(session);
-            if (hold.producerId == producerId
-                    && asked != null
-                    && asked.token() <= token
-                    && producers.disabledStillIn(producerId, asked.epoch())) {
+            if (asked != null && asked.token() <= token && producers.disabledStillIn(hold.producerId, asked.epoch())) {
                 hold.barriers.remove(session);
                 ended |= hold.waiting.remove(session);
             }

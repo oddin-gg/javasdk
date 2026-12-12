@@ -340,6 +340,43 @@ class ReplayHoldDisableTest {
                 .hasSize(3);
     }
 
+    /**
+     * The queue puts the later question of a producer in place of the earlier one, which is never answered, and the
+     * newest hold's mark is the lowest (the wall clock stepped back by less than a step the machine corrects, between
+     * the holds), so a sample the session had admitted before the disable ends that hold alone: the answer to the later
+     * question is the only one that comes, and tells the older holds too.
+     */
+    @Test
+    void theAnswerToTheQuestionThatReplacedAnOlderOneEndsTheOlderHoldsWhenTheNewestIsGoneAlready() {
+        upAndSteady();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        feed.producers.setProducerState(PRE, false);
+        assertThat(feed.barriers).as("one question for the two holds").hasSize(1);
+        feed.stepWall(Duration.ofMillis(-500));
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        assertThat(feed.barriers)
+                .as("the newest hold asks its own, which replaces the first")
+                .hasSize(2);
+        assertThat(feed.events).isEmpty();
+
+        // admitted before the disable and taken now: at the newest hold's mark, short of the older two
+        feed.live(2, PRE, Duration.ofSeconds(-20));
+        assertThat(feed.events).as("the newest hold alone is told").hasSize(1);
+
+        feed.drain(1);
+
+        assertThat(feed.events)
+                .as("the answer to the replacing question tells the older holds")
+                .hasSize(3);
+        feed.advance(Duration.ofSeconds(5));
+        assertThat(feed.events).as("once each, the producer still disabled").hasSize(3);
+        assertThat(feed.barriers).as("nothing is asked again").hasSize(2);
+    }
+
     // ---- the feed closes
 
     @Test
