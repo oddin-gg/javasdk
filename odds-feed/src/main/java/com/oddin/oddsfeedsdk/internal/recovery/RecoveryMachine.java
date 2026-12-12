@@ -1689,6 +1689,15 @@ final class RecoveryMachine {
             // from the queue the reset replaces: what it completes is asked for again once it is done
             return;
         }
+        if (closing) {
+            // as a session's close does: at shutdown no recovery completes, no event recovery is told and no
+            // producer comes up on a marker; an event recovery fails as the machine closes
+            LOG.debug(
+                    "Snapshot complete of producer {} for request {} ignored: the feed is closing",
+                    producerId,
+                    requestId);
+            return;
+        }
         Active active = track.active;
         if (active != null && active.requestId == requestId) {
             if (active.awaited.contains(id)) {
@@ -1717,7 +1726,11 @@ final class RecoveryMachine {
             if (event.awaited.contains(id)) {
                 // a session's second snapshot complete is no sign of life for the sessions still awaited
                 boolean first = event.seen.add(id);
-                event.sawComplete = true;
+                // a session that discarded part of the replay has not delivered it all: its marker ends its wait,
+                // and says nothing of the payload
+                if (!event.discarded.contains(id)) {
+                    event.sawComplete = true;
+                }
                 if (event.seen.containsAll(event.awaited)) {
                     // its status ends before a caller still waiting hears the API took it
                     awaitsNoMore(event);
@@ -1802,7 +1815,10 @@ final class RecoveryMachine {
         EventRecovery event = eventRecoveries.get(requestId);
         if (event != null) {
             if (event.producerId == producerId && event.awaited.contains(id) && !event.seen.contains(id)) {
-                takeOutOfEventRecovery(event, id);
+                // the session stays awaited: it takes its marker, in its place in the queue, after whatever it still
+                // runs of the replay, and the event recovery is not told before
+                event.discarded.add(id);
+                event.tookOut = true;
             }
             return;
         }
@@ -1893,7 +1909,7 @@ final class RecoveryMachine {
         }
         EventRecovery event = eventRecoveries.get(requestId);
         if (event != null && event.producerId == track.id && event.awaited.contains(id) && !event.seen.contains(id)) {
-            takeOutOfEventRecovery(event, id);
+            leaveEventRecovery(event, id);
         }
     }
 
@@ -1995,33 +2011,40 @@ final class RecoveryMachine {
     }
 
     /**
-     * The event recovery leaves the session: the sessions still awaited go on, and with none left it ends as
-     * failed, as the client has not got its payload. The caller still hears its request id, which a message of the
-     * request says the API took.
+     * A session that closed at shutdown, and discarded a message of the event recovery, leaves it: it cannot take its
+     * marker any more. The feed is closing, so nothing is told here: with no session left the event recovery ends as
+     * failed, as the client has not got its payload, and the caller still hears its request id, which a message of
+     * the request says the API took; with sessions left it waits for the close, which fails it. A session that is
+     * open is not taken out by a discard: it is awaited until its marker or its close.
      */
-    private void takeOutOfEventRecovery(EventRecovery event, int id) {
+    private void leaveEventRecovery(EventRecovery event, int id) {
         event.awaited.remove(id);
+        event.discarded.add(id);
         event.tookOut = true;
         if (event.awaited.isEmpty()) {
-            eventRecoveries.remove(event.requestId);
-            endedWithoutCompleting(event);
-            ended(
-                    event,
-                    EventRecoveryStatus.State.FAILED,
-                    "its snapshot was discarded while the producer was disabled");
-            counters.eventAbandoned.incrementAndGet();
-            CompletableFuture<@Nullable Long> reply = replies.remove(event.requestId);
-            if (reply != null) {
-                outbox.reply(reply, event.requestId);
-            }
-            LOG.info(
-                    "Event recovery {} of {} ended, not completed: its snapshot was discarded while the producer was"
-                            + " disabled",
-                    event.requestId,
-                    event.eventId);
-        } else if (event.seen.containsAll(event.awaited)) {
-            awaitsNoMore(event);
+            failedDiscarded(event);
         }
+    }
+
+    /**
+     * The event recovery ends as failed, as the client has not got its payload: every session that took its marker
+     * had discarded part of what it sent while the producer was disabled. The caller still hears its request id,
+     * which a message of the request says the API took.
+     */
+    private void failedDiscarded(EventRecovery event) {
+        eventRecoveries.remove(event.requestId);
+        endedWithoutCompleting(event);
+        ended(event, EventRecoveryStatus.State.FAILED, "its snapshot was discarded while the producer was disabled");
+        counters.eventAbandoned.incrementAndGet();
+        CompletableFuture<@Nullable Long> reply = replies.remove(event.requestId);
+        if (reply != null) {
+            outbox.reply(reply, event.requestId);
+        }
+        LOG.info(
+                "Event recovery {} of {} ended, not completed: its snapshot was discarded while the producer was"
+                        + " disabled",
+                event.requestId,
+                event.eventId);
     }
 
     // ---- the client's producer manager
@@ -3341,13 +3364,16 @@ final class RecoveryMachine {
      * when a session it awaited saw the snapshot complete, also one that closed since; with none - no
      * session took snapshot completes of its producer when it was asked for, as a producer no session
      * receives, or the sessions awaited closed before it - nothing says its snapshot reached the client,
-     * and it ends as failed, with no completion reported. The API took it, as the caller hears.
+     * and it ends as failed, with no completion reported. So it does when the only sessions that took their
+     * marker had discarded part of what it sent ({@link #failedDiscarded}). The API took it, as the caller hears.
      */
     private void awaitsNoMore(EventRecovery recovery) {
-        if (!recovery.sawComplete) {
-            notAwaited(recovery);
-        } else {
+        if (recovery.sawComplete) {
             eventCompleted(recovery);
+        } else if (recovery.tookOut) {
+            failedDiscarded(recovery);
+        } else {
+            notAwaited(recovery);
         }
     }
 
@@ -5255,9 +5281,11 @@ final class RecoveryMachine {
 
         final Set<Integer> awaited;
         final Set<Integer> seen = new HashSet<>();
-        /** Whether a session was taken out of it for what it discarded. */
+        /** The awaited sessions that discarded part of what it sent; each is awaited until its marker or its close. */
+        final Set<Integer> discarded = new HashSet<>();
+        /** Whether a session discarded part of what it sent. */
         boolean tookOut;
-        /** Whether a session it awaited has seen its snapshot complete, one that closed since included. */
+        /** Whether a session it awaited has seen its snapshot complete without a discard, one that closed since included. */
         boolean sawComplete;
         /**
          * When the API accepted it, or a session that awaits it last took a message of it, or one
