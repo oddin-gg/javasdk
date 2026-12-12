@@ -101,6 +101,27 @@ class CompletionCapacityTest {
     }
 
     @Test
+    void anEventRecoveryWaitingForASessionsChannelCountsAndTheBoundRefusesAtIt() {
+        upWithRoomFor(2);
+        // the session's channel is lost: a snapshot asked for now could go to the old channel, or to none
+        feed.machine.channelLost(2, 1);
+        var first = feed.recoverEvent(PRE);
+        var second = feed.recoverEvent(PRE);
+        var requests = feed.calls.size();
+        assertThat(first).as("deferred, not answered").isNotDone();
+        assertThat(second).isNotDone();
+        assertThat(feed.machine.pendingCompletions()).as("both deferred").isEqualTo(2);
+
+        var third = feed.recoverEvent(PRE);
+
+        assertThat(refused(third))
+                .as("refused at the bound while the others wait")
+                .isNull();
+        assertThat(feed.calls).as("no request went out for it").hasSize(requests);
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
+    }
+
+    @Test
     void theRoomOfAnEventRecoveryTheApiRefusedIsFree() {
         upWithRoomFor(1);
         var reply = feed.recoverEvent(PRE);

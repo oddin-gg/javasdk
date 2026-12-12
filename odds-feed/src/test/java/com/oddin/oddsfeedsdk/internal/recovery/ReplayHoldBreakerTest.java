@@ -268,8 +268,59 @@ class ReplayHoldBreakerTest {
         return before;
     }
 
+    /**
+     * The first recovery completed on session 1's marker, and its hold for session 2 stands; the client disables the
+     * producer and enables it again, and the enable's own recovery completes on no session's marker (session 1 has
+     * closed), so it makes no
+     * hold of its own: only the first one can keep the producer down. Session 2 is short of the mark all along.
+     */
+    private void holdMadeBeforeADisableAndEnable() {
+        openBoth();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(up()).as("held for session 2").isFalse();
+        feed.close(1);
+
+        feed.producers.setProducerState(PRE, false);
+        feed.producers.setProducerState(PRE, true);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.snapshots(PRE))
+                .as("the enable asks for the disabled time")
+                .hasSize(2);
+        feed.complete(feed.lastSnapshot(PRE));
+        assertThat(up()).as("%s", feed.statuses(PRE)).isFalse();
+        assertThat(upCount()).isZero();
+    }
+
     @Test
-    void aProducerDisabledAndEnabledDuringTheHoldIsToldUpOnceWhenTheEndOfItComes() {
+    void aProducerUpHoldMadeBeforeADisableAndEnableStillGatesTheUpAfterTheEnable() {
+        holdMadeBeforeADisableAndEnable();
+
+        // session 2 has not passed the first hold's mark: short of it by a few seconds
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(2, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(up()).as("%s", feed.statuses(PRE)).isFalse();
+        assertThat(upCount()).isZero();
+    }
+
+    @Test
+    void passingTheMarkOfAHoldMadeBeforeADisableAndEnableGivesExactlyOneUp() {
+        holdMadeBeforeADisableAndEnable();
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(2, PRE, Duration.ofSeconds(-40));
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(up()).as("%s", feed.statuses(PRE)).isTrue();
+        assertThat(upCount()).as("once, at the end of the hold").isEqualTo(1);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.FIRST_RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void aHoldMadeAfterAnEnableIsToldUpOnceWhenTheEndOfItComes() {
         var before = upCountWithTheEnableRecoveryHeldForTheLowSession();
 
         feed.live(2, PRE, Duration.ofSeconds(-30));
