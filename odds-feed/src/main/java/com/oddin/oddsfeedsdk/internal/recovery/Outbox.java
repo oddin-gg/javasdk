@@ -32,8 +32,16 @@ interface Outbox {
      * call has returned from its callback or been discarded. The answer comes back as {@link
      * RecoveryMachine#drained} with the same token, from the session's own thread; never, if the session closes first
      * or has no queue to ask. Never waits for the session.
+     *
+     * <p>A question of a {@code producerId} that the session's queue still holds takes its place: the answer to the
+     * later one tells as much as the answer to the earlier one would have, and the earlier one is never answered.
+     * What a client that disables and enables a producer again and again asks of a session whose callback does not
+     * return is one question, not one for each time.
+     *
+     * @return whether the question is in the queue: not if the session has none, or it is closed, or it has no room
+     *     for one; the machine asks again
      */
-    void barrier(int session, long token);
+    boolean barrier(int session, long producerId, long token);
 
     /**
      * Completes a caller's future, elsewhere: what the caller chains to it must not run on the

@@ -132,7 +132,7 @@ class ReplayHoldBreakerTest {
     void theEndOfTheFirstHoldBringsTheProducerUpOnceAfterTheSecondRecoveryCompleted() {
         secondUnmarkedRecoveryCompletedWhileTheFirstIsHeld();
 
-        feed.live(2, PRE, Duration.ofMinutes(-1));
+        feed.live(2, PRE, Duration.ofSeconds(-30));
 
         assertThat(up()).as("%s", feed.statuses(PRE)).isTrue();
         assertThat(upCount()).isEqualTo(1);

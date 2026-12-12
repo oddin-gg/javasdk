@@ -51,6 +51,8 @@ final class Harness {
 
     /** The questions the machine asked the sessions' queues, in order: each answers with {@link #drain}. */
     final List<Barrier> barriers = new ArrayList<>();
+    /** Whether the sessions' queues have no room for a question: see {@link Outbox#barrier}. */
+    boolean refuseBarriers;
 
     final List<Integer> resets = new ArrayList<>();
     final List<Long> resetNumbers = new ArrayList<>();
@@ -128,8 +130,12 @@ final class Harness {
             }
 
             @Override
-            public void barrier(int session, long token) {
-                barriers.add(new Barrier(session, token));
+            public boolean barrier(int session, long producerId, long token) {
+                if (refuseBarriers) {
+                    return false;
+                }
+                barriers.add(new Barrier(session, producerId, token));
+                return true;
             }
 
             @Override
@@ -526,7 +532,7 @@ final class Harness {
     }
 
     /** A question to a session's queue: see {@link Outbox#barrier}. */
-    record Barrier(int session, long token) {}
+    record Barrier(int session, long producer, long token) {}
 
     /** The session's thread has got through what it queued when it was asked the question at {@code index}. */
     void drain(int index) {

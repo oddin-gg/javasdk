@@ -1425,14 +1425,13 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
         /** Puts the question in the session's queue behind what it holds: its thread answers when it takes it. */
         @Override
-        public void barrier(int session, long token) {
+        public boolean barrier(int session, long producerId, long token) {
             if (closed) {
-                return;
+                return false;
             }
             SessionTransport transport = transports.get(session);
-            if (transport != null) {
-                transport.queue().barrier(() -> postEssential(new Fact.Drained(session, token)));
-            }
+            return transport != null
+                    && transport.queue().barrier(producerId, () -> postEssential(new Fact.Drained(session, token)));
         }
 
         /**
