@@ -59,6 +59,13 @@ final class Harness {
     final List<ProducerStatusChange> publicStatuses = new ArrayList<>();
 
     final List<String> events = new ArrayList<>();
+    /**
+     * The event recoveries' completions told so far, and how many of them the test counts as delivered to the
+     * client: what is left is what the events dispatcher still queues.
+     */
+    int completionsTold;
+
+    int completionsDelivered;
     /** The reasons of the safety net's failed requests, in order: which check cancelled a reset. */
     final List<String> failureReasons = new ArrayList<>();
     /** How long the net waits before it resets again, millis, as each of those cancels left it. */
@@ -142,7 +149,13 @@ final class Harness {
 
             @Override
             public void eventRecoveryCompleted(long producerId, URN eventId, long requestId) {
+                completionsTold++;
                 events.add("event recovery " + requestId + " of " + eventId + " completed");
+            }
+
+            @Override
+            public int undeliveredCompletions() {
+                return completionsTold - completionsDelivered;
             }
 
             @Override

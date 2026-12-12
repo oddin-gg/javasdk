@@ -46,6 +46,19 @@ final class RecoveryTee implements RecoveryEvents {
     }
 
     @Override
+    public int undeliveredCompletions() {
+        int undelivered = 0;
+        for (RecoveryEvents events : told) {
+            try {
+                undelivered += events.undeliveredCompletions();
+            } catch (RuntimeException e) {
+                LOG.error("The recovery events listener threw on undeliveredCompletions; the others are asked", e);
+            }
+        }
+        return undelivered;
+    }
+
+    @Override
     public void safetyNetReset(int session, long producerId, long ageMillis) {
         tell("safetyNetReset", events -> events.safetyNetReset(session, producerId, ageMillis));
     }

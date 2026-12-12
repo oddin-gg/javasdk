@@ -152,6 +152,28 @@ class ConnectionTeeTest {
                         "events lagging 4 true");
     }
 
+    @Test
+    void theCompletionsUndeliveredAreTheSumOfWhatEachHoldsAndOneThatThrowsCountsNone() {
+        var throwing = new RecoveryEvents() {
+            @Override
+            public int undeliveredCompletions() {
+                throw new IllegalStateException("broken");
+            }
+        };
+        var tee = new RecoveryTee(List.of(undelivered(3), throwing, undelivered(4)));
+
+        assertThat(tee.undeliveredCompletions()).isEqualTo(7);
+    }
+
+    private static RecoveryEvents undelivered(int count) {
+        return new RecoveryEvents() {
+            @Override
+            public int undeliveredCompletions() {
+                return count;
+            }
+        };
+    }
+
     private RecoveryEvents recordingRecovery(String who) {
         return new RecoveryEvents() {
             @Override
