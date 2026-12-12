@@ -252,13 +252,16 @@ class RecoveryCompletionOrderTest {
     // ---- support
 
     /**
-     * An alive of producer 1 stamped past the mark of the request that completed (the producer's clock
-     * and the maximum inactivity, twenty seconds, and no more than twice that ahead of the clock, which a hold counts): it queues behind the replay on every session, and the
-     * session that took no snapshot complete passes the mark with it.
+     * An alive of producer 1 stamped past the mark of the request that completed (the producer's clock and the maximum
+     * inactivity, twenty seconds, and no more than twice that ahead of the clock, which a hold counts): it queues behind
+     * the replay on every session, and the session that took no snapshot complete passes the mark with it. A genuine
+     * alive follows it: the clock of a hold is the second earliest of the alives of the last minute, and with only the
+     * first alive and one stamped ahead it would be the later of the two until the next alive, as it is in a feed.
      */
     private static void pastTheMark() {
         var alive = FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis() + 30_000);
         broker().publishAsIs(alive);
+        broker().publish(FeedMessages.alive(1, true));
     }
 
     /**
