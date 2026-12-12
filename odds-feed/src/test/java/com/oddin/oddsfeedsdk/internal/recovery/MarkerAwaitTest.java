@@ -319,6 +319,51 @@ class MarkerAwaitTest {
                 .hasSize(1);
     }
 
+    /**
+     * A session that dropped a message of the replay while the producer was disabled is alive for the request: its
+     * discard puts off the deadline like a message it delivered, so a marker that comes later than five minutes after
+     * the other session's is still taken.
+     */
+    @Test
+    void theFirstDiscardOfAnAwaitedSessionPutsOffTheDeadlineOfTheEventRecovery() {
+        producerUp();
+        long request = eventRecovery();
+        feed.machine.snapshotComplete(HIGH, PRE, request);
+        feed.producers.setProducerState(PRE, false);
+        feed.runWithAlives(Duration.ofMinutes(4));
+        assertThat(state(request)).isEqualTo(EventRecoveryStatus.State.PENDING);
+
+        feed.machine.recoveryDiscarded(LOW, PRE, request, true);
+        feed.runWithAlives(Duration.ofMinutes(2));
+
+        assertThat(state(request))
+                .as("six minutes after the first marker, two after the discard")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+
+        feed.machine.snapshotComplete(LOW, PRE, request);
+
+        assertThat(state(request)).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+        assertThat(feed.events).filteredOn(completed(request)::equals).hasSize(1);
+    }
+
+    /** What a session tells again of a discard says nothing new: it does not hold the request any longer. */
+    @Test
+    void aDiscardToldAgainDoesNotPutOffTheDeadlineOfTheEventRecoveryAgain() {
+        producerUp();
+        long request = eventRecovery();
+        feed.machine.snapshotComplete(HIGH, PRE, request);
+        feed.producers.setProducerState(PRE, false);
+        feed.machine.recoveryDiscarded(LOW, PRE, request, true);
+        feed.runWithAlives(Duration.ofMinutes(4));
+
+        feed.machine.recoveryDiscarded(LOW, PRE, request, true);
+        feed.runWithAlives(Duration.ofMinutes(2));
+
+        assertThat(state(request))
+                .as("six minutes after the first discard, two after the second")
+                .isEqualTo(EventRecoveryStatus.State.TIMED_OUT);
+    }
+
     // ---- row 10: a marker taken once the feed began to close
 
     @Test

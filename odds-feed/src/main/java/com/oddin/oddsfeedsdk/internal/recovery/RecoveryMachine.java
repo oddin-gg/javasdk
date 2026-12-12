@@ -1816,8 +1816,12 @@ final class RecoveryMachine {
         if (event != null) {
             if (event.producerId == producerId && event.awaited.contains(id) && !event.seen.contains(id)) {
                 // the session stays awaited: it takes its marker, in its place in the queue, after whatever it still
-                // runs of the replay, and the event recovery is not told before
-                event.discarded.add(id);
+                // runs of the replay, and the event recovery is not told before. Its dispatcher dropped a message of
+                // it, so the session is alive: the first discard of a session puts off the deadline like a message
+                // it delivered, and one told again does not
+                if (event.discarded.add(id)) {
+                    event.heardAt = mono();
+                }
                 event.tookOut = true;
             }
             return;
