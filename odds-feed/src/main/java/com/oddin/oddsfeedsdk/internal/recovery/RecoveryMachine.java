@@ -1112,10 +1112,11 @@ final class RecoveryMachine {
      * lowers it. For an alive of the alive channel {@code at} is when it was received; for a session's message or
      * alive it is when the session took it, later than its arrival, so the sample shows less than it could, never
      * more. A stamp more than a day past the SDK's clock is a bad value, not a clock: counted, it would lengthen
-     * every hold from then on, so it is no sample.
+     * every hold from then on, so it is no sample. Nor is a stamp of zero or less, which is none: counted, it would
+     * give a hold made before the first valid sample a mark near the epoch, which anything passes.
      */
     private static void sampled(Track track, long generatedAt, Stamp at) {
-        if (generatedAt - at.wall() <= FAR_AHEAD) {
+        if (generatedAt > 0 && generatedAt - at.wall() <= FAR_AHEAD) {
             track.projection = Math.max(track.projection, generatedAt - at.mono());
         }
     }
