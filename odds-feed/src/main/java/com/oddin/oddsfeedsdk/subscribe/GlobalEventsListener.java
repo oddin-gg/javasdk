@@ -25,7 +25,9 @@ public interface GlobalEventsListener {
      * messages until the producer is up can release them then, behind the recovery's own. For the low priority
      * session next to a high priority one, which takes no snapshot complete, the SDK waits until that session
      * has taken a message stamped more than the maximum inactivity past the producer's clock at the completion, or
-     * has closed: the producer is up that much later than the recovery itself. Nothing is ordered between the
+     * has closed: the producer is up that much later than the recovery itself. That is the producer's clock and a
+     * margin, as that queue has no marker of a recovery: a delay of the SDK's view of the clock beyond the margin
+     * can end the wait early. Nothing is ordered between the
      * messages one session takes meanwhile and this callback, which runs on the events thread.
      */
     void onProducerStatusChange(ProducerStatus producerStatus);
@@ -43,8 +45,10 @@ public interface GlobalEventsListener {
      * An event recovery completed: called only after every session has returned from the callback of every
      * message of it that it took, as for the up of {@link #onProducerStatusChange}, so a client that buffers an
      * event's live messages until then releases them behind the recovery's own. Never dropped for a full queue of
-     * events, whatever the callbacks before it do: it is queued in its place in the order. An event recovery that
-     * fails or is given up is not reported here. Its status, {@code RecoveryManager.getEventRecoveryStatus},
+     * events, whatever the callbacks before it do: it is queued in its place in the order, and the number of event
+     * recoveries whose completion is not heard yet is bounded, a request past the bound being refused. Heard at once
+     * when the client disables the producer while it waits, as nothing of the replay reaches a callback then. An
+     * event recovery that fails or is given up is not reported here. Its status, {@code RecoveryManager.getEventRecoveryStatus},
      * does not wait for the low priority session: it reads completed once the sessions that take snapshot
      * completes have seen it.
      */
