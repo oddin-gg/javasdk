@@ -325,13 +325,14 @@ class SessionQueueTest {
         var queue = new SessionQueue(10);
         List<String> ran = new ArrayList<>();
         queue.barrier(1, () -> {
+            ran.add("first");
             throw new IllegalStateException("on purpose");
         });
-        queue.barrier(1, () -> ran.add("second"));
+        queue.barrier(2, () -> ran.add("second"));
         queue.offer(tagged(1, 0));
 
         assertThat(tagOf(queue.poll(Duration.ofSeconds(5)))).isEqualTo(1);
-        assertThat(ran).containsExactly("second");
+        assertThat(ran).as("the first ran and threw, the second ran after it").containsExactly("first", "second");
     }
 
     private static RawDelivery delivery(long epoch) {
