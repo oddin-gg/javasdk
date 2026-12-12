@@ -13,34 +13,42 @@ import org.junit.jupiter.api.Timeout;
 
 /**
  * The event recoveries whose completion the client has not heard are bounded: from the request until the callback has
- * been taken from the events queue. A request past the bound is refused as one past the in-flight limit is, so that no
- * accepted completion is dropped and a client whose callbacks stall cannot make the SDK queue them without end. The
- * tests lower the bound to two, and count a completion as delivered when they say so, as the events thread does.
+ * been taken from the events queue, an event recovery in flight, one waiting for a session's marker included, counts.
+ * A request past the bound is refused as one past the in-flight limit is, so that no accepted completion is dropped
+ * and a client whose callbacks stall cannot make the SDK queue them without end. The tests lower the bound to two,
+ * and count a completion as delivered when they say so, as the events thread does.
  */
 @Timeout(60)
 class CompletionCapacityTest {
 
-    private final Harness feed = new Harness().holding();
+    private final Harness feed = new Harness();
 
     /** Producer 1 up, a high priority session and a low priority one beside it, and room for {@code capacity}. */
     private void upWithRoomFor(int capacity) {
         feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
-        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.open(2, MessageInterest.LOW_PRIORITY_ONLY);
         feed.start();
         feed.alive(PRE);
-        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.complete(feed.lastSnapshot(PRE), 1, 2);
         feed.runWithAlives(Duration.ofSeconds(30));
         assertThat(feed.producers.isProducerDown(PRE)).isFalse();
         feed.machine.completionCapacity = capacity;
     }
 
-    /** An event recovery completed on the high priority session's marker: its completion is held for session 2. */
-    private void heldEventRecovery() {
+    /** An event recovery that session 1's marker has reached: its completion waits for session 2's. */
+    private long waitingEventRecovery() {
         var reply = feed.recoverEvent(PRE);
-        feed.complete(feed.calls.getLast(), 1);
-        assertThat(reply)
-                .as("accepted")
-                .isCompletedWithValue(feed.calls.getLast().requestId());
+        var call = feed.calls.getLast();
+        feed.complete(call, 1);
+        assertThat(reply).as("accepted").isCompletedWithValue(call.requestId());
+        assertThat(feed.events)
+                .as("not completed while session 2 has not seen it")
+                .doesNotContain(completed(call));
+        return call.requestId();
+    }
+
+    private static String completed(Outbox.Call call) {
+        return "event recovery " + call.requestId() + " of " + Harness.MATCH + " completed";
     }
 
     private @Nullable Long refused(CompletableFuture<@Nullable Long> reply) {
@@ -51,8 +59,8 @@ class CompletionCapacityTest {
     @Test
     void anEventRecoveryIsRefusedWhenTheCompletionsWaitingFillTheBound() {
         upWithRoomFor(2);
-        heldEventRecovery();
-        heldEventRecovery();
+        waitingEventRecovery();
+        waitingEventRecovery();
         var requests = feed.calls.size();
         var refusedBefore = feed.counters.eventRefused.get();
 
@@ -67,13 +75,14 @@ class CompletionCapacityTest {
     }
 
     @Test
-    void theHeldCompletionsAreToldAllTheSameWhenTheMarkIsPassed() {
+    void theWaitingCompletionsAreToldAllTheSameWhenTheLastMarkerComes() {
         upWithRoomFor(2);
-        heldEventRecovery();
-        heldEventRecovery();
+        long first = waitingEventRecovery();
+        long second = waitingEventRecovery();
         assertThat(refused(feed.recoverEvent(PRE))).isNull();
 
-        feed.live(2, PRE, Duration.ofSeconds(-30));
+        feed.machine.snapshotComplete(2, PRE, first);
+        feed.machine.snapshotComplete(2, PRE, second);
 
         assertThat(feed.events).as("the two accepted, none dropped").hasSize(2);
     }
@@ -81,9 +90,10 @@ class CompletionCapacityTest {
     @Test
     void aRequestIsAdmittedAgainOnceACompletionIsDelivered() {
         upWithRoomFor(2);
-        heldEventRecovery();
-        heldEventRecovery();
-        feed.live(2, PRE, Duration.ofSeconds(-30));
+        long first = waitingEventRecovery();
+        long second = waitingEventRecovery();
+        feed.machine.snapshotComplete(2, PRE, first);
+        feed.machine.snapshotComplete(2, PRE, second);
         assertThat(feed.events).hasSize(2);
         assertThat(feed.machine.pendingCompletions()).as("told, not delivered").isEqualTo(2);
         assertThat(refused(feed.recoverEvent(PRE)))
@@ -153,21 +163,18 @@ class CompletionCapacityTest {
     }
 
     @Test
-    void theRoomOfACompletionHeldWhenTheFeedIsClosingIsFree() {
+    void theRoomOfAnEventRecoveryWaitingForASessionsMarkerIsFreeOnceTheFeedHasClosed() {
         upWithRoomFor(2);
-        heldEventRecovery();
+        waitingEventRecovery();
         var inFlight = feed.recoverEvent(PRE);
         assertThat(inFlight).isNotDone();
         assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
 
         feed.machine.closing();
-        assertThat(feed.machine.pendingCompletions())
-                .as("the completion held is not told, nor waited for")
-                .isEqualTo(1);
-
         feed.machine.close();
+
         assertThat(feed.machine.pendingCompletions())
-                .as("the one in flight has failed")
+                .as("both have failed, none is told")
                 .isZero();
         assertThat(refused(inFlight)).isNull();
     }

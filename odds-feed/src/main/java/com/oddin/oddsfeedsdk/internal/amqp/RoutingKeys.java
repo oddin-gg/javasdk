@@ -10,7 +10,9 @@ import org.jspecify.annotations.Nullable;
 /**
  * The routing keys a session's queue is bound with, as 0.0.x bound them: its interest's keys, or
  * one per event for specified matches; with the node id, both the node's own messages and those for
- * every node; the snapshot completions of its node; and the alives.
+ * every node; the snapshot completions of its node, which every session that can receive a recovery's replay takes,
+ * the low priority one beside a high priority one included, so that each queue holds its own copy right behind the
+ * replay that queue took; and the alives.
  */
 public final class RoutingKeys {
 
@@ -18,8 +20,6 @@ public final class RoutingKeys {
     public static final String ALIVE = "-.-.-.alive.#";
 
     private static final String SNAPSHOT_COMPLETE_PREFIX = "-.-.-.snapshot_complete.";
-    /** What the alives' keys begin with, also once the node id is added to them. */
-    private static final String ALIVE_PREFIX = "-.-.-.alive.";
 
     private RoutingKeys() {}
 
@@ -27,8 +27,7 @@ public final class RoutingKeys {
      * The keys of one session.
      *
      * @param events the events of a specified-matches session; ignored for any other interest
-     * @param withSnapshotComplete whether it takes snapshot completions: see {@link
-     *     #takesSnapshotComplete}
+     * @param withSnapshotComplete whether it takes snapshot completions: see {@code Sessions.takesSnapshotComplete}
      */
     public static List<String> forSession(
             MessageInterest interest, Collection<URN> events, @Nullable Integer nodeId, boolean withSnapshotComplete) {
@@ -55,21 +54,8 @@ public final class RoutingKeys {
         return List.copyOf(keys);
     }
 
-    /**
-     * Whether a queue bound with {@code keys} can receive a message of any other kind than the alives and the
-     * snapshot completions, which is what a recovery's payload is made of.
-     */
-    public static boolean carriesMessages(Collection<String> keys) {
-        return keys.stream()
-                .anyMatch(key -> !key.startsWith(ALIVE_PREFIX) && !key.startsWith(SNAPSHOT_COMPLETE_PREFIX));
-    }
-
-    /**
-     * Whether a session of {@code interest} takes snapshot completions among {@code all} the feed's
-     * sessions: every one does, but for the low-priority one next to a high-priority one, which
-     * would otherwise see each completion twice.
-     */
-    public static boolean takesSnapshotComplete(MessageInterest interest, Collection<MessageInterest> all) {
-        return !(interest == MessageInterest.LOW_PRIORITY_ONLY && all.contains(MessageInterest.HI_PRIORITY_ONLY));
+    /** Whether a delivery with this routing key is a snapshot complete: what ends a recovery's replay on a queue. */
+    public static boolean isSnapshotComplete(String routingKey) {
+        return routingKey.startsWith(SNAPSHOT_COMPLETE_PREFIX);
     }
 }

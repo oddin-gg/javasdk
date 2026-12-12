@@ -521,6 +521,12 @@ final class SessionChannel implements SessionTransport {
                             // not thrown on: the client would close the channel as if the SDK had, and
                             // no reopen would follow; a channel that went tells so itself
                         }
+                        if (RoutingKeys.isSnapshotComplete(envelope.getRoutingKey())) {
+                            // the one refusal a waiter cannot be left to: the recovery machine waits for this
+                            // queue's copy of the snapshot complete, which is gone. It is a lost queue, as one the
+                            // broker took, which gives up what waited for it and asks again of the new one
+                            taken(epochOfChannel);
+                        }
                     } else if (offered == SessionQueue.Offer.QUEUED) {
                         try {
                             queued.accept(delivery.routingKey());

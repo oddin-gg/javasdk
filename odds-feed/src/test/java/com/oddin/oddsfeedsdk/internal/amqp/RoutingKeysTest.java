@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
 import java.util.List;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 /** The keys a session binds, as 0.0.x bound them. */
@@ -45,14 +44,13 @@ class RoutingKeysTest {
     }
 
     @Test
-    void theLowPrioritySessionNextToAHighPriorityOneTakesNoSnapshotCompletions() {
-        Set<MessageInterest> both = Set.of(MessageInterest.HI_PRIORITY_ONLY, MessageInterest.LOW_PRIORITY_ONLY);
-        assertThat(RoutingKeys.takesSnapshotComplete(MessageInterest.LOW_PRIORITY_ONLY, both))
+    void aSnapshotCompleteIsToldByItsRoutingKey() {
+        assertThat(RoutingKeys.isSnapshotComplete("-.-.-.snapshot_complete.-.-.-.-"))
+                .isTrue();
+        assertThat(RoutingKeys.isSnapshotComplete("-.-.-.snapshot_complete.-.-.-.7"))
+                .isTrue();
+        assertThat(RoutingKeys.isSnapshotComplete("-.-.-.alive.-.-.-.-")).isFalse();
+        assertThat(RoutingKeys.isSnapshotComplete("lo.pre.-.odds_change.-.od.match.1.-"))
                 .isFalse();
-        assertThat(RoutingKeys.takesSnapshotComplete(MessageInterest.HI_PRIORITY_ONLY, both))
-                .isTrue();
-        assertThat(RoutingKeys.takesSnapshotComplete(
-                        MessageInterest.LOW_PRIORITY_ONLY, Set.of(MessageInterest.LOW_PRIORITY_ONLY)))
-                .isTrue();
     }
 }

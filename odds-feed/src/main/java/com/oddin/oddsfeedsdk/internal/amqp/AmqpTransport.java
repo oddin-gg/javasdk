@@ -173,6 +173,11 @@ public final class AmqpTransport implements AutoCloseable {
         return addSession(bindings, queueCapacity, routingKey -> {});
     }
 
+    /** With a queue of another size than the prefetch, telling {@code told} of the channel's losses; for a test. */
+    SessionTransport addSession(List<String> bindings, int queueCapacity, ChannelEvents told) {
+        return addSession(bindings, queueCapacity, told, routingKey -> {});
+    }
+
     /** The same, telling {@code queued} of each delivery the queue takes; for a test. */
     SessionTransport addSession(List<String> bindings, int queueCapacity, Consumer<String> queued) {
         return addSession(bindings, queueCapacity, ChannelEvents.NONE, queued);

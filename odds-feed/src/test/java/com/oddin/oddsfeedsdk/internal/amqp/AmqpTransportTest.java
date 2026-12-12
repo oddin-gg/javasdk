@@ -927,6 +927,60 @@ class AmqpTransportTest {
         assertThat(next(session)).as("the refused ones gave their credit back").isNotNull();
     }
 
+    /**
+     * A recovery's completion waits for each session's own copy of the snapshot complete: one refused for want of room
+     * is gone, and nothing would tell the machine so. It is the queue's loss, as one the broker took is, which gives
+     * up what waited for the session and asks again of the new queue.
+     */
+    @Test
+    void aSnapshotCompleteRefusedForWantOfRoomIsALostChannelSoNothingWaitsForItForEver() throws Exception {
+        AmqpTransport transport = transport(settings(3, 1 << 20), false);
+        var told = new ToldChannel();
+        var session = (SessionChannel) transport.addSession(allKeys(), 1, told);
+        told.session = session;
+        transport.open();
+        told.toldTheFirstChannel();
+        long before = session.epoch();
+        feed().publishFixture(ODDS_CHANGE);
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (session.queue().size() < 1 && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(session.queue().size()).as("room for one only, taken").isEqualTo(1);
+
+        feed().publish(FeedMessages.snapshotComplete(1, 712));
+
+        awaitReopened(session, before);
+        told.await(2);
+        assertThat(told.events)
+                .as("the loss told in the lost channel's epoch, the new channel once it reads")
+                .containsExactly("lost in " + before, "reopened in " + session.epoch() + ", open");
+        assertThat(session.queue().overflowed())
+                .as("the refusal is counted all the same")
+                .isEqualTo(1);
+    }
+
+    @Test
+    void aMessageRefusedForWantOfRoomThatIsNoSnapshotCompleteIsNoLostChannel() throws Exception {
+        AmqpTransport transport = transport(settings(3, 1 << 20), false);
+        var told = new ToldChannel();
+        var session = (SessionChannel) transport.addSession(allKeys(), 1, told);
+        told.session = session;
+        transport.open();
+        told.toldTheFirstChannel();
+        for (int i = 1; i <= 3; i++) {
+            feed().publish(ofMatch(i));
+        }
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (session.queue().overflowed() < 2 && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+
+        assertThat(session.queue().overflowed()).isEqualTo(2);
+        assertThat(told.events).as("no loss, as before").isEmpty();
+        assertThat(session.isOpen()).isTrue();
+    }
+
     @Test
     void aBrokerAtItsConnectionLimitIsRetriedWithTheLongPauseAndSaysSo() throws Exception {
         AmqpTransport transport = transport(settings(10, 1 << 20), false);

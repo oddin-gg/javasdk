@@ -190,11 +190,6 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     volatile Runnable beforeSampleHandled = () -> {};
     /** A test's hook, run inside the handling of each fact, with the fact. */
     volatile Consumer<Fact> beforeHandle = fact -> {};
-
-    /** A test's hook, set before the actor starts: see {@link RecoveryMachine#holdsForReplay}. */
-    void holdsForReplay(boolean holds) {
-        machine.holdsForReplay = holds;
-    }
     /** A test's hook, run before each take from the event recovery requests. */
     volatile Runnable beforeRequestPoll = () -> {};
     /** A test's hook, run in start() once it has the start, before the thread starts. */
@@ -1140,7 +1135,6 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
                     discardsQueued.remove(fact);
                     machine.recoveryDiscarded(session, producer, requestId, event);
                 }
-                case Fact.Drained(var session, var token) -> machine.drained(session, token);
                 case Fact.ChannelLost(var session, var queueEpoch) -> machine.channelLost(session, queueEpoch);
                 case Fact.ChannelReopened(var session, var queueEpoch) -> machine.channelReopened(session, queueEpoch);
                 case Fact.Connection(var up) -> {
@@ -1421,17 +1415,6 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
             if (cancellation != null) {
                 cancellation.cancel();
             }
-        }
-
-        /** Puts the question in the session's queue behind what it holds: its thread answers when it takes it. */
-        @Override
-        public boolean barrier(int session, long producerId, long token) {
-            if (closed) {
-                return false;
-            }
-            SessionTransport transport = transports.get(session);
-            return transport != null
-                    && transport.queue().barrier(producerId, () -> postEssential(new Fact.Drained(session, token)));
         }
 
         /**
@@ -1816,9 +1799,6 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         record Opened(SessionInfo info, SessionTransport transport) implements Fact {}
 
         record Closed(int session) implements Fact {}
-
-        /** The session's thread has got through what its queue held when the machine asked: see {@link Outbox#barrier}. */
-        record Drained(int session, long token) implements Fact {}
 
         /** The feed started, at {@code at} by the SDK's clock, read before its transport opened. */
         record Start(Stamp at) implements Fact {}
