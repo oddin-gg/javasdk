@@ -1,5 +1,6 @@
 package com.oddin.oddsfeedsdk.internal.recovery;
 
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.LIVE;
 import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,9 +36,21 @@ class CompletionCapacityTest {
         feed.machine.completionCapacity = capacity;
     }
 
+    /** Producer 2 up as well, with the room {@link #upWithRoomFor} gave. */
+    private void liveUp() {
+        feed.alive(LIVE);
+        feed.complete(feed.lastSnapshot(LIVE), 1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
     /** An event recovery that session 1's marker has reached: its completion waits for session 2's. */
     private long waitingEventRecovery() {
-        var reply = feed.recoverEvent(PRE);
+        return waitingEventRecovery(PRE);
+    }
+
+    private long waitingEventRecovery(long producer) {
+        var reply = feed.recoverEvent(producer);
         var call = feed.calls.getLast();
         feed.complete(call, 1);
         assertThat(reply).as("accepted").isCompletedWithValue(call.requestId());
@@ -71,6 +84,33 @@ class CompletionCapacityTest {
                 .isNull();
         assertThat(feed.calls).as("no request went out").hasSize(requests);
         assertThat(feed.counters.eventRefused.get()).isEqualTo(refusedBefore + 1);
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
+    }
+
+    /** The bound is the feed's, not a producer's: the other producer's completions fill it too. */
+    @Test
+    void theBoundIsSharedByTheProducersAndTheRoomOfOneIsFreeForTheOther() {
+        upWithRoomFor(2);
+        liveUp();
+        long pre = waitingEventRecovery(PRE);
+        waitingEventRecovery(LIVE);
+        var requests = feed.calls.size();
+        var refusedBefore = feed.counters.eventRefused.get();
+
+        assertThat(refused(feed.recoverEvent(PRE))).as("PRE is refused").isNull();
+        assertThat(refused(feed.recoverEvent(LIVE))).as("LIVE is refused").isNull();
+
+        assertThat(feed.calls).as("no request went out").hasSize(requests);
+        assertThat(feed.counters.eventRefused.get()).isEqualTo(refusedBefore + 2);
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
+
+        // PRE's completion is told and delivered: its room is LIVE's to take
+        feed.machine.snapshotComplete(2, PRE, pre);
+        feed.completionsDelivered = 1;
+        var admitted = feed.recoverEvent(LIVE);
+
+        assertThat(admitted).as("admitted into the room PRE's completion left").isNotDone();
+        assertThat(feed.calls).as("and sent").hasSize(requests + 1);
         assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
     }
 

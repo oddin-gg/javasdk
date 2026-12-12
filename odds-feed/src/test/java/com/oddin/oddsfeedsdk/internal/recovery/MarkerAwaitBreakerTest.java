@@ -258,6 +258,8 @@ class MarkerAwaitBreakerTest {
         producerUp();
         feed.machine.channelLost(LOW, 1);
         var reply = feed.recoverEvent(PRE);
+        assertThat(reply).as("deferred until the channel is back").isNotDone();
+        assertThat(eventCalls()).as("nothing asked for before").isEmpty();
         feed.machine.channelReopened(LOW, 2);
         feed.alive(PRE);
         var snapshot = feed.snapshots(PRE).getLast();
@@ -265,15 +267,8 @@ class MarkerAwaitBreakerTest {
         feed.machine.snapshotComplete(HIGH, PRE, snapshot.requestId());
         feed.machine.snapshotComplete(LOW, PRE, snapshot.requestId());
         feed.runWithAlives(Duration.ofSeconds(30));
-        var call = feed.calls.stream()
-                .filter(one -> one instanceof Outbox.Call.Event)
-                .reduce((one, other) -> other)
-                .orElse(null);
-        if (call == null) {
-            // refused or still deferred: nothing was asked for, so nothing can complete early
-            assertThat(feed.events).noneMatch(event -> event.contains("completed"));
-            return;
-        }
+        assertThat(eventCalls()).as("asked for once the channel is back").hasSize(1);
+        var call = eventCalls().getFirst();
         feed.accept(call);
         assertThat(reply).isCompletedWithValue(call.requestId());
 
@@ -283,6 +278,12 @@ class MarkerAwaitBreakerTest {
                 .isZero();
         feed.machine.snapshotComplete(LOW, PRE, call.requestId());
         assertThat(toldCompleted(call.requestId())).isEqualTo(1);
+    }
+
+    private List<Outbox.Call> eventCalls() {
+        return feed.calls.stream()
+                .filter(one -> one instanceof Outbox.Call.Event)
+                .toList();
     }
 
     // ---- a session that takes the marker and is none the less not the one the replay goes to
