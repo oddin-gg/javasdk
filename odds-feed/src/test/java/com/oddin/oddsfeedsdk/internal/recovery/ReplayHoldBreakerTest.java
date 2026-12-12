@@ -1,5 +1,6 @@
 package com.oddin.oddsfeedsdk.internal.recovery;
 
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.LIVE;
 import static com.oddin.oddsfeedsdk.internal.recovery.Harness.MATCH;
 import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
 import static java.util.Objects.requireNonNull;
@@ -251,19 +252,161 @@ class ReplayHoldBreakerTest {
         assertThat(upCount()).isZero();
     }
 
-    @Test
-    void aProducerDisabledDuringTheHoldIsNotToldUpByTheEndOfIt() {
+    /** Disabled and enabled again, the recovery completed on session 1's marker; session 2 is short of the mark. */
+    private long upCountWithTheEnableRecoveryHeldForTheLowSession() {
         upAndSteady();
-        feed.live(2, PRE, Duration.ofSeconds(30));
-        feed.advance(Duration.ofSeconds(1));
         var before = upCount();
         feed.producers.setProducerState(PRE, false);
         feed.producers.setProducerState(PRE, true);
+        // an alive after the enable: only then does nothing else keep the producer down
+        feed.alive(PRE);
         feed.advance(Duration.ofMillis(10));
         var recovery = feed.lastSnapshot(PRE);
         feed.complete(recovery, 1);
-
+        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
         assertThat(upCount()).as("held for session 2: %s", feed.statuses(PRE)).isEqualTo(before);
+        return before;
+    }
+
+    @Test
+    void aProducerDisabledAndEnabledDuringTheHoldIsToldUpOnceWhenTheEndOfItComes() {
+        var before = upCountWithTheEnableRecoveryHeldForTheLowSession();
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(up()).as("%s", feed.statuses(PRE)).isTrue();
+        assertThat(upCount()).as("once, at the end of the hold").isEqualTo(before + 1);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
+    @Test
+    void theEndOfTheHoldDoesNotTellAProducerUpThatTheClientHasDisabledAgain() {
+        var before = upCountWithTheEnableRecoveryHeldForTheLowSession();
+        feed.producers.setProducerState(PRE, false);
+        feed.advance(Duration.ofMillis(10));
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        feed.advance(Duration.ofSeconds(1));
+
+        assertThat(upCount()).as("%s", feed.statuses(PRE)).isEqualTo(before);
+    }
+
+    // ---- no sample of the producer's clock yet
+
+    /** An event recovery completed on session 1's marker, before the machine had any sample of the producer's clock. */
+    private void eventCompletedBeforeAnySampleOfTheClock() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        assertThat(feed.events).as("held for session 2").isEmpty();
+    }
+
+    @Test
+    void aMessageQueuedAheadOfTheReplayDoesNotReleaseACompletionMadeBeforeAnySampleOfTheClock() {
+        eventCompletedBeforeAnySampleOfTheClock();
+
+        // what the session takes now was queued before the replay, or with it, whatever it is stamped
+        feed.live(2, PRE, Duration.ZERO);
+        feed.live(2, PRE, Duration.ofMinutes(-10));
+
+        assertThat(feed.events).isEmpty();
+    }
+
+    @Test
+    void theMarkOfACompletionMadeBeforeAnySampleCountsFromTheFirstAliveTheSdkReceives() {
+        eventCompletedBeforeAnySampleOfTheClock();
+        feed.advance(Duration.ofSeconds(60));
+        feed.alive(PRE);
+
+        // stamped 20 s after the completion, 40 s before the alive: the mark a clock known at the completion would give
+        feed.live(2, PRE, Duration.ofSeconds(40));
+        assertThat(feed.events).as("short of the alive's mark").isEmpty();
+        feed.live(2, PRE, Duration.ofMillis(-19_999));
+        assertThat(feed.events).as("a millisecond short of it").isEmpty();
+
+        feed.live(2, PRE, Duration.ofSeconds(-20));
+        assertThat(feed.events).hasSize(1);
+    }
+
+    @Test
+    void aSampleASessionTookLateDoesNotSetTheMarkOfACompletionMadeBeforeAnySample() {
+        eventCompletedBeforeAnySampleOfTheClock();
+        feed.advance(Duration.ofSeconds(60));
+
+        // a minute on, the session takes a message stamped as the completion was: a sample that shows the clock a
+        // minute behind, as a message that sat in the queue does; and one stamped 21 s after the completion, past the
+        // mark that sample would give
+        feed.live(2, PRE, Duration.ofSeconds(60));
+        feed.live(2, PRE, Duration.ofSeconds(39));
+        assertThat(feed.events).as("no alive of the SDK's own channel yet").isEmpty();
+
+        feed.alive(PRE);
+        feed.live(2, PRE, Duration.ofSeconds(39));
+        assertThat(feed.events)
+                .as("the alive's mark is 20 s past the alive, the clock now")
+                .isEmpty();
+    }
+
+    // ---- the producer is disabled
+
+    @Test
+    void anEventCompletionHeldForTheLowPrioritySessionIsToldOnceWhenTheClientDisablesTheProducer() {
+        upAndSteady();
+        var reply = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        assertThat(reply).isDone();
+        assertThat(feed.events).as("held for session 2").isEmpty();
+
+        // the sessions drop what the producer sends from now on: the release evidence cannot come
+        feed.producers.setProducerState(PRE, false);
+
+        assertThat(feed.events).hasSize(1);
+        feed.producers.setProducerState(PRE, true);
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        feed.runWithAlives(Duration.ofSeconds(30));
+        assertThat(feed.events).as("once").hasSize(1);
+    }
+
+    @Test
+    void anotherProducerDisabledLeavesAnEventCompletionHeld() {
+        upAndSteady();
+        var _ = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        assertThat(feed.events).isEmpty();
+
+        feed.producers.setProducerState(LIVE, false);
+        feed.advance(Duration.ofMillis(10));
+
+        assertThat(feed.events)
+                .as("producer 1's completion waits for its own mark")
+                .isEmpty();
+    }
+
+    // ---- two producers
+
+    @Test
+    void aHoldGatesOnlyItsOwnProducer() {
+        openBoth();
+        feed.alive(LIVE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        assertThat(up()).isFalse();
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("both held for session 2")
+                .isTrue();
+
+        // session 2 passes the mark of producer 1 only
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+
+        assertThat(up()).as("%s", feed.statuses(PRE)).isTrue();
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("held for its own mark")
+                .isTrue();
+        feed.live(2, LIVE, Duration.ofSeconds(-30));
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
     }
 
     // ---- the event recoveries' marks
@@ -320,7 +463,7 @@ class ReplayHoldBreakerTest {
     }
 
     @Test
-    void anEventRecoveryOfTheSessionsOnlyLowPriorityTrafficIsNotToldBeforeTheMarkWhateverTheSnapshotsHoldDid() {
+    void anEventRecoveryOfALowPrioritySessionThatTakesTheSnapshotCompleteIsToldAtOnce() {
         // session 2 alone takes the snapshot complete as there is no high priority session next to it: nothing waits
         feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, true));
         feed.start();

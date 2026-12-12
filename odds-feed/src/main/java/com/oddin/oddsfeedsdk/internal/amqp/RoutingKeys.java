@@ -17,6 +17,10 @@ public final class RoutingKeys {
     /** The alives: what the SDK's own alive consumer binds. */
     public static final String ALIVE = "-.-.-.alive.#";
 
+    private static final String SNAPSHOT_COMPLETE_PREFIX = "-.-.-.snapshot_complete.";
+    /** What the alives' keys begin with, also once the node id is added to them. */
+    private static final String ALIVE_PREFIX = "-.-.-.alive.";
+
     private RoutingKeys() {}
 
     /**
@@ -43,12 +47,21 @@ public final class RoutingKeys {
             }
         }
         if (withSnapshotComplete) {
-            keys.add("-.-.-.snapshot_complete.-.-.-." + (nodeId == null ? "-" : nodeId));
+            keys.add(SNAPSHOT_COMPLETE_PREFIX + "-.-.-." + (nodeId == null ? "-" : nodeId));
         }
         if (interest != MessageInterest.SYSTEM_ALIVE_ONLY) {
             keys.add(ALIVE);
         }
         return List.copyOf(keys);
+    }
+
+    /**
+     * Whether a queue bound with {@code keys} can receive a message of any other kind than the alives and the
+     * snapshot completions, which is what a recovery's payload is made of.
+     */
+    public static boolean carriesMessages(Collection<String> keys) {
+        return keys.stream()
+                .anyMatch(key -> !key.startsWith(ALIVE_PREFIX) && !key.startsWith(SNAPSHOT_COMPLETE_PREFIX));
     }
 
     /**
