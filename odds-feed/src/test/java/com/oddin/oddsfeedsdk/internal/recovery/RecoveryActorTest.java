@@ -1976,6 +1976,27 @@ class RecoveryActorTest {
     }
 
     @Test
+    void anEventRecoveryIsRefusedWhileTheEventsSinkHasTheBoundOfCompletionsUndelivered() throws Exception {
+        var actor = actor(settings());
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        api.next();
+
+        undelivered.set(RecoveryMachine.MAX_PENDING_COMPLETIONS);
+        assertThat(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("refused: the sink's completions count, through the actor's guard")
+                .isNull();
+
+        undelivered.set(RecoveryMachine.MAX_PENDING_COMPLETIONS - 1);
+        assertThat(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("room for one")
+                .isNotNull();
+    }
+
+    @Test
     void theIdsOfEventRecoveriesInFlightAreKeptToo() throws Exception {
         var actor = filtering(8);
         SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
@@ -5187,8 +5208,16 @@ class RecoveryActorTest {
         return actor;
     }
 
+    /** What the events sink says it has not delivered of the event recoveries' completions. */
+    private final AtomicInteger undelivered = new AtomicInteger();
+
     private RecoveryEvents events() {
         return new RecoveryEvents() {
+            @Override
+            public int undeliveredCompletions() {
+                return undelivered.get();
+            }
+
             @Override
             public void producerCause(ProducerStatusChange change) {
                 statuses.add(change);

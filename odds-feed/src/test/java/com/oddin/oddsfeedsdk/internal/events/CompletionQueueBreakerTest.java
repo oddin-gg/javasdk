@@ -153,6 +153,43 @@ class CompletionQueueBreakerTest {
     }
 
     @Test
+    void theCompletionsTheEventsThreadHasNotTakenAreTheUndeliveredOnesAndNothingElseIs() throws InterruptedException {
+        var dispatcher = started(3);
+        wedge(dispatcher);
+        assertThat(dispatcher.undeliveredCompletions())
+                .as("the one in its callback was taken from the queue")
+                .isZero();
+        for (int i = 1; i <= 5; i++) {
+            dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:1"), i);
+            dispatcher.producerStatus(new ProducerStatusChange(PRODUCER, true, false, StatusCause.UNSUBSCRIBED, i));
+        }
+        assertThat(dispatcher.undeliveredCompletions())
+                .as("five completions, and a status that is none")
+                .isEqualTo(5);
+
+        listener.release.countDown();
+
+        assertThat(take(7)).hasSize(7);
+        assertThat(dispatcher.undeliveredCompletions()).as("all delivered").isZero();
+    }
+
+    @Test
+    void theCompletionsQueuedWhenTheDispatcherClosesAreNoLongerUndelivered() throws InterruptedException {
+        var dispatcher = started(3);
+        wedge(dispatcher);
+        for (int i = 1; i <= 20; i++) {
+            dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:1"), i);
+        }
+        assertThat(dispatcher.undeliveredCompletions()).isEqualTo(20);
+
+        dispatcher.stop();
+        listener.release.countDown();
+        dispatcher.close();
+
+        assertThat(dispatcher.undeliveredCompletions()).isZero();
+    }
+
+    @Test
     void aCompletionFromTheCallbackItselfIsQueuedBehindWhatIsThereAndHeardOnce() throws InterruptedException {
         var dispatcher = started(1);
         var again = new AtomicInteger();

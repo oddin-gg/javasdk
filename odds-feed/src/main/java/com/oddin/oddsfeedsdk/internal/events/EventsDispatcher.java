@@ -63,9 +63,10 @@ import org.slf4j.LoggerFactory;
  * connection loss replaced that way is still told, by {@code onConnectionDown}. An event recovery's
  * completion, which no later one replaces and which a client may wait for to release what it has
  * buffered, is queued whatever the control queue holds, in its place in the order, and counts
- * against none of its {@value #CONTROL_CAPACITY}: the completions queued are bounded by the
- * requests the client has made, which the recovery actor limits in flight and the client alone
- * makes. The telemetry
+ * against none of its {@value #CONTROL_CAPACITY}. The completions queued are bounded all the same: the
+ * recovery actor admits an event recovery only while the completions it is waiting for, those queued here
+ * included ({@link #undeliveredCompletions}), are fewer than its bound, so a client whose callbacks stall is
+ * refused new requests instead of having completions dropped or queued without end. The telemetry
  * queue carries the API calls, the failed callbacks and the raw API data; it holds {@value
  * #TELEMETRY_CAPACITY} and drops the oldest when full, counting them. The raw API data it holds,
  * and the response being delivered until both its callbacks are done, are bounded by bytes too, at
@@ -229,6 +230,11 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
         coalesce(
                 new CauseSlot(change.producerId()),
                 new Latest(event("onProducerCauseChange", () -> listener.onProducerCauseChange(causeChange(change)))));
+    }
+
+    @Override
+    public int undeliveredCompletions() {
+        return completions.get();
     }
 
     @Override

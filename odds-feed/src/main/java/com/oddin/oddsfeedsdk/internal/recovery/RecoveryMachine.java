@@ -205,6 +205,14 @@ final class RecoveryMachine {
     private static final long NO_PROJECTION = Long.MIN_VALUE;
     /** A replay hold's mark before the producer's clock is known: see {@link #holdForReplay}. */
     private static final long UNARMED = Long.MIN_VALUE;
+    /**
+     * The most event recoveries a client may have outstanding at once, from the request until the callback of its
+     * completion has been taken from the events queue: those in flight, those waiting for a session's channel, those
+     * completed and waiting for a session to pass its mark, and the completions the events thread has not yet
+     * delivered. A request past it is refused, as one past the in-flight limit is, so that no accepted completion is
+     * ever dropped, and a client whose callbacks stall cannot make the SDK queue them without end.
+     */
+    static final int MAX_PENDING_COMPLETIONS = 1024;
 
     /**
      * The queue epoch of a session's fact told without one: later than any queue, so the fact is
@@ -262,10 +270,14 @@ final class RecoveryMachine {
      * wait does not concern.
      */
     boolean holdsForReplay = true;
+    /** A test's hook: {@link #MAX_PENDING_COMPLETIONS}, which a test lowers rather than make a thousand requests. */
+    int completionCapacity = MAX_PENDING_COMPLETIONS;
     /** What the client is told of a completed request once the sessions with no snapshot complete have passed its mark. */
     private final List<ReplayHold> holds = new ArrayList<>();
     /** The API's refusals of event recoveries, which the caller hears of only as null. */
     private final Throttle refusedByApi = new Throttle();
+    /** The event recoveries refused for want of room for their completions. */
+    private final Throttle refusedForCompletions = new Throttle();
     /** The deferred event recoveries that expired while a reset they waited for never ended. */
     private final Throttle expiredDeferred = new Throttle();
 
@@ -461,6 +473,8 @@ final class RecoveryMachine {
      */
     void closing() {
         closing = true;
+        // nothing is told once the feed is closing, so nothing is waited for: the completions held leave
+        holds.clear();
         quietLanesAtClose();
     }
 
@@ -628,6 +642,7 @@ final class RecoveryMachine {
             ended(recovery, EventRecoveryStatus.State.FAILED, EventRecoveryStatuses.FEED_CLOSED);
         }
         eventRecoveries.clear();
+        holds.clear();
         for (CompletableFuture<@Nullable Long> reply : replies.values()) {
             outbox.reply(reply, null);
         }
@@ -2323,6 +2338,23 @@ final class RecoveryMachine {
             outbox.reply(reply, null);
             return;
         }
+        long pending = pendingCompletions();
+        if (pending >= completionCapacity) {
+            // its completion could not be queued without bound, and one accepted is never dropped
+            counters.eventRefused.incrementAndGet();
+            long refusals = refusedForCompletions.count();
+            if (Throttle.due(refusals)) {
+                LOG.warn(
+                        "Event recovery of {} not accepted: {} completions are waiting to be told, {} refused so far",
+                        eventId,
+                        pending,
+                        refusals);
+            } else {
+                LOG.debug("Event recovery of {} not accepted: {} completions are waiting to be told", eventId, pending);
+            }
+            outbox.reply(reply, null);
+            return;
+        }
         if (awaitsChannel(track)) {
             // a session that receives it is being reset, or has lost its channel: its snapshot could
             // go to either channel, or to none
@@ -2339,6 +2371,17 @@ final class RecoveryMachine {
         replies.put(requestId, reply);
         counters.eventRequested.incrementAndGet();
         outbox.request(new Outbox.Call.Event(producerId, track.producer.getName(), requestId, eventId, stateful));
+    }
+
+    /**
+     * The event recoveries whose completion the client has not heard yet, counted from the data that holds them, so
+     * that no path out of one can leave a count behind: those in flight, those waiting for a channel, those
+     * completed and held for a session to pass its mark, and the completions the events thread has not delivered.
+     * See {@link #MAX_PENDING_COMPLETIONS}.
+     */
+    int pendingCompletions() {
+        long held = holds.stream().filter(hold -> hold.event != null).count();
+        return eventRecoveries.size() + deferred.size() + (int) held + events.undeliveredCompletions();
     }
 
     // ---- the time

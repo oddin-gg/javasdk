@@ -1754,6 +1754,16 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
         }
 
         @Override
+        public int undeliveredCompletions() {
+            try {
+                return events.undeliveredCompletions();
+            } catch (RuntimeException | Error e) {
+                LOG.debug("The recovery events listener threw on undeliveredCompletions; none are counted", e);
+                return 0;
+            }
+        }
+
+        @Override
         public void safetyNetReset(int session, long producerId, long ageMillis) {
             guard("safetyNetReset", () -> events.safetyNetReset(session, producerId, ageMillis));
         }
