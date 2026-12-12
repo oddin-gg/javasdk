@@ -3231,7 +3231,7 @@ class RecoveryMachineTest {
     }
 
     @Test
-    void anEventRecoveryGoesOnWithTheSessionsThatRemainWhenAnotherOneDiscards() {
+    void anEventRecoveryWaitsForTheMarkerOfASessionThatDiscardedAndIsCompletedByIt() {
         feed.open(1, MessageInterest.ALL);
         feed.open(2, MessageInterest.ALL);
         feed.start();
@@ -3240,9 +3240,13 @@ class RecoveryMachineTest {
         feed.accept(call);
         feed.machine.recoveryDiscarded(2, LIVE, call.requestId());
         assertThat(statusOf(call).state())
-                .as("session 1 is still awaited")
+                .as("both sessions are still awaited")
                 .isEqualTo(EventRecoveryStatus.State.PENDING);
         feed.machine.snapshotComplete(1, LIVE, call.requestId());
+        assertThat(statusOf(call).state())
+                .as("session 2 may still run the rest of its replay")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+        feed.machine.snapshotComplete(2, LIVE, call.requestId());
         assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
         assertThat(feed.events).containsExactly("event recovery " + call.requestId() + " of " + MATCH + " completed");
     }
@@ -5081,6 +5085,8 @@ class RecoveryMachineTest {
             assertThat(statusOf(first).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
         } else {
             feed.machine.recoveryDiscarded(2, PRE, first.requestId());
+            assertThat(statusOf(first).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
+            feed.machine.snapshotComplete(2, PRE, first.requestId());
             assertThat(statusOf(first).state()).isEqualTo(EventRecoveryStatus.State.FAILED);
         }
         feed.producers.setProducerState(PRE, true);
@@ -5275,7 +5281,7 @@ class RecoveryMachineTest {
     }
 
     @Test
-    void anEventRecoveryWhoseLastAwaitedSessionDiscardsAfterTheOthersMarkerCompletesAtOnce() {
+    void anEventRecoveryWhoseLastAwaitedSessionDiscardsAfterTheOthersMarkerCompletesWithTheMarkerOfThatSession() {
         feed.open(1, MessageInterest.ALL);
         feed.open(2, MessageInterest.ALL);
         feed.start();
@@ -5289,10 +5295,13 @@ class RecoveryMachineTest {
         feed.producers.setProducerState(LIVE, false);
         feed.machine.recoveryDiscarded(2, LIVE, call.requestId());
 
+        assertThat(statusOf(call).state())
+                .as("session 2 may still run the rest of its replay: its marker is behind it")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+        assertThat(feed.events).isEmpty();
+        feed.machine.snapshotComplete(2, LIVE, call.requestId());
         assertThat(statusOf(call).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
         assertThat(feed.events).containsExactly("event recovery " + call.requestId() + " of " + MATCH + " completed");
-        feed.machine.snapshotComplete(2, LIVE, call.requestId());
-        assertThat(feed.events).as("reported once").hasSize(1);
     }
 
     // ---- a discard told again
@@ -5384,6 +5393,30 @@ class RecoveryMachineTest {
         assertThat(status.reason()).isEqualTo("its snapshot was discarded while the producer was disabled");
         assertThat(feed.events).as("no completion reported").isEmpty();
         assertThat(feed.counters.eventAbandoned()).isEqualTo(1);
+    }
+
+    @Test
+    void theDiscardOfASessionThatClosedAtShutdownLeavesTheEventRecoveryToTheCloseWhenAnotherSessionHadItsMarker() {
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        assertThat(feed.recoverEvent(LIVE)).isNotDone();
+        var call = feed.calls.getLast();
+        feed.accept(call);
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+
+        // session 2's discard, admitted before the close, comes after its session closed
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.closing();
+        feed.close(2);
+        feed.machine.recoveryDiscarded(2, LIVE, call.requestId(), true);
+
+        assertThat(statusOf(call).state())
+                .as("nothing is told once the feed is closing")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+        assertThat(feed.events).isEmpty();
+        feed.machine.close();
+        assertThat(statusOf(call).reason()).isEqualTo(EventRecoveryStatuses.FEED_CLOSED);
     }
 
     @Test
@@ -6318,12 +6351,11 @@ class RecoveryMachineTest {
 
     /**
      * The feed closes: the actor hears it is closing, then each session's close, and only then the marker
-     * the session's dispatcher had taken before it stopped. The session's close at shutdown takes it out of
-     * nothing, so the marker still completes the event recovery it awaited; it does not fail for a session
-     * no longer awaited. A session closes only with the feed.
+     * the session's dispatcher had taken before it stopped. The marker completes nothing: no event recovery is
+     * told completed once the feed is closing, and the machine's close ends it as failed.
      */
     @Test
-    void aSessionsCloseAtShutdownHandledBeforeItsMarkerLeavesTheEventRecoveryToTheMarker()
+    void aMarkerOfASessionThatClosedAtShutdownCompletesNoEventRecoveryItEndsFailedWhenTheMachineCloses()
             throws ExecutionException, InterruptedException {
         feed.open(1, MessageInterest.ALL);
         feed.start();
@@ -6337,7 +6369,10 @@ class RecoveryMachineTest {
         feed.close(1);
         assertThat(statusOf(event).state()).as("before the marker").isEqualTo(EventRecoveryStatus.State.PENDING);
         feed.machine.snapshotComplete(1, LIVE, event.requestId());
-        assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+        assertThat(statusOf(event).state()).as("after the marker").isEqualTo(EventRecoveryStatus.State.PENDING);
+        assertThat(feed.events).isEmpty();
+        feed.machine.close();
+        assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.FAILED);
     }
 
     private static void assertNotAwaited(EventRecoveryStatus status) {

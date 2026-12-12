@@ -293,14 +293,13 @@ class MarkerAwaitTest {
     // ---- row 6: the producer is disabled while the completion waits
 
     @Test
-    void
-            anEventRecoveryWaitingForTheLowPrioritySessionIsToldWhenThatSessionGetsThroughWhatItHadQueuedWhileTheProducerIsDisabled() {
+    void anEventRecoveryWaitingForTheLowPrioritySessionIsToldWhenThatSessionTakesItsMarkerWhileTheProducerIsDisabled() {
         producerUp();
         long request = eventRecovery();
         feed.machine.snapshotComplete(HIGH, PRE, request);
         // the client disables the producer: what the low priority session takes of the replay from now on is dropped,
         // and its dispatcher says so with the first of it, after the callback it was running returned; the marker
-        // is taken in its place in the queue
+        // is taken in its place in the queue, dropped as well, and told as a marker
         feed.producers.setProducerState(PRE, false);
         assertThat(feed.events)
                 .as("the session may still be running a callback")
@@ -309,9 +308,34 @@ class MarkerAwaitTest {
         feed.machine.recoveryDiscarded(LOW, PRE, request, true);
 
         assertThat(feed.events)
+                .as("the discard takes the session out of nothing: its marker is still to come")
+                .doesNotContain(completed(request));
+
+        feed.machine.snapshotComplete(LOW, PRE, request);
+
+        assertThat(feed.events)
                 .as("what it had queued is run or dropped")
                 .filteredOn(completed(request)::equals)
                 .hasSize(1);
+    }
+
+    // ---- row 10: a marker taken once the feed began to close
+
+    @Test
+    void aMarkerTakenAfterTheFeedBeganToCloseCompletesNoRecoveryOfTheProducer() {
+        sessions();
+        feed.alive(PRE);
+        var recovery = feed.lastSnapshot(PRE);
+        feed.accept(recovery);
+        feed.machine.snapshotComplete(HIGH, PRE, recovery.requestId());
+
+        feed.machine.closing();
+        feed.machine.snapshotComplete(LOW, PRE, recovery.requestId());
+
+        assertThat(feed.counters.completed())
+                .as("no recovery completes at shutdown")
+                .isZero();
+        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
     }
 
     // ---- row 7: a session opened after the request
