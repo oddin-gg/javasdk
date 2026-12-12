@@ -4,9 +4,12 @@ import java.time.Duration;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A session's deliveries between the broker and the session's dispatcher. It holds as many as the
@@ -16,11 +19,29 @@ import org.jspecify.annotations.Nullable;
  * same, the delivery is counted and refused, never waited for: the consumer thread serves every
  * session.
  *
+ * <p>A {@link #barrier} stands in the order of the deliveries, in a room of its own, which the prefetch does not
+ * count: the dispatcher's thread runs it when it takes it, which is after the callback of every delivery before it
+ * has returned.
+ *
  * <p>Safe for concurrent use: the broker's consumer thread adds, the session's dispatcher takes.
  */
 public final class SessionQueue {
 
-    private final BlockingQueue<RawDelivery> deliveries;
+    private static final Logger LOG = LoggerFactory.getLogger(SessionQueue.class);
+
+    /**
+     * How many barriers can wait at once: more than the recovery machine has event recoveries waiting for a session,
+     * which is what it asks them for.
+     */
+    static final int BARRIER_ROOM = 2048;
+
+    /** The deliveries, and the barriers among them. */
+    private final BlockingQueue<Object> items;
+
+    private final int capacity;
+    /** The barriers in {@link #items}. */
+    private final AtomicInteger barriers = new AtomicInteger();
+
     private final ReentrantLock lock = new ReentrantLock();
     private final AtomicLong overflowed = new AtomicLong();
     private final AtomicLong stale = new AtomicLong();
@@ -32,7 +53,8 @@ public final class SessionQueue {
     private boolean closed;
 
     public SessionQueue(int capacity) {
-        this.deliveries = new ArrayBlockingQueue<>(capacity);
+        this.capacity = capacity;
+        this.items = new ArrayBlockingQueue<>(capacity + BARRIER_ROOM);
     }
 
     /** Adds without waiting, unless it is full, closed, or the delivery comes from a replaced channel. */
@@ -46,7 +68,7 @@ public final class SessionQueue {
                 stale.incrementAndGet();
                 return Offer.STALE;
             }
-            if (deliveries.offer(delivery)) {
+            if (size() < capacity && items.offer(delivery)) {
                 return Offer.QUEUED;
             }
             overflowed.incrementAndGet();
@@ -67,10 +89,54 @@ public final class SessionQueue {
         CLOSED
     }
 
-    /** The next delivery, waiting at most {@code timeout}, or null. */
-    public @Nullable RawDelivery poll(Duration timeout) throws InterruptedException {
-        return deliveries.poll(timeout.toNanos(), TimeUnit.NANOSECONDS);
+    /**
+     * Puts {@code reached} in the queue's order, without waiting. It runs on the thread that polls, once the
+     * deliveries queued before it are taken, and that thread polls again only when it has handled the last of them:
+     * each has returned from its callback by then, or been discarded, or was taken out by a reset. The deliveries
+     * after it are not its. Never runs if the queue is closed first.
+     *
+     * @return whether it is queued: not if the queue is closed for good, or {@link #BARRIER_ROOM} are waiting
+     */
+    public boolean barrier(Runnable reached) {
+        lock.lock();
+        try {
+            if (closed || barriers.get() >= BARRIER_ROOM) {
+                return false;
+            }
+            barriers.incrementAndGet();
+            return items.offer(new Barrier(reached));
+        } finally {
+            lock.unlock();
+        }
     }
+
+    /**
+     * The next delivery, waiting at most {@code timeout}, or null. The barriers that come before it run first, on the
+     * caller's thread.
+     */
+    public @Nullable RawDelivery poll(Duration timeout) throws InterruptedException {
+        long left = timeout.toNanos();
+        long until = System.nanoTime() + left;
+        while (true) {
+            Object item = items.poll(left, TimeUnit.NANOSECONDS);
+            if (item == null) {
+                return null;
+            }
+            if (item instanceof RawDelivery delivery) {
+                return delivery;
+            }
+            barriers.decrementAndGet();
+            try {
+                ((Barrier) item).reached().run();
+            } catch (RuntimeException e) {
+                LOG.warn("A barrier of the session's queue failed; the session goes on", e);
+            }
+            left = Math.max(0, until - System.nanoTime());
+        }
+    }
+
+    /** A place in the queue's order. */
+    private record Barrier(Runnable reached) {}
 
     /**
      * From now on only deliveries of {@code epoch} or later: those of older channels are taken out,
@@ -80,8 +146,8 @@ public final class SessionQueue {
         lock.lock();
         try {
             oldestEpoch = Math.max(oldestEpoch, epoch);
-            deliveries.removeIf(delivery -> {
-                boolean older = delivery.epoch() < epoch;
+            items.removeIf(item -> {
+                boolean older = item instanceof RawDelivery delivery && delivery.epoch() < epoch;
                 if (older) {
                     removed.incrementAndGet();
                 }
@@ -101,14 +167,16 @@ public final class SessionQueue {
         lock.lock();
         try {
             closed = true;
-            deliveries.clear();
+            items.clear();
+            barriers.set(0);
         } finally {
             lock.unlock();
         }
     }
 
+    /** The deliveries queued, not the barriers. */
     public int size() {
-        return deliveries.size();
+        return Math.max(0, items.size() - barriers.get());
     }
 
     /** Deliveries refused because the queue was full, which the prefetch should never let happen. */

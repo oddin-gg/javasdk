@@ -280,10 +280,14 @@ What is ordered against what, for a client that buffers live messages until the 
   sessions that take snapshot completes have seen it, before `onEventRecoveryCompleted`.
 - A session reset by the safety net while it is waited for keeps the wait, which then ends with what the
   new queue takes, and the reset's own recovery follows.
-- If the client disables the producer while an event recovery's completion waits, the completion is
-  heard at once: the sessions drop the producer's messages from then on, so nothing more of the replay
-  reaches a callback and nothing could end the wait. The producer's coming up is not told while it is
-  disabled.
+- If the client disables the producer while an event recovery's completion waits, or the recovery completes
+  while the producer is disabled, the completion is heard once each session it waits for has got through
+  what its queue held when the producer was disabled: the replay behind a callback that is still running
+  has run, or has been dropped as the producer is disabled, by then. The sessions drop what the producer
+  sends from then on, so the wait for a later message cannot end. A session that closes counts as having
+  got through. The producer's coming up is not told while it is disabled. If the client enables the
+  producer again before then, the wait ends as it does for an enabled producer. A message of the replay
+  that reached the session's queue only after the producer was enabled again is not covered.
 - `onEventRecoveryCompleted` is never dropped for a full events queue: it is queued whatever the queue
   holds, after the events reported before it. The producer's status is never dropped either, but a
   newer status replaces one still queued.

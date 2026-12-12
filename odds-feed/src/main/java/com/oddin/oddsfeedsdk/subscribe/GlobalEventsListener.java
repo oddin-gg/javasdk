@@ -46,8 +46,9 @@ public interface GlobalEventsListener {
      * message of it that it took, as for the up of {@link #onProducerStatusChange}, so a client that buffers an
      * event's live messages until then releases them behind the recovery's own. Never dropped for a full queue of
      * events, whatever the callbacks before it do: it is queued in its place in the order, and the number of event
-     * recoveries whose completion is not heard yet is bounded, a request past the bound being refused. Heard at once
-     * when the client disables the producer while it waits, as nothing of the replay reaches a callback then. An
+     * recoveries whose completion is not heard yet is bounded, a request past the bound being refused. When the client disables the
+     * producer while it waits, it is heard once each session it waits for has got through what its queue held then:
+     * a callback running has returned and the replay behind it has run or been dropped. An
      * event recovery that fails or is given up is not reported here. Its status, {@code RecoveryManager.getEventRecoveryStatus},
      * does not wait for the low priority session: it reads completed once the sessions that take snapshot
      * completes have seen it.

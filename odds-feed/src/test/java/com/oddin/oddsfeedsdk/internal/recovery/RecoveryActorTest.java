@@ -934,6 +934,51 @@ class RecoveryActorTest {
     }
 
     /**
+     * An event recovery completed on the high priority marker waits for a low priority session that still has deliveries
+     * queued, and the client disables the producer: the completion is told when the session's thread gets through what
+     * it had queued - here the test's thread, which takes the deliveries as a dispatcher does and polls again when each
+     * is handled - and not before. The question goes through the actor to the session's queue, and the answer back.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aDisableEndsAnEventCompletionHeldForALowPrioritySessionWhenItsThreadGetsThroughWhatItHadQueued()
+            throws Exception {
+        RecoveryActor actor = actor(settings());
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        var lowTransport = new Transport();
+        actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), lowTransport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        high.snapshotComplete(PRE, first.requestId());
+        long eventId = requireNonNull(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(api.next().requestId()).isEqualTo(eventId);
+        high.snapshotComplete(PRE, eventId);
+        awaitHandled(actor);
+        assertThat(events)
+                .as("held for the low priority session, which has the replay queued")
+                .isEmpty();
+
+        producers.setProducerState(PRE, false);
+        awaitHandled(actor);
+        assertThat(events).as("the disable alone tells nothing").isEmpty();
+
+        var queue = lowTransport.queue();
+        for (int delivery = 0; delivery < 3; delivery++) {
+            assertThat(queue.poll(Duration.ZERO)).as("delivery " + delivery).isNotNull();
+            awaitHandled(actor);
+            assertThat(events).as("still running delivery " + delivery).isEmpty();
+        }
+
+        assertThat(queue.poll(Duration.ZERO))
+                .as("nothing left, the barrier runs")
+                .isNull();
+        assertThat(events.poll(WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo("event recovery " + eventId + " completed");
+    }
+
+    /**
      * A low priority session, which takes no snapshot completes, is still behind the payload of the producer's first
      * recovery when eight more have completed after it, and the machine has forgotten the first. Its dispatcher
      * discards that payload: the actor asked for it as a recovery of the producer, not of an event, so the producer
