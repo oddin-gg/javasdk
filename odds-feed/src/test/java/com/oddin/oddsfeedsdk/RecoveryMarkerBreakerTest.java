@@ -8,6 +8,7 @@ import com.oddin.oddsfeed.fakes.FakeRestServer;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeed.fakes.TestTls;
+import com.oddin.oddsfeedsdk.api.entities.EventRecoveryStatus;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.mq.entities.BetCancel;
@@ -22,10 +23,8 @@ import com.oddin.oddsfeedsdk.schema.utils.URN;
 import com.oddin.oddsfeedsdk.subscribe.GlobalEventsListener;
 import com.oddin.oddsfeedsdk.subscribe.OddsFeedListener;
 import java.time.Duration;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -59,10 +58,6 @@ class RecoveryMarkerBreakerTest {
     private final CountDownLatch replayEntered = new CountDownLatch(1);
     /** Counted down by a test to let a callback that waits for it return. */
     private final CountDownLatch release = new CountDownLatch(1);
-    /** Set once the feed's close has returned. */
-    private volatile boolean closed;
-    /** What the global listener heard after that. */
-    private final List<String> heardAfterClose = new CopyOnWriteArrayList<>();
 
     @BeforeAll
     static void startTheBroker() {
@@ -215,21 +210,16 @@ class RecoveryMarkerBreakerTest {
     }
 
     /**
-     * The low priority session is running a callback when the feed closes, and returns from it once the close is
-     * under way. Whether or not the close waits for it, nothing is told once the close has returned: not a completion,
-     * not the producer's up.
+     * The low priority session is running a callback when the feed closes, and returns from it only once the actor and
+     * the dispatchers have been told to stop. Its copy of the snapshot complete is then taken at shutdown: the event
+     * recovery is not completed by it, whatever of it reaches the machine, and ends as the machine closes. The feed's
+     * events thread stops first on a close, so what the machine tells cannot be heard; the status is what shows it.
      */
     @Test
     @Timeout(value = 90, threadMode = ThreadMode.SEPARATE_THREAD)
-    void nothingIsToldOnceTheFeedHasClosedWhileASessionStillRunsItsReplay() throws Exception {
+    void anEventRecoveryIsNotCompletedByAMarkerTakenWhileTheFeedIsClosing() throws Exception {
         try (var api = FakeRestServer.start()) {
             var feed = feedAgainst(api);
-            var closer = new Thread(
-                    () -> {
-                        feed.close();
-                        closed = true;
-                    },
-                    "closer");
             try {
                 feed.getSessionBuilder()
                         .setListener(new Replay("low", false))
@@ -240,8 +230,9 @@ class RecoveryMarkerBreakerTest {
                         .setMessageInterest(MessageInterest.HI_PRIORITY_ONLY)
                         .build();
                 feed.open();
+                var recoveries = feed.getRecoveryManager();
 
-                var request = requireNonNull(feed.getRecoveryManager().initiateEventOddsMessagesRecovery(2, MATCH));
+                var request = requireNonNull(recoveries.initiateEventOddsMessagesRecovery(2, MATCH));
                 var replay = replayOf(request, 2);
                 broker().publish("lo" + FakeFeed.routingKey(replay).substring(2), replay);
                 broker().publish(FeedMessages.snapshotComplete(2, request));
@@ -249,20 +240,21 @@ class RecoveryMarkerBreakerTest {
                         .as("the replay message reached a callback")
                         .isTrue();
 
-                closer.start();
-                release.countDown();
-                closer.join(WAIT.toMillis());
+                // after the actor was told the feed is closing and the dispatchers to stop, before any of them is
+                // waited for: the callback returns, and what the session had queued behind it is at the machine's
+                // door, or dropped
+                feed.afterClientClosed = release::countDown;
+                feed.close();
 
-                assertThat(closer.isAlive()).as("the close returned").isFalse();
-                assertThat(heardAfterClose)
-                        .as("nothing told after the close returned")
-                        .isEmpty();
+                assertThat(requireNonNull(recoveries.getEventRecoveryStatus(request))
+                                .state())
+                        .as("ended as the feed closed, not completed by the marker taken behind the callback")
+                        .isEqualTo(EventRecoveryStatus.State.FAILED);
+                assertThat(heard).as("nothing told").doesNotContain("event recovery completed " + request);
             } finally {
                 release.countDown();
                 completionHeard.countDown();
-                if (closer.isAlive()) {
-                    closer.interrupt();
-                }
+                feed.close();
             }
         }
     }
@@ -317,9 +309,6 @@ class RecoveryMarkerBreakerTest {
         }
 
         private void told(String what) {
-            if (closed) {
-                heardAfterClose.add(what);
-            }
             heard.add(what);
         }
     }

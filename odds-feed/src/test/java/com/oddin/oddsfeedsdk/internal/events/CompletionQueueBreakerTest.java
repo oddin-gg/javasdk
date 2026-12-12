@@ -9,6 +9,7 @@ import com.oddin.oddsfeedsdk.mq.entities.ProducerStatus;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducer;
 import com.oddin.oddsfeedsdk.schema.rest.v1.RAProducers;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
+import com.oddin.oddsfeedsdk.subscribe.CallbackFailure;
 import com.oddin.oddsfeedsdk.subscribe.GlobalEventsListener;
 import java.time.InstantSource;
 import java.util.ArrayList;
@@ -128,7 +129,11 @@ class CompletionQueueBreakerTest {
 
         listener.release.countDown();
 
-        assertThat(take(3)).containsExactly("completed 0", "completed 1", "completed 2");
+        // the failure of the first is reported after the control events: its telemetry is the fourth thing heard, and
+        // the queue is empty once it has been
+        assertThat(take(4))
+                .containsExactly("completed 0", "completed 1", "completed 2", "failure of onEventRecoveryCompleted");
+        assertThat(dispatcher.undeliveredCompletions()).isZero();
         assertThat(dispatcher.queued()).isZero();
     }
 
@@ -235,6 +240,11 @@ class CompletionQueueBreakerTest {
         @Override
         public void onConnectionDown() {
             events.add("down");
+        }
+
+        @Override
+        public void onCallbackFailure(CallbackFailure failure) {
+            events.add("failure of " + failure.callback());
         }
 
         @Override

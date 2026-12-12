@@ -1994,6 +1994,29 @@ class RecoveryActorTest {
                 .isNotNull();
     }
 
+    /** A sink that throws on the count, even an error, is counted as holding none: it does not stop the machine. */
+    @Test
+    void anEventsSinkThatThrowsOnTheCountOfUndeliveredCompletionsIsTakenToHoldNone() throws Exception {
+        var actor = actor(settings());
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        api.next();
+
+        undeliveredFails.set(new IllegalStateException("the sink is broken"));
+        assertThat(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("accepted: the failing count is none")
+                .isNotNull();
+
+        undeliveredFails.set(new AssertionError("the sink is broken, even an error"));
+        assertThat(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("accepted: an error is none as well")
+                .isNotNull();
+        assertThat(actor.counters().eventRequested()).as("both reached the API").isEqualTo(2);
+    }
+
     @Test
     void theIdsOfEventRecoveriesInFlightAreKeptToo() throws Exception {
         var actor = filtering(8);
@@ -5208,10 +5231,20 @@ class RecoveryActorTest {
     /** What the events sink says it has not delivered of the event recoveries' completions. */
     private final AtomicInteger undelivered = new AtomicInteger();
 
+    /** What the events sink throws instead of the count, when set. */
+    private final AtomicReference<@Nullable Throwable> undeliveredFails = new AtomicReference<>();
+
     private RecoveryEvents events() {
         return new RecoveryEvents() {
             @Override
             public int undeliveredCompletions() {
+                var failure = undeliveredFails.get();
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+                if (failure instanceof RuntimeException exception) {
+                    throw exception;
+                }
                 return undelivered.get();
             }
 
