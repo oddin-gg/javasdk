@@ -370,13 +370,13 @@ class EventsDispatcherTest {
         dispatcher.producerStatus(new ProducerStatusChange(PRODUCER, true, false, StatusCause.CONNECTION_LOST, 1));
         dispatcher.down("lost");
         for (int i = 1; i <= 5; i++) {
-            dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:" + i), i);
+            dispatcher.safetyNetReset(1, PRODUCER, i);
         }
         dispatcher.producerStatus(new ProducerStatusChange(PRODUCER, false, false, StatusCause.RECOVERY_COMPLETED, 2));
         dispatcher.connecting();
         dispatcher.up();
         assertThat(dispatcher.controlDropped())
-                .as("completions beyond the queue's three")
+                .as("safety net events beyond the queue's three")
                 .isEqualTo(2);
 
         listener.release();
@@ -384,9 +384,9 @@ class EventsDispatcherTest {
         assertThat(heard)
                 .containsExactly(
                         "onEventRecoveryCompleted od:match:0 0",
-                        "onEventRecoveryCompleted od:match:1 1",
-                        "onEventRecoveryCompleted od:match:2 2",
-                        "onEventRecoveryCompleted od:match:3 3",
+                        "onSafetyNetEvent RESET oddsfeed-events",
+                        "onSafetyNetEvent RESET oddsfeed-events",
+                        "onSafetyNetEvent RESET oddsfeed-events",
                         "onProducerStatusChange " + "oddsfeed-events",
                         "onConnectionDown",
                         "onConnectionStateChange UP null 0 PT0S");
@@ -395,6 +395,46 @@ class EventsDispatcherTest {
         assertThat(status.getProducerStatusReason()).isEqualTo(ProducerStatusReason.RETURNED_FROM_INACTIVITY);
         assertThat(listener.statuses).as("the replaced status").isEmpty();
         assertThat(listener.events.poll(200, TimeUnit.MILLISECONDS)).isNull();
+    }
+
+    /**
+     * An event recovery's completion, which no later one replaces, finds room whatever the control queue holds: a
+     * client that waits for it to flush what it buffered is not left waiting. It is heard in its place in the order,
+     * after what was reported before it, the producer's status among them, and takes no room of the queue's: the
+     * events that are dropped when it is full still are.
+     */
+    @Test
+    void anEventRecoveryCompletionIsNeverDroppedByAFullControlQueue() throws InterruptedException {
+        EventsDispatcher dispatcher = dispatcher(null, 3, 10);
+        dispatcher.start();
+        listener.wedge();
+        dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:0"), 0);
+        listener.awaitWedged();
+
+        for (int i = 1; i <= 5; i++) {
+            dispatcher.safetyNetReset(1, PRODUCER, i);
+        }
+        dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:1"), 1);
+        dispatcher.producerStatus(new ProducerStatusChange(PRODUCER, false, false, StatusCause.RECOVERY_COMPLETED, 1));
+        dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:2"), 2);
+        assertThat(dispatcher.controlDropped())
+                .as("the safety net events beyond the three")
+                .isEqualTo(2);
+        assertThat(dispatcher.queued())
+                .as("three, two completions and the status")
+                .isEqualTo(6);
+
+        listener.release();
+        assertThat(listener.take(7))
+                .containsExactly(
+                        "onEventRecoveryCompleted od:match:0 0",
+                        "onSafetyNetEvent RESET oddsfeed-events",
+                        "onSafetyNetEvent RESET oddsfeed-events",
+                        "onSafetyNetEvent RESET oddsfeed-events",
+                        "onEventRecoveryCompleted od:match:1 1",
+                        "onProducerStatusChange oddsfeed-events",
+                        "onEventRecoveryCompleted od:match:2 2");
+        assertThat(dispatcher.controlDropped()).isEqualTo(2);
     }
 
     /**
@@ -692,7 +732,7 @@ class EventsDispatcherTest {
         listener.awaitWedged();
         long started = System.nanoTime();
         for (int i = 0; i < 3 * EventsDispatcher.CONTROL_CAPACITY; i++) {
-            dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:1"), i);
+            dispatcher.safetyNetReset(1, PRODUCER, i);
             dispatcher.called(call(200, null));
             dispatcher.producerStatus(new ProducerStatusChange(PRODUCER, true, false, StatusCause.UNSUBSCRIBED, i));
         }
@@ -821,6 +861,9 @@ class EventsDispatcherTest {
         dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:1"), 1);
         dispatcher.called(call(200, null));
         assertThat(listener.events.poll(200, TimeUnit.MILLISECONDS)).isNull();
+        assertThat(dispatcher.queued())
+                .as("nothing queued either, the completion included")
+                .isZero();
     }
 
     // ------------------------------------------------------------------ told to stop, then waited for

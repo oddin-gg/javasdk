@@ -17,6 +17,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -203,6 +204,14 @@ final class RecoveryMachine {
 
     /** No sample of the producer's clock yet: see {@link Track#projection}. */
     private static final long NO_PROJECTION = Long.MIN_VALUE;
+    /**
+     * The most event recoveries a client may have outstanding at once, from the request until the callback of its
+     * completion has been taken from the events queue: those in flight, those waiting for a session's channel, those
+     * completed and waiting for a session to pass its mark, and the completions the events thread has not yet
+     * delivered. A request past it is refused, as one past the in-flight limit is, so that no accepted completion is
+     * ever dropped, and a client whose callbacks stall cannot make the SDK queue them without end.
+     */
+    static final int MAX_PENDING_COMPLETIONS = 1024;
 
     /**
      * The queue epoch of a session's fact told without one: later than any queue, so the fact is
@@ -254,8 +263,22 @@ final class RecoveryMachine {
     private final Map<Long, CompletableFuture<@Nullable Long>> replies = new LinkedHashMap<>();
     /** Event recoveries asked for while a session that would receive them was being reset. */
     private final List<DeferredEvent> deferred = new ArrayList<>();
+    /**
+     * A test's hook: off, a completed request is told at once, whatever a session with no snapshot complete may
+     * still run, as before {@link #holdForReplay}. For tests of what such a session's discard asks for, which the
+     * wait does not concern.
+     */
+    boolean holdsForReplay = true;
+    /** A test's hook: {@link #MAX_PENDING_COMPLETIONS}, which a test lowers rather than make a thousand requests. */
+    int completionCapacity = MAX_PENDING_COMPLETIONS;
+    /** What the client is told of a completed request once the sessions with no snapshot complete have passed its mark. */
+    private final List<ReplayHold> holds = new ArrayList<>();
+    /** The last number of a barrier asked of a session, which names the question and its answer. */
+    private long lastBarrier;
     /** The API's refusals of event recoveries, which the caller hears of only as null. */
     private final Throttle refusedByApi = new Throttle();
+    /** The event recoveries refused for want of room for their completions. */
+    private final Throttle refusedForCompletions = new Throttle();
     /** The deferred event recoveries that expired while a reset they waited for never ended. */
     private final Throttle expiredDeferred = new Throttle();
 
@@ -384,6 +407,8 @@ final class RecoveryMachine {
                 }
             }
         }
+        // the session that closed no longer holds what a completed request sent
+        releaseHolds();
     }
 
     /**
@@ -449,6 +474,8 @@ final class RecoveryMachine {
      */
     void closing() {
         closing = true;
+        // nothing is told once the feed is closing, so nothing is waited for: the completions held leave
+        holds.clear();
         quietLanesAtClose();
     }
 
@@ -616,6 +643,7 @@ final class RecoveryMachine {
             ended(recovery, EventRecoveryStatus.State.FAILED, EventRecoveryStatuses.FEED_CLOSED);
         }
         eventRecoveries.clear();
+        holds.clear();
         for (CompletableFuture<@Nullable Long> reply : replies.values()) {
             outbox.reply(reply, null);
         }
@@ -1085,10 +1113,11 @@ final class RecoveryMachine {
      * lowers it. For an alive of the alive channel {@code at} is when it was received; for a session's message or
      * alive it is when the session took it, later than its arrival, so the sample shows less than it could, never
      * more. A stamp more than a day past the SDK's clock is a bad value, not a clock: counted, it would lengthen
-     * every hold from then on, so it is no sample.
+     * every hold from then on, so it is no sample. Nor is a stamp of zero or less, which is none: counted, it would
+     * give a hold made before the first valid sample a mark near the epoch, which anything passes.
      */
     private static void sampled(Track track, long generatedAt, Stamp at) {
-        if (generatedAt - at.wall() <= FAR_AHEAD) {
+        if (generatedAt > 0 && generatedAt - at.wall() <= FAR_AHEAD) {
             track.projection = Math.max(track.projection, generatedAt - at.mono());
         }
     }
@@ -1217,6 +1246,7 @@ final class RecoveryMachine {
         track.offset = received.wall() - generatedAt;
         track.markOffset = received.wall() - markAt;
         track.skew = received.wall() - received.mono();
+        armHolds(track);
         Stamp firstClock = track.firstClock;
         if (firstClock == null) {
             firstClock = received;
@@ -1298,6 +1328,8 @@ final class RecoveryMachine {
             markDown(track, StatusCause.UNSUBSCRIBED);
         }
         maybeRequest(track, mono);
+        // the alive revised the clock the holds' marks count from
+        releaseHolds();
     }
 
     /**
@@ -1451,11 +1483,12 @@ final class RecoveryMachine {
             // delivery
             long from = startAt(lane, taken.mono());
             Starts asked = heldAsked(lane);
-            took(lane, generatedAt, markAt, taken);
+            took(track, lane, id, generatedAt, markAt, taken);
             if (current) {
                 observeLate(session, lane, track, generatedAt, taken, from, asked);
                 sample(session, lane, track, generatedAt, taken);
             }
+            releaseHolds();
         }
     }
 
@@ -1505,12 +1538,13 @@ final class RecoveryMachine {
         long from = startAt(lane, taken.mono());
         Starts asked = heldAsked(lane);
         if (subscribed) {
-            took(lane, generatedAt, markAt, taken);
+            took(track, lane, id, generatedAt, markAt, taken);
         }
         if (current) {
             observeLate(session, lane, track, generatedAt, taken, from, asked);
             sample(session, lane, track, generatedAt, taken);
         }
+        releaseHolds();
     }
 
     /**
@@ -1557,14 +1591,83 @@ final class RecoveryMachine {
      * so a delivery that arrived before the producer's clock stepped back and was taken after does not move the
      * checkpoint past the step. The stamp, as written, is what passes the mark of a completed recovery: see {@link
      * #owedUntil}; one more than a day past the SDK's clock does not, as it is no sample of the producer's clock
-     * either.
+     * either. What passes the mark of a replay hold is counted apart, by each hold that waits for the session, from
+     * what the session takes after the hold was made, with a stamp that is no further ahead of the producer's clock
+     * than {@link #plausible} allows: what it took before may have been queued ahead of the replay.
      */
-    private static void took(Lane lane, long generatedAt, long markAt, Stamp taken) {
+    private void took(Track track, Lane lane, int session, long generatedAt, long markAt, Stamp taken) {
         lane.checkpoint = Math.max(lane.checkpoint, Math.min(markAt, taken.wall()));
         if (generatedAt - taken.wall() <= FAR_AHEAD) {
             // a bad value, not a clock: it would pass every later mark, as it is no sample of the clock either
             lane.stamped = Math.max(lane.stamped, generatedAt);
         }
+        if (holds.isEmpty() || !plausible(track, generatedAt)) {
+            return;
+        }
+        for (ReplayHold hold : holds) {
+            if (hold.producerId == track.id && hold.waiting.contains(session)) {
+                hold.stamped.merge(session, generatedAt, Math::max);
+            }
+        }
+    }
+
+    /**
+     * Whether a stamp can be of the producer's clock, for what passes the mark of a replay hold: no further ahead of
+     * the producer's clock now ({@link #holdClock}) than {@link #holdCeiling} allows. A stamp hours ahead, which a
+     * publisher can send, would pass every hold made for as far ahead as it lies. Before the first alive the clock is
+     * not known: no hold has a mark then either, and nothing passes it.
+     */
+    private boolean plausible(Track track, long generatedAt) {
+        return track.lastAliveAt != 0 && generatedAt <= holdCeiling(track);
+    }
+
+    /**
+     * The furthest ahead of the producer's clock now a stamp counts for a replay hold: twice the maximum inactivity,
+     * the mark's own margin and as much again for the delay of the alives that clock is read by.
+     */
+    private long holdCeiling(Track track) {
+        return saturated(
+                holdClock(track, clock.stamp()), 2 * settings.maxInactivity().toMillis());
+    }
+
+    /**
+     * The producer's clock at a reading, for a replay hold, as the alives of the last minute show it: the second
+     * earliest of them. The earliest alone is the one delayed in transit, which shows the clock behind by its delay and
+     * would put the mark before the replay; one stamped ahead shows it ahead, and the largest offset alone ignores it,
+     * but not an alive delayed. The second earliest ignores both while the minute holds three alives. With two, the
+     * later of them is read, so an isolated alive stamped ahead keeps the mark ahead until the next alive revises it
+     * ({@link #holdMark}), and with one it is the only clock there is. An early mark is the dangerous one, a late
+     * one only keeps the completion a little longer; two alives delayed in one minute move the clock early, as the
+     * mark's margin does not cover them. The other clocks, {@link #windowNow} for the stateful recovery window and
+     * {@link Track#projection} for what a lane owes of a snapshot recovery, are the earliest and the latest, for what
+     * they are read by.
+     */
+    private long holdClock(Track track, Stamp at) {
+        long largest = Long.MIN_VALUE;
+        long second = Long.MIN_VALUE;
+        for (Measured measured : track.offsets) {
+            long offset = measured.offset().at(at);
+            if (offset > largest) {
+                second = largest;
+                largest = offset;
+            } else if (offset > second) {
+                second = offset;
+            }
+        }
+        long offset = track.offsets.isEmpty() ? offsetAt(track, at) : second == Long.MIN_VALUE ? largest : second;
+        // an alive stamped near the end of time shows a clock a long cannot say
+        return offset < 0 && at.wall() > Long.MAX_VALUE + offset ? Long.MAX_VALUE : at.wall() - offset;
+    }
+
+    /**
+     * The mark of a replay hold: the producer's clock at the hold's anchor, as the alives of the last minute show it
+     * now, plus the maximum inactivity. Never fixed: the clock it counts from is read again whenever it is looked at,
+     * so an alive that shows the first sample to have been ahead, or one delayed, moves it, in either direction. A
+     * session that has passed it has left the hold ({@link #releaseHolds}) and stays out, which is what keeps a mark
+     * revised upwards later from putting it back.
+     */
+    private long holdMark(Track track, Stamp anchor) {
+        return saturated(holdClock(track, anchor), settings.maxInactivity().toMillis());
     }
 
     /** An alive whose stamp is not ahead of the producer's now: its own stamp is its mark. */
@@ -2043,6 +2146,7 @@ final class RecoveryMachine {
             return;
         }
         track.disabled = true;
+        drainEventHolds(track);
         long cap = Long.MAX_VALUE;
         if (track.lastAliveAt == 0) {
             if (track.disabledClock == null) {
@@ -2093,6 +2197,12 @@ final class RecoveryMachine {
             // before the clock is read, which can fail: the gaps are the enable's whatever follows, and the next
             // alive asks for them
             track.disabled = false;
+            for (ReplayHold hold : holds) {
+                if (hold.producerId == track.id) {
+                    // what the sessions had queued is no longer all they will take: the mark ends the wait now
+                    hold.barriers.clear();
+                }
+            }
             for (SessionState session : sessions.values()) {
                 Lane lane = session.lanes.get(track.id);
                 if (lane != null && lane.disabledFrom != NOT_DISABLED) {
@@ -2307,6 +2417,23 @@ final class RecoveryMachine {
             outbox.reply(reply, null);
             return;
         }
+        long pending = pendingCompletions();
+        if (pending >= completionCapacity) {
+            // its completion could not be queued without bound, and one accepted is never dropped
+            counters.eventRefused.incrementAndGet();
+            long refusals = refusedForCompletions.count();
+            if (Throttle.due(refusals)) {
+                LOG.warn(
+                        "Event recovery of {} not accepted: {} completions are waiting to be told, {} refused so far",
+                        eventId,
+                        pending,
+                        refusals);
+            } else {
+                LOG.debug("Event recovery of {} not accepted: {} completions are waiting to be told", eventId, pending);
+            }
+            outbox.reply(reply, null);
+            return;
+        }
         if (awaitsChannel(track)) {
             // a session that receives it is being reset, or has lost its channel: its snapshot could
             // go to either channel, or to none
@@ -2325,6 +2452,17 @@ final class RecoveryMachine {
         outbox.request(new Outbox.Call.Event(producerId, track.producer.getName(), requestId, eventId, stateful));
     }
 
+    /**
+     * The event recoveries whose completion the client has not heard yet, counted from the data that holds them, so
+     * that no path out of one can leave a count behind: those in flight, those waiting for a channel, those
+     * completed and held for a session to pass its mark, and the completions the events thread has not delivered.
+     * See {@link #MAX_PENDING_COMPLETIONS}.
+     */
+    int pendingCompletions() {
+        long held = holds.stream().filter(hold -> hold.event != null).count();
+        return eventRecoveries.size() + deferred.size() + (int) held + events.undeliveredCompletions();
+    }
+
     // ---- the time
 
     /**
@@ -2335,6 +2473,7 @@ final class RecoveryMachine {
     void tick() {
         long mono = mono();
         cancelResetsWaitingForDisabledProducers(mono);
+        askAgain();
         for (SessionState session : sessions.values()) {
             // an offset that went stale, or a producer disabled, may have taken the last lane that was behind
             stopLaggingIfCaughtUp(session, mono);
@@ -3096,12 +3235,231 @@ final class RecoveryMachine {
         if (hasDownGaps(track)) {
             maybeRequest(track, mono);
         } else if (delivered) {
-            bringUp(track, StatusCause.RECOVERY_COMPLETED);
+            if (!holdForReplay(track, marked, null)) {
+                bringUp(track, StatusCause.RECOVERY_COMPLETED);
+            }
         } else {
             // it delivered nothing: up only for nothing missing, as when the last session closes, so not before the
             // producer's first recovery
             upIfNothingMissing(track);
         }
+    }
+
+    /**
+     * The client hears a completed request - the producer up, or an event recovery completed - after the callbacks
+     * of everything the request sent. A session that took the snapshot complete has returned from them: it told
+     * the machine of the snapshot complete after the message before it. One that takes none (see {@link
+     * SessionInfo#takesSnapshotComplete}) may still be running them: the request completed on another session's
+     * marker. What it may still hold of the request is what {@link Lane#owed} says of a snapshot recovery, and a mark
+     * like it ({@link #holdMark}) bounds the wait: the completion is held until each such session has taken a
+     * live message or a subscribed alive stamped past the mark, which queues behind what the request sent, or has
+     * left. No mark with no session that saw the snapshot complete: nothing says when the request's messages are
+     * all published, and the client hears its completion as it did. A session bound to the alives alone, which no
+     * replay can reach, is not waited for ({@link SessionInfo#receivesReplay}).
+     *
+     * <p>The mark is the producer's clock and a margin, no marker of the request: the low priority queue has none, and
+     * a heuristic of the producer's clock, no proof. The clock is the second earliest the alives of the last minute
+     * show ({@link #holdClock}), read again whenever the mark is looked at ({@link #holdMark}), so a first alive stamped
+     * hours ahead keeps the completion only until the alives that follow show it: it is revised from the third. What
+     * passes it is what each session takes after the hold was made ({@link ReplayHold#stamped}), not what it took
+     * before, which may have been queued ahead of the replay. With no sample of the clock yet the hold has no mark, and
+     * a stamp passes nothing: {@link #armHolds} anchors it at the first alive the SDK's own channel receives, which
+     * counts from when it came. The mark falls short when two alives of the last minute were delayed by more than the
+     * margin, or the only one, which the margin does not cover.
+     *
+     * @param event the event recovery that completed, null for a recovery whose producer comes up
+     * @return whether the completion waits: {@link #releaseHolds} tells it
+     */
+    private boolean holdForReplay(Track track, boolean marked, @Nullable EventRecovery event) {
+        if (!holdsForReplay || !marked) {
+            return false;
+        }
+        Set<Integer> waiting = new HashSet<>();
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && !session.info.takesSnapshotComplete() && session.info.receivesReplay()) {
+                waiting.add(session.info.id());
+            }
+        }
+        if (waiting.isEmpty()) {
+            return false;
+        }
+        var hold = new ReplayHold(track.id, waiting, track.lastAliveAt == 0 ? null : clock.stamp(), event);
+        holds.add(hold);
+        if (event != null && track.disabled) {
+            // the producer is disabled already, the sessions drop what would pass the mark: they say when they have
+            // run or discarded what they had queued, as at the disable
+            drainHold(hold, new HashMap<>());
+        }
+        return true;
+    }
+
+    /**
+     * Tells what waits for a session that took no snapshot complete: for each hold, the sessions that closed or
+     * passed the mark leave it, and with none left the completion is told. The producer's coming up is left to
+     * {@link #upIfNothingKeepsItDown}, as at any other time: with a recovery in flight, a gap or another cause that
+     * keeps it down, it comes up when that is over, and not before the hold of any other recovery of it ends. A
+     * session whose queue was reset stays: what it takes from the new queue passes the mark as it would have, and
+     * the reset has left a gap that a recovery covers. Once the feed is closing nothing is told.
+     */
+    private void releaseHolds() {
+        if (holds.isEmpty()) {
+            return;
+        }
+        for (ReplayHold hold : new ArrayList<>(holds)) {
+            if (closing) {
+                holds.remove(hold);
+                continue;
+            }
+            Track track = track(hold.producerId);
+            Stamp anchor = hold.anchor;
+            // read again each time: the clock the mark counts from is revised by every alive
+            long mark = anchor == null ? 0 : holdMark(track, anchor);
+            long ceiling = anchor == null ? 0 : holdCeiling(track);
+            hold.waiting.removeIf(id -> {
+                SessionState session = sessions.get(id);
+                Lane lane = session == null ? null : session.lanes.get(hold.producerId);
+                if (lane == null) {
+                    return true;
+                }
+                Long taken = hold.stamped.get(id);
+                if (anchor == null || taken == null) {
+                    return false;
+                }
+                if (taken > ceiling) {
+                    // it passed for a clock that the alives since show to have been ahead: no evidence of where the
+                    // session is, and what it takes next is
+                    hold.stamped.remove(id);
+                    return false;
+                }
+                return taken >= mark;
+            });
+            if (!hold.waiting.isEmpty()) {
+                continue;
+            }
+            holds.remove(hold);
+            if (hold.event != null) {
+                events.eventRecoveryCompleted(hold.producerId, hold.event.eventId, hold.event.requestId);
+            } else {
+                upIfNothingKeepsItDown(track(hold.producerId));
+            }
+        }
+    }
+
+    /**
+     * The producer's clock is known now: the holds that had no mark when they were made count it from this alive, which
+     * reached the SDK just now and is no older than the clock it shows. One a session took late is not used, as a
+     * message that sat in a queue shows the clock as it was when the replay may have been published already.
+     */
+    private void armHolds(Track track) {
+        if (track.lastAliveAt == 0) {
+            return;
+        }
+        for (ReplayHold hold : holds) {
+            if (hold.producerId == track.id && !hold.armed()) {
+                hold.anchor = clock.stamp();
+            }
+        }
+    }
+
+    /**
+     * The client disabled the producer: its sessions drop everything of it from now on, a live message or an alive that
+     * would pass a mark among it, with no word to the machine, so what an event recovery's completion waits for can no
+     * longer come. What the sessions had queued, the recovery's replay among it, may still run, or be discarded, when
+     * the session's thread takes it: each session a hold of an event recovery waits for is asked to say when it has
+     * got through everything queued so far ({@link Outbox#barrier}), and the hold ends with the last of them
+     * ({@link #drained}), or at a close. A producer's coming up waits as before: it is not told while disabled, and an
+     * enable opens the gap that a recovery covers.
+     */
+    private void drainEventHolds(Track track) {
+        if (closing) {
+            return;
+        }
+        // the holds that exist now share a question: it queues behind everything any of them waits for
+        Map<Integer, Question> shared = new HashMap<>();
+        for (ReplayHold hold : new ArrayList<>(holds)) {
+            if (hold.event != null && hold.producerId == track.id) {
+                drainHold(hold, shared);
+            }
+        }
+    }
+
+    /**
+     * Asks each session the hold waits for, and has not asked yet, to say when it has got through what it queued: for
+     * the epoch of the disable the machine has heard of. A session whose queue could not take the question is asked
+     * again at the next tick ({@link #askAgain}), while the producer stays disabled. {@code shared} holds the
+     * questions already asked of a session in this round, which a hold made before them can share.
+     */
+    private void drainHold(ReplayHold hold, Map<Integer, Question> shared) {
+        long epoch = requireNonNull(tracks.get(hold.producerId)).stateEpoch;
+        for (int session : List.copyOf(hold.waiting)) {
+            if (hold.barriers.containsKey(session)) {
+                continue;
+            }
+            Question question = shared.get(session);
+            if (question == null) {
+                long token = ++lastBarrier;
+                if (!outbox.barrier(session, hold.producerId, token)) {
+                    continue;
+                }
+                question = new Question(token, epoch);
+                shared.put(session, question);
+            }
+            hold.barriers.put(session, question);
+        }
+    }
+
+    /**
+     * The questions a queue could not take go out again, for the holds of an event recovery whose producer is
+     * disabled. A question refused for good, as the queue is closed, ends with the session's close.
+     */
+    private void askAgain() {
+        if (holds.isEmpty() || closing) {
+            return;
+        }
+        Map<Integer, Question> shared = new HashMap<>();
+        for (ReplayHold hold : List.copyOf(holds)) {
+            Track track = tracks.get(hold.producerId);
+            if (hold.event != null && track != null && track.disabled) {
+                drainHold(hold, shared);
+            }
+        }
+    }
+
+    /**
+     * The session has got through everything it had queued when it was asked ({@link Outbox#barrier}): each delivery
+     * before the barrier has returned from its callback or been discarded. A hold that waits for it and asked for this
+     * barrier, or an earlier one, needs no more of it: the queue runs its barriers in the order they were put in, so
+     * an earlier one is behind nothing this one is not, and one of the same producer that this one replaced is never
+     * answered. The hold that asked this very barrier may be gone, ended by the mark, while an older hold's question
+     * was replaced by it, so the answer is not matched to the producer of a hold that holds its token. An answer is
+     * none for a hold when the producer is no longer disabled in the epoch the question was asked in, whether the
+     * machine has heard of the enable or not: the client's enable is published before it is posted, and replay
+     * queued behind the barrier may be taken now. An answer to a barrier asked for before the producer was enabled
+     * again, or of a hold gone, is none too: the enable took the question back ({@link #producerEnabled}), as the
+     * sessions take what comes from then on, and the mark ends the wait.
+     */
+    void drained(int session, long token) {
+        if (token > lastBarrier) {
+            // no question of the machine's
+            return;
+        }
+        boolean ended = false;
+        for (ReplayHold hold : holds) {
+            Question asked = hold.barriers.get(session);
+            if (asked != null && asked.token() <= token && producers.disabledStillIn(hold.producerId, asked.epoch())) {
+                hold.barriers.remove(session);
+                ended |= hold.waiting.remove(session);
+            }
+        }
+        if (ended) {
+            releaseHolds();
+        }
+    }
+
+    /** Whether the producer's coming up waits for a session that took no snapshot complete: see {@link #holdForReplay}. */
+    private boolean upIsHeld(Track track) {
+        return holds.stream().anyMatch(hold -> hold.event == null && hold.producerId == track.id);
     }
 
     /**
@@ -3342,7 +3700,9 @@ final class RecoveryMachine {
             outbox.reply(reply, recovery.requestId);
         }
         LOG.info("Event recovery {} of {} completed", recovery.requestId, recovery.eventId);
-        events.eventRecoveryCompleted(recovery.producerId, recovery.eventId, recovery.requestId);
+        if (!holdForReplay(track(recovery.producerId), true, recovery)) {
+            events.eventRecoveryCompleted(recovery.producerId, recovery.eventId, recovery.requestId);
+        }
     }
 
     /** The event recovery's status says it ended, now, in {@code state}. */
@@ -4453,10 +4813,13 @@ final class RecoveryMachine {
 
     /**
      * Up for {@code cause}; the first time since the feed opened, whatever brought it up, it is up
-     * for its first recovery, which the client hears of once per producer, as in 0.0.x.
+     * for its first recovery, which the client hears of once per producer, as in 0.0.x. Every way up ends here, so
+     * the one place that keeps it down while a completed recovery's replay may still run on a session that took no
+     * snapshot complete ({@link #upIsHeld}): the hold's end ({@link #releaseHolds}) brings it up again, and the tick
+     * does for a processing delay, which still ends by then.
      */
     private void markUp(Track track, StatusCause given) {
-        if (!enabledAsHeard(track) || !track.down) {
+        if (!enabledAsHeard(track) || !track.down || upIsHeld(track)) {
             return;
         }
         StatusCause cause = track.reportedUp ? given : StatusCause.FIRST_RECOVERY_COMPLETED;
@@ -5248,6 +5611,9 @@ final class RecoveryMachine {
         }
     }
 
+    /** A barrier asked of a session ({@link Outbox#barrier}): its token, and the enable epoch of the disable it was asked in. */
+    private record Question(long token, long epoch) {}
+
     /** A recovery or an event recovery that ended without completing: its id, and its place in the order sent. */
     private record Ended(long requestId, long seq) {}
 
@@ -5263,6 +5629,46 @@ final class RecoveryMachine {
      * asked from.
      */
     private record Owed(long from, Starts asked, long until) {}
+
+    /**
+     * A completed request whose completion is not told yet: the sessions that take no snapshot complete and may still
+     * run what it sent, and the mark ({@link #owedUntil}) each passes with the stamp of what it takes. For an event
+     * recovery its completion waits; for a recovery the producer's coming up.
+     */
+    private static final class ReplayHold {
+        final long producerId;
+        final Set<Integer> waiting;
+        /**
+         * The question each session was asked while the producer was disabled, by session, until it answers: its
+         * token, and the disable's enable epoch.
+         */
+        final Map<Integer, Question> barriers = new HashMap<>();
+        /**
+         * The highest stamp of a live message or subscribed alive each session took after the hold was made, no
+         * further ahead of the producer's clock than {@link #plausible} allows: what passes the mark.
+         */
+        final Map<Integer, Long> stamped = new HashMap<>();
+        /**
+         * When the hold was made, the reading its mark counts the producer's clock at ({@link #holdMark}); the first
+         * alive's receipt when the hold was made before any, which the clock is not known without; null until then.
+         */
+        @Nullable
+        Stamp anchor;
+
+        @Nullable
+        final EventRecovery event;
+
+        ReplayHold(long producerId, Set<Integer> waiting, @Nullable Stamp anchor, @Nullable EventRecovery event) {
+            this.producerId = producerId;
+            this.waiting = waiting;
+            this.anchor = anchor;
+            this.event = event;
+        }
+
+        boolean armed() {
+            return anchor != null;
+        }
+    }
 
     /**
      * What recoveries asked from ({@link Active#after}), each on its own, ascending: a recovery that asks for their

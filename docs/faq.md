@@ -186,8 +186,9 @@ ten minutes or when an alive arrives after a gap. An event recovery is asked for
 ### `initiateEventOddsMessagesRecovery` returns null.
 
 The request was not accepted: the feed is not open yet (no queue exists for its messages), the
-connection is down, 128 of that producer's event recoveries are in flight, a session's channel did
-not come back in time, or the feed is closed or a replay feed.
+connection is down, 128 of that producer's event recoveries are in flight, 1024 completions of event
+recoveries are waiting to be heard (a global listener that is stuck or slow has not taken them), a
+session's channel did not come back in time, or the feed is closed or a replay feed.
 
 ### `setProducerRecoveryFromTimestamp` throws `IllegalArgumentException`.
 

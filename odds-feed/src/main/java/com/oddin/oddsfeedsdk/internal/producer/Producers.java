@@ -325,6 +325,20 @@ public final class Producers implements ProducerManager {
     }
 
     /**
+     * Whether the producer is disabled with {@code epoch} its enable epoch still: the state and the epoch from one
+     * reading, so an enable between the disable and now is told even before anyone has heard of it. False for a
+     * producer the list does not have.
+     */
+    public boolean disabledStillIn(long id, long epoch) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        if (state == null) {
+            return false;
+        }
+        ProducerState now = state.get();
+        return now.enableEpoch() == epoch && !now.enabled();
+    }
+
+    /**
      * Whether the producer is enabled with {@code epoch} its enable epoch still: the state and the epoch from one
      * reading, so a disable and an enable between two separate readings of them cannot pass for no change. False for
      * a producer the list does not have.

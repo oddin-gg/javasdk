@@ -66,6 +66,7 @@ import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -476,6 +477,57 @@ class SessionDispatcherTest {
 
         assertThat(facts.facts)
                 .containsExactly("recoveryDiscarded 2 " + ODDS_CHANGE_REQUEST, "recoveryDiscarded 2 4242");
+    }
+
+    /**
+     * The recovery machine asks a session for a barrier when the client disables a producer, to hear when what the
+     * session had queued has run or been discarded: a replay behind a callback that is still running is not run when
+     * the barrier is put in, and the barrier does not run before the callback returned and the replay was discarded.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aBarrierRunsAfterTheCallbackThatWasRunningAndTheReplayQueuedBehindItWasDiscardedAsTheProducerIsDisabled()
+            throws Exception {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        var inCallback = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var reached = new CountDownLatch(1);
+        listener.onOdds = message -> {
+            inCallback.countDown();
+            try {
+                release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        String replay = Fixtures.read(ODDS_CHANGE).replace(String.valueOf(ODDS_CHANGE_REQUEST), "4242");
+        dispatcher.start();
+        try {
+            String running = Fixtures.read(ODDS_CHANGE);
+            Queues.offer(
+                    transport.queue(),
+                    delivery(running.getBytes(StandardCharsets.UTF_8), FakeFeed.routingKey(running)));
+            assertThat(inCallback.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            Queues.offer(
+                    transport.queue(), delivery(replay.getBytes(StandardCharsets.UTF_8), FakeFeed.routingKey(replay)));
+            world.producers.setProducerState(2, false);
+            assertThat(transport.queue().barrier(2, () -> {
+                        facts.facts.add("barrier");
+                        reached.countDown();
+                    }))
+                    .isTrue();
+            assertThat(facts.facts).as("the callback has not returned").isEmpty();
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(reached.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        assertThat(facts.facts)
+                .as("the callback returned, the replay was discarded, then the barrier")
+                .hasSize(3)
+                .endsWith("recoveryDiscarded 2 4242", "barrier");
+        assertThat(listener.messages).as("the replay did not reach the client").hasSize(1);
+        dispatcher.close();
     }
 
     @Test

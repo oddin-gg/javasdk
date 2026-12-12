@@ -29,6 +29,15 @@ public interface RecoveryEvents {
     default void eventRecoveryCompleted(long producerId, URN eventId, long requestId) {}
 
     /**
+     * How many completions of event recoveries this has been told and not delivered to the client yet. The machine
+     * refuses a new event recovery when these and its own pending ones reach the bound, so a client whose callbacks
+     * stall cannot make the completions queue without end.
+     */
+    default int undeliveredCompletions() {
+        return 0;
+    }
+
+    /**
      * The safety net replaced a session's channel: what the session had not processed is dropped,
      * and the recoveries of the producers it receives are asked for again, since part of what the
      * ones asked for before the reset sent may have gone with the old queue.

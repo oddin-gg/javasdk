@@ -53,14 +53,20 @@ import org.slf4j.LoggerFactory;
  * <p>Two queues. The control queue carries what the client's view of the feed is made of: the
  * connection's state, producer status and its cause, fatal errors, event recovery completions, the
  * safety net's resets, the sessions lagging and the feed's health. It holds {@value #CONTROL_CAPACITY}; an event with
- * no room is counted and logged, never waited for. Of those, each producer's status, each
+ * no room is counted and logged, never waited for, but for an event recovery's completion. Of those, each producer's status, each
  * producer's cause, each session's lagging, each part's health, the connection's state and each kind
  * of fatal error have one slot, which the newest fills: such an event replaces one still queued rather than queueing behind it, and is
  * delivered where it was reported, after what was reported before it. So none of them is ever
  * dropped, a client that falls behind hears the state as it is now rather than one long gone, in the
  * order it changed - the last word of a producer is never the one that found no room, nor heard
  * before a connection loss reported ahead of it - and a flood of them takes one queued entry each. A
- * connection loss replaced that way is still told, by {@code onConnectionDown}. The telemetry
+ * connection loss replaced that way is still told, by {@code onConnectionDown}. An event recovery's
+ * completion, which no later one replaces and which a client may wait for to release what it has
+ * buffered, is queued whatever the control queue holds, in its place in the order, and counts
+ * against none of its {@value #CONTROL_CAPACITY}. The completions queued are bounded all the same: the
+ * recovery actor admits an event recovery only while the completions it is waiting for, those queued here
+ * included ({@link #undeliveredCompletions}), are fewer than its bound, so a client whose callbacks stall is
+ * refused new requests instead of having completions dropped or queued without end. The telemetry
  * queue carries the API calls, the failed callbacks and the raw API data; it holds {@value
  * #TELEMETRY_CAPACITY} and drops the oldest when full, counting them. The raw API data it holds,
  * and the response being delivered until both its callbacks are done, are bounded by bytes too, at
@@ -107,6 +113,8 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
     private final Queue<Entry> control = new ConcurrentLinkedQueue<>();
     /** How many control events are queued, not counting the slots' markers. */
     private final AtomicInteger controlSize = new AtomicInteger();
+    /** How many event recoveries' completions are queued: they are in the queue, and in no capacity. */
+    private final AtomicInteger completions = new AtomicInteger();
     /**
      * What each slot holds that is not delivered yet; a slot with something in it has one marker
      * queued, where its newest report stands.
@@ -225,8 +233,13 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
     }
 
     @Override
+    public int undeliveredCompletions() {
+        return completions.get();
+    }
+
+    @Override
     public void eventRecoveryCompleted(long producerId, URN eventId, long requestId) {
-        control(event("onEventRecoveryCompleted", () -> listener.onEventRecoveryCompleted(eventId, requestId)));
+        completion(event("onEventRecoveryCompleted", () -> listener.onEventRecoveryCompleted(eventId, requestId)));
     }
 
     @Override
@@ -354,7 +367,7 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
      * telemetry; for the watchdog.
      */
     public int queued() {
-        return controlSize.get() + slots.size() + telemetry.size();
+        return controlSize.get() + completions.get() + slots.size() + telemetry.size();
     }
 
     /** Events delivered; for the watchdog: a queue that does not move while this does not either is wedged. */
@@ -434,6 +447,7 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
 
     private void clearQueues() {
         control.clear();
+        completions.set(0);
         slots.clear();
         telemetry.clear();
         telemetryBytes.set(0);
@@ -544,6 +558,20 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
         LockSupport.unpark(thread);
     }
 
+    /**
+     * Queues an event recovery's completion, in its place in the order: never dropped for want of room,
+     * and counted in no capacity, so a full queue is no reason to lose the one event a client may
+     * wait for for ever.
+     */
+    private void completion(Event event) {
+        if (closed) {
+            return;
+        }
+        completions.incrementAndGet();
+        control.add(new Completion(event));
+        LockSupport.unpark(thread);
+    }
+
     /** Queues a telemetry event, making room by dropping the oldest. */
     private void telemetry(Event event) {
         if (closed) {
@@ -602,6 +630,10 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
                 }
                 case Event event -> {
                     controlSize.decrementAndGet();
+                    deliver(event);
+                }
+                case Completion(var event) -> {
+                    completions.decrementAndGet();
                     deliver(event);
                 }
             }
@@ -695,6 +727,9 @@ public final class EventsDispatcher implements ApiEvents, ConnectionEvents, Reco
 
     /** A slot's place in the control queue, for the report of this generation. */
     private record Marker(Object slot, long generation) implements Entry {}
+
+    /** An event recovery's completion: queued past the capacity, see {@link #completion}. */
+    private record Completion(Event event) implements Entry {}
 
     /** What a slot holds, and the generation of its newest report, whose marker is queued. */
     private record Held(Pending pending, long generation) {}

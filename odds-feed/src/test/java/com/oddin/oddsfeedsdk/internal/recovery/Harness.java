@@ -49,6 +49,11 @@ final class Harness {
     /** The request ids the machine told the outbox it no longer tracks, in order. */
     final List<Long> cancelled = new ArrayList<>();
 
+    /** The questions the machine asked the sessions' queues, in order: each answers with {@link #drain}. */
+    final List<Barrier> barriers = new ArrayList<>();
+    /** Whether the sessions' queues have no room for a question: see {@link Outbox#barrier}. */
+    boolean refuseBarriers;
+
     final List<Integer> resets = new ArrayList<>();
     final List<Long> resetNumbers = new ArrayList<>();
     /** The callers' futures the machine handed to the outbox, completed or failed, in that order. */
@@ -59,6 +64,13 @@ final class Harness {
     final List<ProducerStatusChange> publicStatuses = new ArrayList<>();
 
     final List<String> events = new ArrayList<>();
+    /**
+     * The event recoveries' completions told so far, and how many of them the test counts as delivered to the
+     * client: what is left is what the events dispatcher still queues.
+     */
+    int completionsTold;
+
+    int completionsDelivered;
     /** The reasons of the safety net's failed requests, in order: which check cancelled a reset. */
     final List<String> failureReasons = new ArrayList<>();
     /** How long the net waits before it resets again, millis, as each of those cancels left it. */
@@ -118,6 +130,15 @@ final class Harness {
             }
 
             @Override
+            public boolean barrier(int session, long producerId, long token) {
+                if (refuseBarriers) {
+                    return false;
+                }
+                barriers.add(new Barrier(session, producerId, token));
+                return true;
+            }
+
+            @Override
             public void reply(CompletableFuture<@Nullable Long> reply, @Nullable Long requestId) {
                 replied.add(reply);
                 reply.complete(requestId);
@@ -142,7 +163,13 @@ final class Harness {
 
             @Override
             public void eventRecoveryCompleted(long producerId, URN eventId, long requestId) {
+                completionsTold++;
                 events.add("event recovery " + requestId + " of " + eventId + " completed");
+            }
+
+            @Override
+            public int undeliveredCompletions() {
+                return completionsTold - completionsDelivered;
             }
 
             @Override
@@ -164,6 +191,9 @@ final class Harness {
         };
         this.machine = new RecoveryMachine(
                 producers, settings, outbox, recorded, feedClock, counters, recoveryStatuses, new Random(42));
+        // the tests of what a low priority session's discard asks for do not wait for it to pass a completed
+        // request's mark; the tests of that wait ask for it
+        this.machine.holdsForReplay = false;
         // as the actor hands the changes over, but at once: the client's call is the fact
         producers.listen((id, enabled) -> heard(id, enabled, this::changed));
     }
@@ -206,6 +236,12 @@ final class Harness {
             changed(change);
         }
         held.clear();
+    }
+
+    /** From now on the machine tells a completed request once the sessions with no snapshot complete passed its mark. */
+    Harness holding() {
+        machine.holdsForReplay = true;
+        return this;
     }
 
     /** The design's numbers, with 0.0.x's defaults for what the configuration sets. */
@@ -493,6 +529,14 @@ final class Harness {
         var reply = new CompletableFuture<@Nullable Long>();
         machine.recoverEvent(producer, MATCH, false, reply);
         return reply;
+    }
+
+    /** A question to a session's queue: see {@link Outbox#barrier}. */
+    record Barrier(int session, long producer, long token) {}
+
+    /** The session's thread has got through what it queued when it was asked the question at {@code index}. */
+    void drain(int index) {
+        machine.drained(barriers.get(index).session(), barriers.get(index).token());
     }
 
     /** A clock the test moves. */

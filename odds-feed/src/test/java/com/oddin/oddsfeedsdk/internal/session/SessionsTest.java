@@ -198,6 +198,29 @@ class SessionsTest {
     }
 
     @Test
+    void onlyASessionBoundToMessagesBesidesTheAlivesReceivesAReplay() {
+        var plan = Sessions.plan(
+                List.of(
+                        spec(1, SPECIFIED_MATCHES_ONLY),
+                        spec(2, SYSTEM_ALIVE_ONLY),
+                        spec(3, PREMATCH_ONLY),
+                        spec(4, LIVE_ONLY)),
+                PRODUCERS,
+                4);
+
+        assertThat(plan.sessions().get(0).info())
+                .as("an empty specified matches session")
+                .isEqualTo(new SessionInfo(1, SPECIFIED_MATCHES_ONLY, false, false));
+        assertThat(plan.sessions().get(1).info().receivesReplay())
+                .as("the alives alone")
+                .isFalse();
+        assertThat(plan.sessions().get(2).info().receivesReplay()).isTrue();
+        assertThat(plan.sessions().get(3).info().receivesReplay()).isTrue();
+        var withEvents = Sessions.plan(List.of(spec(1, SPECIFIED_MATCHES_ONLY, MATCH)), PRODUCERS, null);
+        assertThat(withEvents.sessions().getFirst().info().receivesReplay()).isTrue();
+    }
+
+    @Test
     void anotherInterestIgnoresTheEventsItWasGiven() {
         var plan = Sessions.plan(List.of(spec(1, LIVE_ONLY, MATCH)), PRODUCERS, null);
 

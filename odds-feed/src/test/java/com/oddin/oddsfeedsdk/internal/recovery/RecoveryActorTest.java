@@ -863,6 +863,7 @@ class RecoveryActorTest {
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aLowPrioritySessionsDiscardOfACompletedEventRecoveryAsksForNothing() throws Exception {
         RecoveryActor actor = actor(settings());
+        actor.holdsForReplay(false);
         SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
         SessionFacts low =
                 actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
@@ -933,6 +934,95 @@ class RecoveryActorTest {
     }
 
     /**
+     * An event recovery completed on the high priority marker waits for a low priority session that still has deliveries
+     * queued, and the client disables the producer: the completion is told when the session's thread gets through what
+     * it had queued - here the test's thread, which takes the deliveries as a dispatcher does and polls again when each
+     * is handled - and not before. The question goes through the actor to the session's queue, and the answer back.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aDisableEndsAnEventCompletionHeldForALowPrioritySessionWhenItsThreadGetsThroughWhatItHadQueued()
+            throws Exception {
+        RecoveryActor actor = actor(settings());
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        var lowTransport = new Transport();
+        actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), lowTransport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        high.snapshotComplete(PRE, first.requestId());
+        long eventId = requireNonNull(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(api.next().requestId()).isEqualTo(eventId);
+        high.snapshotComplete(PRE, eventId);
+        awaitHandled(actor);
+        assertThat(events)
+                .as("held for the low priority session, which has the replay queued")
+                .isEmpty();
+
+        producers.setProducerState(PRE, false);
+        awaitHandled(actor);
+        assertThat(events).as("the disable alone tells nothing").isEmpty();
+
+        var queue = lowTransport.queue();
+        for (int delivery = 0; delivery < 3; delivery++) {
+            assertThat(queue.poll(Duration.ZERO)).as("delivery " + delivery).isNotNull();
+            awaitHandled(actor);
+            assertThat(events).as("still running delivery " + delivery).isEmpty();
+        }
+
+        assertThat(queue.poll(Duration.ZERO))
+                .as("nothing left, the barrier runs")
+                .isNull();
+        assertThat(events.poll(WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo("event recovery " + eventId + " completed");
+    }
+
+    /**
+     * The client disables and enables the producer again and again while the low priority session's callback does not
+     * return: each disable asks the session's queue again, and the questions of the earlier ones are of no use. The
+     * queue holds one for the producer, so the last disable's is in it, and the completion is told when the thread
+     * gets through what it had queued, however often the producer was toggled.
+     */
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void manyTogglesBehindACallbackThatDoesNotReturnLeaveOneQuestionAndTheCompletionIsToldAtTheEnd() throws Exception {
+        RecoveryActor actor = actor(settings());
+        SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
+        var lowTransport = new Transport();
+        actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), lowTransport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        Request first = api.next();
+        high.snapshotComplete(PRE, first.requestId());
+        long eventId = requireNonNull(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertThat(api.next().requestId()).isEqualTo(eventId);
+        high.snapshotComplete(PRE, eventId);
+        awaitHandled(actor);
+        var queue = lowTransport.queue();
+        assertThat(queue.poll(Duration.ZERO))
+                .as("the callback of the first delivery is running")
+                .isNotNull();
+
+        for (int toggle = 0; toggle < 3 * SessionQueue.BARRIER_ROOM; toggle++) {
+            producers.setProducerState(PRE, false);
+            producers.setProducerState(PRE, true);
+        }
+        producers.setProducerState(PRE, false);
+        awaitHandled(actor);
+        assertThat(events).as("the callback has not returned").isEmpty();
+
+        assertThat(queue.poll(Duration.ZERO)).isNotNull();
+        assertThat(queue.poll(Duration.ZERO)).isNotNull();
+        assertThat(queue.poll(Duration.ZERO))
+                .as("nothing left, the last disable's barrier runs")
+                .isNull();
+        assertThat(events.poll(WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo("event recovery " + eventId + " completed");
+    }
+
+    /**
      * A low priority session, which takes no snapshot completes, is still behind the payload of the producer's first
      * recovery when eight more have completed after it, and the machine has forgotten the first. Its dispatcher
      * discards that payload: the actor asked for it as a recovery of the producer, not of an event, so the producer
@@ -942,6 +1032,7 @@ class RecoveryActorTest {
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aLowPrioritySessionsDiscardOfAForgottenRecoveryOfTheProducerAsksForItAgain() throws Exception {
         RecoveryActor actor = actor(withInactivity(Harness.settings().maxInactivity(), Duration.ofHours(1)));
+        actor.holdsForReplay(false);
         SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
         SessionFacts low =
                 actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), new Transport());
@@ -1971,6 +2062,27 @@ class RecoveryActorTest {
                 .as("snapshot completes dropped as strays")
                 .isZero();
         assertThat(api.requests).as("no recovery asked for again").isEmpty();
+    }
+
+    @Test
+    void anEventRecoveryIsRefusedWhileTheEventsSinkHasTheBoundOfCompletionsUndelivered() throws Exception {
+        var actor = actor(settings());
+        actor.openSession(new SessionInfo(1, MessageInterest.ALL, true), transport);
+        actor.start();
+        actor.up();
+        long now = System.currentTimeMillis();
+        actor.alive(PRE, now, Stamp.of(now), true);
+        api.next();
+
+        undelivered.set(RecoveryMachine.MAX_PENDING_COMPLETIONS);
+        assertThat(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("refused: the sink's completions count, through the actor's guard")
+                .isNull();
+
+        undelivered.set(RecoveryMachine.MAX_PENDING_COMPLETIONS - 1);
+        assertThat(actor.recoverEvent(PRE, MATCH, false).get(WAIT_SECONDS, TimeUnit.SECONDS))
+                .as("room for one")
+                .isNotNull();
     }
 
     @Test
@@ -3372,6 +3484,7 @@ class RecoveryActorTest {
     void aDiscardLeftQueuedWhenTheTimeToFinishRunsOutTakesThePointBackToWhereItsRecoveryBegan()
             throws InterruptedException {
         RecoveryActor actor = actor(settings());
+        actor.holdsForReplay(false);
         SessionFacts high = actor.openSession(new SessionInfo(1, MessageInterest.HI_PRIORITY_ONLY, true), transport);
         SessionFacts low = actor.openSession(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false), transport);
         actor.start();
@@ -5184,8 +5297,16 @@ class RecoveryActorTest {
         return actor;
     }
 
+    /** What the events sink says it has not delivered of the event recoveries' completions. */
+    private final AtomicInteger undelivered = new AtomicInteger();
+
     private RecoveryEvents events() {
         return new RecoveryEvents() {
+            @Override
+            public int undeliveredCompletions() {
+                return undelivered.get();
+            }
+
             @Override
             public void producerCause(ProducerStatusChange change) {
                 statuses.add(change);

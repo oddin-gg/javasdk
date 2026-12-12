@@ -1,0 +1,174 @@
+package com.oddin.oddsfeedsdk.internal.recovery;
+
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+/**
+ * The event recoveries whose completion the client has not heard are bounded: from the request until the callback has
+ * been taken from the events queue. A request past the bound is refused as one past the in-flight limit is, so that no
+ * accepted completion is dropped and a client whose callbacks stall cannot make the SDK queue them without end. The
+ * tests lower the bound to two, and count a completion as delivered when they say so, as the events thread does.
+ */
+@Timeout(60)
+class CompletionCapacityTest {
+
+    private final Harness feed = new Harness().holding();
+
+    /** Producer 1 up, a high priority session and a low priority one beside it, and room for {@code capacity}. */
+    private void upWithRoomFor(int capacity) {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+        feed.machine.completionCapacity = capacity;
+    }
+
+    /** An event recovery completed on the high priority session's marker: its completion is held for session 2. */
+    private void heldEventRecovery() {
+        var reply = feed.recoverEvent(PRE);
+        feed.complete(feed.calls.getLast(), 1);
+        assertThat(reply)
+                .as("accepted")
+                .isCompletedWithValue(feed.calls.getLast().requestId());
+    }
+
+    private @Nullable Long refused(CompletableFuture<@Nullable Long> reply) {
+        assertThat(reply).isDone();
+        return reply.join();
+    }
+
+    @Test
+    void anEventRecoveryIsRefusedWhenTheCompletionsWaitingFillTheBound() {
+        upWithRoomFor(2);
+        heldEventRecovery();
+        heldEventRecovery();
+        var requests = feed.calls.size();
+        var refusedBefore = feed.counters.eventRefused.get();
+
+        var third = feed.recoverEvent(PRE);
+
+        assertThat(refused(third))
+                .as("refused, as one past the in-flight limit is")
+                .isNull();
+        assertThat(feed.calls).as("no request went out").hasSize(requests);
+        assertThat(feed.counters.eventRefused.get()).isEqualTo(refusedBefore + 1);
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
+    }
+
+    @Test
+    void theHeldCompletionsAreToldAllTheSameWhenTheMarkIsPassed() {
+        upWithRoomFor(2);
+        heldEventRecovery();
+        heldEventRecovery();
+        assertThat(refused(feed.recoverEvent(PRE))).isNull();
+
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+
+        assertThat(feed.events).as("the two accepted, none dropped").hasSize(2);
+    }
+
+    @Test
+    void aRequestIsAdmittedAgainOnceACompletionIsDelivered() {
+        upWithRoomFor(2);
+        heldEventRecovery();
+        heldEventRecovery();
+        feed.live(2, PRE, Duration.ofSeconds(-30));
+        assertThat(feed.events).hasSize(2);
+        assertThat(feed.machine.pendingCompletions()).as("told, not delivered").isEqualTo(2);
+        assertThat(refused(feed.recoverEvent(PRE)))
+                .as("the events thread has not taken them")
+                .isNull();
+
+        feed.completionsDelivered = 1;
+        var admitted = feed.recoverEvent(PRE);
+
+        assertThat(admitted).as("one is delivered, so there is room for one").isNotDone();
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
+
+        feed.completionsDelivered = 2;
+        assertThat(feed.machine.pendingCompletions()).as("the new request only").isEqualTo(1);
+    }
+
+    @Test
+    void anEventRecoveryWaitingForASessionsChannelCountsAndTheBoundRefusesAtIt() {
+        upWithRoomFor(2);
+        // the session's channel is lost: a snapshot asked for now could go to the old channel, or to none
+        feed.machine.channelLost(2, 1);
+        var first = feed.recoverEvent(PRE);
+        var second = feed.recoverEvent(PRE);
+        var requests = feed.calls.size();
+        assertThat(first).as("deferred, not answered").isNotDone();
+        assertThat(second).isNotDone();
+        assertThat(feed.machine.pendingCompletions()).as("both deferred").isEqualTo(2);
+
+        var third = feed.recoverEvent(PRE);
+
+        assertThat(refused(third))
+                .as("refused at the bound while the others wait")
+                .isNull();
+        assertThat(feed.calls).as("no request went out for it").hasSize(requests);
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
+    }
+
+    @Test
+    void theRoomOfAnEventRecoveryTheApiRefusedIsFree() {
+        upWithRoomFor(1);
+        var reply = feed.recoverEvent(PRE);
+        assertThat(feed.machine.pendingCompletions()).as("in flight").isEqualTo(1);
+        assertThat(refused(feed.recoverEvent(PRE))).as("no room").isNull();
+
+        feed.refuse(feed.calls.getLast());
+
+        assertThat(refused(reply)).as("the API refused it").isNull();
+        assertThat(feed.machine.pendingCompletions()).isZero();
+        assertThat(feed.recoverEvent(PRE)).as("room again").isNotDone();
+    }
+
+    @Test
+    void theRoomOfAnEventRecoveryThatTimedOutIsFree() {
+        upWithRoomFor(1);
+        var _ = feed.recoverEvent(PRE);
+        var call = feed.calls.getLast();
+        feed.accept(call);
+        assertThat(refused(feed.recoverEvent(PRE))).as("no room").isNull();
+
+        feed.advance(Harness.settings().snapshotCompleteTimeout().plusSeconds(1));
+
+        assertThat(requireNonNull(feed.recoveryStatuses.get(call.requestId())).state())
+                .as("its snapshot complete never came")
+                .isEqualTo(EventRecoveryStatus.State.TIMED_OUT);
+        assertThat(feed.machine.pendingCompletions()).isZero();
+        assertThat(feed.recoverEvent(PRE)).as("room again").isNotDone();
+    }
+
+    @Test
+    void theRoomOfACompletionHeldWhenTheFeedIsClosingIsFree() {
+        upWithRoomFor(2);
+        heldEventRecovery();
+        var inFlight = feed.recoverEvent(PRE);
+        assertThat(inFlight).isNotDone();
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
+
+        feed.machine.closing();
+        assertThat(feed.machine.pendingCompletions())
+                .as("the completion held is not told, nor waited for")
+                .isEqualTo(1);
+
+        feed.machine.close();
+        assertThat(feed.machine.pendingCompletions())
+                .as("the one in flight has failed")
+                .isZero();
+        assertThat(refused(inFlight)).isNull();
+    }
+}
