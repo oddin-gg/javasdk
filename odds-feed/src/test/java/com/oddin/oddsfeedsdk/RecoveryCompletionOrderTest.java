@@ -78,6 +78,8 @@ class RecoveryCompletionOrderTest {
     private final BlockingQueue<String> heard = new LinkedBlockingQueue<>();
     /** Counted down when the global listener has heard a completion. */
     private final CountDownLatch completionHeard = new CountDownLatch(1);
+    /** Counted down when a session's callback has been entered for a message of a recovery. */
+    private final CountDownLatch replayEntered = new CountDownLatch(1);
 
     @BeforeAll
     static void startTheBroker() {
@@ -168,8 +170,14 @@ class RecoveryCompletionOrderTest {
                 feed.open();
 
                 long request = askForProducerOne(api);
+                // the second alive of the minute, which the clock of a hold needs: it queues ahead of the replay, and
+                // the session has taken it, and told the machine, when its callback of the replay message is entered
+                broker().publish(FeedMessages.alive(1, true));
                 broker().publish("lo" + routingKeyOf(replayOf(request, 1)).substring(2), replayOf(request, 1));
                 broker().publish(FeedMessages.snapshotComplete(1, request));
+                assertThat(replayEntered.await(WAIT.toSeconds(), TimeUnit.SECONDS))
+                        .as("the replay message reached a callback")
+                        .isTrue();
                 // the alive below is stamped past the mark of the completed recovery, which is made when the actor
                 // completes it: an alive of the SDK's own channel that the actor handled before would move the
                 // clock the mark counts from past it
@@ -254,14 +262,15 @@ class RecoveryCompletionOrderTest {
     /**
      * An alive of producer 1 stamped past the mark of the request that completed (the producer's clock and the maximum
      * inactivity, twenty seconds, and no more than twice that ahead of the clock, which a hold counts): it queues behind
-     * the replay on every session, and the session that took no snapshot complete passes the mark with it. A genuine
-     * alive follows it: the clock of a hold is the second earliest of the alives of the last minute, and with only the
-     * first alive and one stamped ahead it would be the later of the two until the next alive, as it is in a feed.
+     * the replay on every session, and the session that took no snapshot complete passes the mark with it. It is the
+     * third alive of the minute: the clock of a hold is the second earliest of them, and with only two it would be the
+     * later, the one stamped ahead, as it is until the next alive in a feed. No genuine alive follows it: a session
+     * that took one while the machine's last alive was this one would find it thirty seconds late, and the producer
+     * would be down for its processing delay with no alive after to end it.
      */
     private static void pastTheMark() {
         var alive = FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis() + 30_000);
         broker().publishAsIs(alive);
-        broker().publish(FeedMessages.alive(1, true));
     }
 
     /**
@@ -358,6 +367,7 @@ class RecoveryCompletionOrderTest {
             if (request == null) {
                 return;
             }
+            replayEntered.countDown();
             try {
                 completionHeard.await(HOLD.toMillis(), TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
