@@ -480,18 +480,16 @@ class SessionDispatcherTest {
     }
 
     /**
-     * The recovery machine asks a session for a barrier when the client disables a producer, to hear when what the
-     * session had queued has run or been discarded: a replay behind a callback that is still running is not run when
-     * the barrier is put in, and the barrier does not run before the callback returned and the replay was discarded.
+     * A recovery's completion waits for each session's copy of the snapshot complete, so the copy must be told only
+     * when the session's own thread takes it from its queue: after the callback of the message before it has returned,
+     * and not when the broker's thread queues it.
      */
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-    void aBarrierRunsAfterTheCallbackThatWasRunningAndTheReplayQueuedBehindItWasDiscardedAsTheProducerIsDisabled()
-            throws Exception {
+    void aSnapshotCompleteIsToldOnlyAfterTheCallbackOfTheMessageQueuedBeforeItHasReturned() throws Exception {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         var inCallback = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        var reached = new CountDownLatch(1);
         listener.onOdds = message -> {
             inCallback.countDown();
             try {
@@ -500,33 +498,29 @@ class SessionDispatcherTest {
                 Thread.currentThread().interrupt();
             }
         };
-        String replay = Fixtures.read(ODDS_CHANGE).replace(String.valueOf(ODDS_CHANGE_REQUEST), "4242");
         dispatcher.start();
         try {
-            String running = Fixtures.read(ODDS_CHANGE);
-            Queues.offer(
-                    transport.queue(),
-                    delivery(running.getBytes(StandardCharsets.UTF_8), FakeFeed.routingKey(running)));
-            assertThat(inCallback.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            String replay = Fixtures.read(ODDS_CHANGE);
             Queues.offer(
                     transport.queue(), delivery(replay.getBytes(StandardCharsets.UTF_8), FakeFeed.routingKey(replay)));
-            world.producers.setProducerState(2, false);
-            assertThat(transport.queue().barrier(2, () -> {
-                        facts.facts.add("barrier");
-                        reached.countDown();
-                    }))
-                    .isTrue();
-            assertThat(facts.facts).as("the callback has not returned").isEmpty();
+            assertThat(inCallback.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+            String marker = FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST);
+            Queues.offer(
+                    transport.queue(), delivery(marker.getBytes(StandardCharsets.UTF_8), FakeFeed.routingKey(marker)));
+            assertThat(facts.facts).as("the marker is queued, not taken").isEmpty();
         } finally {
             release.countDown();
         }
 
-        assertThat(reached.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+        while (facts.facts.size() < 2 && System.nanoTime() < until) {
+            Thread.onSpinWait();
+        }
         assertThat(facts.facts)
-                .as("the callback returned, the replay was discarded, then the barrier")
-                .hasSize(3)
-                .endsWith("recoveryDiscarded 2 4242", "barrier");
-        assertThat(listener.messages).as("the replay did not reach the client").hasSize(1);
+                .as("the message's own fact, which is posted when its callback has returned, then the marker")
+                .hasSize(2)
+                .last()
+                .isEqualTo("snapshotComplete 2 " + ODDS_CHANGE_REQUEST);
         dispatcher.close();
     }
 

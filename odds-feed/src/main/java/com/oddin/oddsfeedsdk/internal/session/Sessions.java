@@ -41,7 +41,7 @@ public final class Sessions {
         validate(interests);
         var planned = sessions.stream()
                 .map(session -> {
-                    var completions = takesSnapshotComplete(session, interests);
+                    var completions = takesSnapshotComplete(session);
                     return new Planned(
                             session,
                             RoutingKeys.forSession(session.interest(), session.events(), nodeId, completions),
@@ -77,14 +77,14 @@ public final class Sessions {
     }
 
     /**
-     * Whether a session takes snapshot completions: as {@link RoutingKeys#takesSnapshotComplete}
-     * says, but for a specified-matches session without events, which 0.0.x bound to nothing but
-     * the alives, since it bound the completions once per key of the session's own.
+     * Whether a session takes snapshot completions: every one does, so that a recovery's completion reaches the
+     * client only after each session has run what it took of the replay, as its own copy of the snapshot complete
+     * queues behind that. But for a specified-matches session without events, which 0.0.x bound to nothing but the
+     * alives, since it bound the completions once per key of the session's own: no replay reaches it.
      */
-    static boolean takesSnapshotComplete(SessionSpec session, List<MessageInterest> all) {
-        return RoutingKeys.takesSnapshotComplete(session.interest(), all)
-                && !(session.interest() == MessageInterest.SPECIFIED_MATCHES_ONLY
-                        && session.events().isEmpty());
+    static boolean takesSnapshotComplete(SessionSpec session) {
+        return !(session.interest() == MessageInterest.SPECIFIED_MATCHES_ONLY
+                && session.events().isEmpty());
     }
 
     /** The producers no interest can receive messages from, in id order. */
@@ -123,8 +123,7 @@ public final class Sessions {
 
         /** The session as the recovery actor knows it; not asked for on a replay feed, which runs no recovery. */
         public SessionInfo info() {
-            return new SessionInfo(
-                    spec.id(), spec.interest(), takesSnapshotComplete, RoutingKeys.carriesMessages(routingKeys));
+            return new SessionInfo(spec.id(), spec.interest(), takesSnapshotComplete);
         }
     }
 }

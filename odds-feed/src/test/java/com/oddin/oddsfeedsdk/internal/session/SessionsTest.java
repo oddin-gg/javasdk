@@ -157,13 +157,16 @@ class SessionsTest {
     }
 
     @Test
-    void theLowPrioritySessionNextToAHighPriorityOneTakesNoCompletions() {
+    void theLowPrioritySessionNextToAHighPriorityOneTakesItsOwnCopyOfTheCompletions() {
         var plan = Sessions.plan(List.of(spec(1, LOW_PRIORITY_ONLY), spec(2, HI_PRIORITY_ONLY)), PRODUCERS, null);
 
+        // as the high priority one's: the queue's copy sits right behind the replay the queue took, which is what a
+        // recovery's completion waits for
         var low = plan.sessions().get(0);
-        assertThat(low.takesSnapshotComplete()).isFalse();
-        assertThat(low.routingKeys()).containsExactlyInAnyOrder("lo.*.*.*.*.*.*.#", "-.-.-.alive.#");
-        assertThat(low.info()).isEqualTo(new SessionInfo(1, LOW_PRIORITY_ONLY, false));
+        assertThat(low.takesSnapshotComplete()).isTrue();
+        assertThat(low.routingKeys())
+                .containsExactlyInAnyOrder("lo.*.*.*.*.*.*.#", "-.-.-.snapshot_complete.-.-.-.-", "-.-.-.alive.#");
+        assertThat(low.info()).isEqualTo(new SessionInfo(1, LOW_PRIORITY_ONLY, true));
         var high = plan.sessions().get(1);
         assertThat(high.takesSnapshotComplete()).isTrue();
         assertThat(high.routingKeys())
@@ -198,29 +201,6 @@ class SessionsTest {
     }
 
     @Test
-    void onlyASessionBoundToMessagesBesidesTheAlivesReceivesAReplay() {
-        var plan = Sessions.plan(
-                List.of(
-                        spec(1, SPECIFIED_MATCHES_ONLY),
-                        spec(2, SYSTEM_ALIVE_ONLY),
-                        spec(3, PREMATCH_ONLY),
-                        spec(4, LIVE_ONLY)),
-                PRODUCERS,
-                4);
-
-        assertThat(plan.sessions().get(0).info())
-                .as("an empty specified matches session")
-                .isEqualTo(new SessionInfo(1, SPECIFIED_MATCHES_ONLY, false, false));
-        assertThat(plan.sessions().get(1).info().receivesReplay())
-                .as("the alives alone")
-                .isFalse();
-        assertThat(plan.sessions().get(2).info().receivesReplay()).isTrue();
-        assertThat(plan.sessions().get(3).info().receivesReplay()).isTrue();
-        var withEvents = Sessions.plan(List.of(spec(1, SPECIFIED_MATCHES_ONLY, MATCH)), PRODUCERS, null);
-        assertThat(withEvents.sessions().getFirst().info().receivesReplay()).isTrue();
-    }
-
-    @Test
     void anotherInterestIgnoresTheEventsItWasGiven() {
         var plan = Sessions.plan(List.of(spec(1, LIVE_ONLY, MATCH)), PRODUCERS, null);
 
@@ -228,7 +208,11 @@ class SessionsTest {
                 .containsExactlyInAnyOrder("*.*.live.*.*.*.*.#", "-.-.-.snapshot_complete.-.-.-.-", "-.-.-.alive.#");
     }
 
-    /** Against a transcription of 0.0.x's {@code generateKeys}, for every combination the validation lets through. */
+    /**
+     * Against a transcription of 0.0.x's {@code generateKeys}, for every combination the validation lets through. The
+     * one deviation is the low priority session beside a high priority one, which 0.0.x bound with no snapshot
+     * completes, and the 1.0 feed binds with them: a recovery's completion waits for the copy each queue holds.
+     */
     @Test
     void everyAllowedCombinationIsBoundAs0xBoundIt() {
         var values = MessageInterest.values();
@@ -252,7 +236,7 @@ class SessionsTest {
                         assertThat(session.spec()).isSameAs(planned.get(i));
                         assertThat(session.routingKeys())
                                 .as("%s of %s, node %s", planned.get(i).interest(), interests(planned), nodeId)
-                                .containsExactlyInAnyOrderElementsOf(legacyKeys(planned, planned.get(i), nodeId))
+                                .containsExactlyInAnyOrderElementsOf(legacyKeys(planned.get(i), nodeId))
                                 .doesNotHaveDuplicates();
                         assertThat(session.takesSnapshotComplete())
                                 .as("%s of %s takes completions", planned.get(i).interest(), interests(planned))
@@ -344,12 +328,7 @@ class SessionsTest {
     }
 
     /** 0.0.x's {@code OddsFeed.generateKeys}, line by line, for one of the feed's sessions. */
-    private static List<String> legacyKeys(List<SessionSpec> all, SessionSpec it, @Nullable Integer nodeId) {
-        var bothLowAndHigh = all.stream()
-                        .filter(session ->
-                                session.interest() == LOW_PRIORITY_ONLY || session.interest() == HI_PRIORITY_ONLY)
-                        .count()
-                == 2;
+    private static List<String> legacyKeys(SessionSpec it, @Nullable Integer nodeId) {
         var snapshotRoutingKey = String.format("-.-.-.snapshot_complete.-.-.-.%s", nodeId == null ? "-" : nodeId);
         var sessionRoutingKeys = new LinkedHashSet<String>();
         var basicRoutingKeys = it.interest() == SPECIFIED_MATCHES_ONLY
@@ -365,12 +344,8 @@ class SessionsTest {
             } else {
                 basicRoutingKey = key + ".#";
             }
-            if (bothLowAndHigh && it.interest() == LOW_PRIORITY_ONLY) {
-                sessionRoutingKeys.add(basicRoutingKey);
-            } else {
-                sessionRoutingKeys.add(snapshotRoutingKey);
-                sessionRoutingKeys.add(basicRoutingKey);
-            }
+            sessionRoutingKeys.add(snapshotRoutingKey);
+            sessionRoutingKeys.add(basicRoutingKey);
         }
         if (it.interest() != SYSTEM_ALIVE_ONLY) {
             sessionRoutingKeys.add(SYSTEM_ALIVE_ONLY.getRoutingKeys().getFirst());

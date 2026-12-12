@@ -39,13 +39,12 @@ public interface Producer {
      * which a session has processed the producer's messages. It never runs ahead of what the
      * sessions' callbacks have finished, so messages queued but not processed are not lost across
      * a restart; it can lag a little behind them. A recovery's messages count as queued until the
-     * session has processed one sent after they were all published: for a session that does not take
-     * the recovery's snapshot complete, as the low-priority one next to a high-priority one, the
-     * point stays at where the recovery began until then, even when the session has processed live
-     * messages stamped later. So right after the feed's first recovery, a full snapshot, it stays
-     * null - a full recovery - until such a session has processed a message or alive the producer sent
-     * the maximum inactivity after that recovery completed, longer without a snapshot complete or while
-     * the session lags. A session closed while the feed runs no longer
+     * session has processed the recovery's snapshot complete, which every session that receives the recovery
+     * takes, queued behind the messages it took. For a session that has not, as one opened after the recovery
+     * was asked for, the point stays at where the recovery began until it has processed a message or alive the
+     * producer sent the maximum inactivity after that recovery completed, even when it has processed live
+     * messages stamped later. So right after the feed's first recovery, a full snapshot, it stays null - a full
+     * recovery - until every session has processed the snapshot complete, longer while a session lags. A session closed while the feed runs no longer
      * counts. Once the feed begins to close, the point only goes back, whatever order its sessions
      * close in, and it keeps its last value after, so a client reads it at shutdown. 0.0.x reported
      * the last alive while the producer was up, which can be ahead of what was processed.

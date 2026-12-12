@@ -8,6 +8,7 @@ import com.oddin.oddsfeed.fakes.FakeRestServer;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeed.fakes.TestTls;
+import com.oddin.oddsfeedsdk.api.entities.EventRecoveryStatus;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent;
 import com.oddin.oddsfeedsdk.internal.events.EventsDispatcher;
 import com.oddin.oddsfeedsdk.internal.recovery.ProducerStatusChange;
@@ -30,7 +31,6 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -48,12 +48,13 @@ import org.junit.jupiter.api.Timeout.ThreadMode;
  * actor of a snapshot complete only after the callback of every message before it has returned. The
  * global listener's callbacks run on the events thread, which the recovery actor feeds. So within
  * one session the completion follows the replay, by construction, and the first two tests below
- * prove it. Across sessions the machine has to make it so: a low priority session beside a high
- * priority one takes no snapshot complete, so the request completes on the high priority session's,
- * while the replay of the low priority one may still be queued or running. The recovery machine
- * holds the completion until that session has taken a message queued behind the replay (see {@code
- * ReplayHoldTest}), and the third test states it. And the control queue of the events thread is
- * bounded: an event recovery's completion is queued past its bound, and the fourth test states that.
+ * prove it. Across sessions the machine has to make it so: every session that receives the replay,
+ * the low priority one beside a high priority one included, takes its own copy of the snapshot
+ * complete, queued behind the replay of its own queue, and the recovery completes only when every
+ * session has taken its copy. The third and fourth tests state it, with the low priority session's
+ * replay queued behind a callback that has not returned. And the control queue of the events
+ * thread is bounded: an event recovery's completion is queued past its bound, and the last test
+ * states that.
  *
  * <p>Each test makes the replay message's callback wait for the completion to be heard, up to
  * {@link #HOLD}, and notes the two in the order they happen. Where the order holds the wait runs out
@@ -143,19 +144,17 @@ class RecoveryCompletionOrderTest {
         }
     }
 
-    // ---- across sessions it does not
+    // ---- across sessions it does too: each session's own copy of the snapshot complete
 
     /**
-     * The low priority session beside a high priority one takes no snapshot complete (see {@code
-     * RoutingKeys.takesSnapshotComplete}), and the replay of a prematch producer's events is sent on
-     * its low priority keys. The recovery completes on the high priority session's snapshot complete,
-     * and the producer is told up, while the low priority session's callback still holds a message of
-     * it. A client that buffers live messages until the producer is up flushes them ahead of that
-     * message.
+     * The replay of a prematch producer's events is sent on the low priority keys, and the high priority session's
+     * snapshot complete is taken at once. The low priority session is running the first message of it, with a second
+     * queued behind it, and its own copy of the snapshot complete behind that. The producer is not up before the
+     * session has returned from both.
      */
     @Test
     @Timeout(value = 90, threadMode = ThreadMode.SEPARATE_THREAD)
-    void theProducerIsNotUpBeforeTheReplayMessagesOfASessionThatTakesNoSnapshotComplete() throws Exception {
+    void theProducerIsNotUpBeforeTheReplayMessagesOfTheLowPrioritySessionBesideAHighPriorityOne() throws Exception {
         try (var api = FakeRestServer.start()) {
             var feed = feedAgainst(api);
             try {
@@ -170,22 +169,61 @@ class RecoveryCompletionOrderTest {
                 feed.open();
 
                 long request = askForProducerOne(api);
-                // the second alive of the minute, which the clock of a hold needs: it queues ahead of the replay, and
-                // the session has taken it, and told the machine, when its callback of the replay message is entered
-                broker().publish(FeedMessages.alive(1, true));
-                broker().publish("lo" + routingKeyOf(replayOf(request, 1)).substring(2), replayOf(request, 1));
+                var replay = replayOf(request, 1);
+                broker().publish("lo" + routingKeyOf(replay).substring(2), replay);
+                broker().publish("lo" + routingKeyOf(replay).substring(2), replay);
                 broker().publish(FeedMessages.snapshotComplete(1, request));
                 assertThat(replayEntered.await(WAIT.toSeconds(), TimeUnit.SECONDS))
                         .as("the replay message reached a callback")
                         .isTrue();
-                // the alive below is stamped past the mark of the completed recovery, which is made when the actor
-                // completes it: an alive of the SDK's own channel that the actor handled before would move the
-                // clock the mark counts from past it
-                awaitRecoveryCompleted(feed);
-                pastTheMark();
 
                 assertThat(next()).isEqualTo("low message " + request);
+                assertThat(next()).isEqualTo("low message " + request);
                 assertThat(next()).isEqualTo("producer up");
+            } finally {
+                completionHeard.countDown();
+                feed.close();
+            }
+        }
+    }
+
+    /** The same for an event recovery: its completion, and its status, wait for the low priority session's copy. */
+    @Test
+    @Timeout(value = 90, threadMode = ThreadMode.SEPARATE_THREAD)
+    void theEventRecoveryIsNotCompletedBeforeTheReplayMessagesOfTheLowPrioritySessionBesideAHighPriorityOne()
+            throws Exception {
+        try (var api = FakeRestServer.start()) {
+            var feed = feedAgainst(api);
+            try {
+                feed.getSessionBuilder()
+                        .setListener(new Replay("low"))
+                        .setMessageInterest(MessageInterest.LOW_PRIORITY_ONLY)
+                        .build();
+                feed.getSessionBuilder()
+                        .setListener(new Replay("high"))
+                        .setMessageInterest(MessageInterest.HI_PRIORITY_ONLY)
+                        .build();
+                feed.open();
+
+                var request = requireNonNull(feed.getRecoveryManager().initiateEventOddsMessagesRecovery(2, MATCH));
+                var replay = replayOf(request, 2);
+                broker().publish("lo" + routingKeyOf(replay).substring(2), replay);
+                broker().publish("lo" + routingKeyOf(replay).substring(2), replay);
+                broker().publish(FeedMessages.snapshotComplete(2, request));
+                assertThat(replayEntered.await(WAIT.toSeconds(), TimeUnit.SECONDS))
+                        .as("the replay message reached a callback")
+                        .isTrue();
+
+                assertThat(requireNonNull(feed.getRecoveryManager().getEventRecoveryStatus(request))
+                                .state())
+                        .as("not completed while the low priority session is running what it took")
+                        .isEqualTo(EventRecoveryStatus.State.PENDING);
+                assertThat(next()).isEqualTo("low message " + request);
+                assertThat(next()).isEqualTo("low message " + request);
+                assertThat(next()).isEqualTo("event recovery completed " + request);
+                assertThat(requireNonNull(feed.getRecoveryManager().getEventRecoveryStatus(request))
+                                .state())
+                        .isEqualTo(EventRecoveryStatus.State.COMPLETED);
             } finally {
                 completionHeard.countDown();
                 feed.close();
@@ -258,34 +296,6 @@ class RecoveryCompletionOrderTest {
     }
 
     // ---- support
-
-    /**
-     * An alive of producer 1 stamped past the mark of the request that completed (the producer's clock and the maximum
-     * inactivity, twenty seconds, and no more than twice that ahead of the clock, which a hold counts): it queues behind
-     * the replay on every session, and the session that took no snapshot complete passes the mark with it. It is the
-     * third alive of the minute: the clock of a hold is the second earliest of them, and with only two it would be the
-     * later, the one stamped ahead, as it is until the next alive in a feed. No genuine alive follows it: a session
-     * that took one while the machine's last alive was this one would find it thirty seconds late, and the producer
-     * would be down for its processing delay with no alive after to end it.
-     */
-    private static void pastTheMark() {
-        var alive = FeedMessages.stampedAt(FeedMessages.alive(1, true), System.currentTimeMillis() + 30_000);
-        broker().publishAsIs(alive);
-    }
-
-    /**
-     * Waits for the recovery actor to have completed a recovery, as the feed's health counts it. The actor completes it
-     * and holds its completion in one step, and handles what comes after in a later one.
-     */
-    private static void awaitRecoveryCompleted(OddsFeed feed) {
-        long until = System.nanoTime() + WAIT.toNanos();
-        while (feed.getHealth().recovery().completed() < 1) {
-            assertThat(System.nanoTime())
-                    .as("a recovery completed within " + WAIT)
-                    .isLessThan(until);
-            LockSupport.parkNanos(1_000_000);
-        }
-    }
 
     /** An alive of producer 1, and the request its recovery goes out with. */
     private static long askForProducerOne(FakeRestServer api) throws InterruptedException {
