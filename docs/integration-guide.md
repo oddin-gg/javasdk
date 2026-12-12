@@ -296,7 +296,9 @@ What is ordered against what, for a client that buffers live messages until the 
   queue, an event recovery counts against a limit of 1024 across all producers (those in flight,
   those waiting for a session to pass its mark, those queued for the listener). A request made when the
   limit is reached is refused with a null request id, as one past the per-producer limit is; every
-  request that was accepted is heard.
+  completion of an accepted request is heard. A request that times out or fails, after the caller has its id,
+  produces no callback: read its end with `getEventRecoveryStatus`, and do not wait for a callback to flush
+  what a client buffers.
 - Nothing is ordered between sessions, or between the messages of one session and callbacks of the
   global listener beyond that: a live message another session takes meanwhile may be heard before or
   after the up.
