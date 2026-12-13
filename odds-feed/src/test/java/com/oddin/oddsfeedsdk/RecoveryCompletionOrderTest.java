@@ -234,11 +234,10 @@ class RecoveryCompletionOrderTest {
     // ---- and the events thread's queue is bounded
 
     /**
-     * A client whose global callbacks lag - here, wedged - while the control queue fills: the
-     * completion of an event recovery, which no later one replaces, finds no room and is dropped,
-     * counted and logged. A client that waits for it to flush its buffer waits for ever. (The
-     * producer's status, which has a slot of its own that the newest report fills, is never dropped:
-     * see {@code EventsDispatcherTest}.)
+     * A client whose global callbacks lag - here, wedged - while the control queue fills: the completion of an event
+     * recovery, which no later one replaces, is queued all the same, past the queue's bound and in order, and never
+     * dropped, so a client that waits for it to flush its buffer hears it. (The producer's status, which has a slot of
+     * its own that the newest report fills, is never dropped either: see {@code EventsDispatcherTest}.)
      */
     @Test
     @Timeout(value = 90, threadMode = ThreadMode.SEPARATE_THREAD)
