@@ -1701,7 +1701,11 @@ final class RecoveryMachine {
         Active active = track.active;
         if (active != null && active.requestId == requestId) {
             if (active.awaited.contains(id)) {
-                active.seen.add(id);
+                if (active.seen.add(id)) {
+                    // a session's first snapshot complete is a sign of life for the sessions still awaited, as an event
+                    // recovery's is; a second one is not
+                    active.heardAt = mono();
+                }
                 PendingReset pending = session == null ? null : session.pending;
                 if (session != null && pending != null && pending.asked.containsKey(producerId)) {
                     // the session has what the recovery sent: a reset now would drop it
