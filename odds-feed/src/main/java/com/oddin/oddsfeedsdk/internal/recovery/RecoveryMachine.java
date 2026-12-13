@@ -4243,7 +4243,11 @@ final class RecoveryMachine {
         } else if (!delayed
                 && track.down
                 && track.cause == StatusCause.PROCESSING_DELAY
+                && track.active == null
                 && !(opened || hasDownGaps(track) || anyLateStart(track))) {
+            // a recovery in flight brings it up, when every session it awaits has taken its snapshot complete: the
+            // delay clearing before then, and the gaps the recovery covers gone with a marker, says nothing of the
+            // replay a session may still be working through
             markUp(track, StatusCause.DELAY_STABILIZED);
         }
         if (track.told && track.toldDelayed != track.delayed && enabledAsHeard(track)) {
