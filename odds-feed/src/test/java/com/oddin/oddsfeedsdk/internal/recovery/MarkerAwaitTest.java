@@ -132,6 +132,47 @@ class MarkerAwaitTest {
         assertThat(feed.producers.isProducerDown(PRE)).isFalse();
     }
 
+    /**
+     * The first marker of a session is a sign of life for the recovery, as an event recovery's is: a marker taken
+     * just before the deadline leaves the session whose copy is still on its way as long as the silence has always been
+     * allowed from there.
+     */
+    @Test
+    void theFirstMarkerOfASessionPutsOffTheDeadlineForTheOthers() {
+        sessions();
+        feed.alive(PRE);
+        var recovery = feed.lastSnapshot(PRE);
+        var almost = Harness.settings().snapshotCompleteTimeout().minusSeconds(10);
+        feed.runWithAlives(almost);
+        feed.complete(recovery, HIGH);
+        feed.runWithAlives(almost);
+
+        assertThat(feed.snapshots(PRE))
+                .as("not asked for again: the deadline began at the marker")
+                .hasSize(1);
+
+        feed.machine.snapshotComplete(LOW, PRE, recovery.requestId());
+
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+        assertThat(feed.snapshots(PRE)).hasSize(1);
+    }
+
+    /** A session's second marker is no sign of life for the sessions still awaited. */
+    @Test
+    void aSecondMarkerOfTheSameSessionDoesNotPutOffTheDeadline() {
+        sessions();
+        feed.alive(PRE);
+        var recovery = feed.lastSnapshot(PRE);
+        var almost = Harness.settings().snapshotCompleteTimeout().minusSeconds(10);
+        feed.runWithAlives(almost);
+        feed.complete(recovery, HIGH);
+        feed.runWithAlives(almost);
+        feed.machine.snapshotComplete(HIGH, PRE, recovery.requestId());
+        feed.runWithAlives(Duration.ofSeconds(30));
+
+        assertThat(feed.snapshots(PRE)).as("timed out and asked for again").hasSize(2);
+    }
+
     @Test
     void aCopyThatNeverComesTimesTheEventRecoveryOutAndNothingIsTold() {
         producerUp();
