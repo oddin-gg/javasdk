@@ -4342,6 +4342,59 @@ class SafetyNetTest {
                 .containsExactly(feed.settings.firstResetBackoff().toMillis());
     }
 
+    // ---- a delay that clears while a recovery still awaits a marker
+
+    /**
+     * A producer down for the processing delay does not come up because the delay stabilizes while a recovery of it
+     * is in flight: it comes up through the recovery's completion, once every session awaited has taken its marker.
+     * The net asks for a recovery while the producer is up; the high priority session replays it slowly, which delays
+     * what is queued behind the replay and excuses the delay, so it leaves no late start and no gap of its own. That
+     * session's marker comes before the API's answer, which cancels the net's reset and ends its gaps; the delay then
+     * clears, and the low priority session has still to take its own marker.
+     */
+    @Test
+    void aDelayThatClearsDoesNotBringTheProducerUpWhileTheNetsRecoveryAwaitsAMarker() {
+        Harness feed = new Harness();
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(2, MessageInterest.LOW_PRIORITY_ONLY);
+        feed.start();
+        feed.bothUp(1, 2);
+        int before = feed.calls.size();
+        long replayOf = feed.snapshots(PRE).getFirst().requestId();
+        staleByReplay(feed, 1, replayOf, () -> feed.calls.size() > before);
+        Outbox.Call.Snapshot pre = feed.lastSnapshot(PRE);
+        assertThat(feed.calls).as("the net asked for the recoveries").hasSizeGreaterThan(before);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+
+        feed.machine.snapshotComplete(1, PRE, pre.requestId());
+        feed.accept(pre);
+        assertThat(feed.resets)
+                .as("a reset now would drop what the recovery sent")
+                .isEmpty();
+        assertThat(feed.machine.gapFrom(1, PRE)).as("the reset's gap is closed").isEqualTo(-1);
+
+        // the late session is on time again, with nothing it was late from kept: the replay excused its wait
+        stale(feed, 1, FRESH, Duration.ofSeconds(30), () -> false);
+        assertThat(feed.machine.delayed(PRE)).isFalse();
+        assertThat(feed.machine.lateFrom(1, PRE)).as("no late start kept").isNull();
+
+        assertThat(feed.producers.isProducerDown(PRE))
+                .as("the low priority session has not taken its marker")
+                .isTrue();
+        assertThat(feed.statuses(PRE))
+                .extracting(ProducerStatusChange::cause)
+                .as("no up told for the delay")
+                .doesNotContain(StatusCause.DELAY_STABILIZED);
+
+        feed.machine.snapshotComplete(2, PRE, pre.requestId());
+
+        ProducerStatusChange up = requireNonNull(feed.lastStatus(PRE));
+        assertThat(up.down()).isFalse();
+        assertThat(up.cause())
+                .as("up through the completion of the recovery")
+                .isEqualTo(StatusCause.RECOVERY_COMPLETED);
+    }
+
     // ---- the tick puts down a producer enabled after a reset whose request is held back
 
     @Test
@@ -4521,6 +4574,41 @@ class SafetyNetTest {
             }
         }
         return 0;
+    }
+
+    /**
+     * As {@link #stale}, but the session spends every second on a message of the replay of {@code replayOf}, and the
+     * live messages it takes from the 131st second on were generated when the replay began, and queued behind it: stale
+     * for the net, and not genuinely late, as the replay excuses their wait.
+     */
+    private long staleByReplay(Harness feed, int session, long replayOf, BooleanSupplier until) {
+        for (long second = 1; second <= 300; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                aliveBoth(feed);
+            }
+            long now = feed.now();
+            Stamp taken = Stamp.of(now);
+            long generated = now - Duration.ofHours(1).toMillis();
+            feed.machine.processed(
+                    session,
+                    PRE,
+                    generated,
+                    generated,
+                    taken,
+                    RecoveryMachine.NEWEST_QUEUE,
+                    replayOf,
+                    taken.mono() + 1_000);
+            if (second > 130) {
+                // generated while the replay began, and queued behind it
+                feed.machine.processed(session, PRE, now - 130_000, Stamp.of(now), 0);
+            }
+            feed.machine.tick();
+            if (until.getAsBoolean()) {
+                return second;
+            }
+        }
+        return -1;
     }
 
     /** One session of every producer, both up, with no delay gap: see {@link #NO_DELAY_GAP}. */
