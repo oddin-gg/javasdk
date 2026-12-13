@@ -296,8 +296,12 @@ What is ordered against what, for a client that buffers live messages until the 
   the callback has run. Use the callback, not the status, as the sign that it ran.
 - The producer's coming up is not told while the client has it disabled. The sessions drop what a disabled
   producer sends, and tell the SDK so with the first message of a recovery they drop and with each copy of the
-  `snapshot_complete`, after the callback they were running returned, so an event recovery whose replay a
-  session drops completes when the session has got through what it queued.
+  `snapshot_complete`, after the callback they were running returned. An event recovery waits for each session
+  to get through what it queued, and a session that dropped part of the replay has not delivered it: the recovery
+  completes (`COMPLETED`, and `onEventRecoveryCompleted` is called) only when at least one session that dropped
+  nothing has taken its copy. When every session it waited for dropped part of the replay, it ends as `FAILED`
+  once the last of them has taken its copy, and `onEventRecoveryCompleted` is not called: read its end with
+  `getEventRecoveryStatus`, and do not wait for the callback.
 - `onEventRecoveryCompleted` is never dropped for a full events queue: it is queued whatever the queue
   holds, after the events reported before it. The producer's status is never dropped either, but a
   newer status replaces one still queued.
