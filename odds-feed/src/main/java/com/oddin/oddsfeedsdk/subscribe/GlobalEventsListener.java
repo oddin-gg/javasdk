@@ -46,8 +46,9 @@ public interface GlobalEventsListener {
      * event's live messages until then releases them behind the recovery's own. Never dropped for a full queue of
      * events, whatever the callbacks before it do: it is queued in its place in the order, and the number of event
      * recoveries whose completion is not heard yet is bounded, a request past the bound being refused. An
-     * event recovery that fails or is given up, or that no session saw complete within the maximum recovery time,
-     * is not reported here. Its status, {@code RecoveryManager.getEventRecoveryStatus}, says so.
+     * event recovery that fails or is given up, that no session saw complete within the maximum recovery time, or
+     * of which nothing is heard from a session it waits for within the snapshot complete timeout (five minutes), is
+     * not reported here. Its status, {@code RecoveryManager.getEventRecoveryStatus}, says so.
      */
     void onEventRecoveryCompleted(URN eventId, long requestId);
 
