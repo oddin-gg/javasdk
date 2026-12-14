@@ -417,6 +417,10 @@ public final class SessionDispatcher implements AutoCloseable {
             discarded(message, producerId, told, delivery.epoch());
             return;
         }
+        if (namesAnotherEvent(message, route)) {
+            unparsable(route, body, delivery);
+            return;
+        }
         var receipt = new Stamp(delivery.receivedAt().toEpochMilli(), delivery.receivedMono());
         long mark = replay
                 ? message.getTimestamp()
@@ -466,6 +470,40 @@ public final class SessionDispatcher implements AutoCloseable {
                         pipeline.clock().monoMillis());
             }
         }
+    }
+
+    /**
+     * Whether the message names an event other than its routing key does. The callback is built for the event of the
+     * route and the caches are written for the one of the message, so a message whose two disagree would reach the
+     * client under one event and write another's caches: it is unparsable, reported as any other, and handled no
+     * further, so the recovery actor hears nothing of it either. An id that is no URN names no event, so it
+     * disagrees with a route that names one. A route with no event, or a message with no event id (a snapshot
+     * complete, an alive), is not compared. The ids are compared as URNs, as the caches key them: {@code 007} is
+     * {@code 7}, and the prefix and the type are compared as they are written.
+     */
+    private boolean namesAnotherEvent(BasicMessage message, RoutingKeyInfo route) {
+        URN routed = route.getEventId();
+        String carried = eventId(message);
+        if (routed == null || carried == null) {
+            return false;
+        }
+        URN named;
+        try {
+            named = URN.parse(carried);
+        } catch (RuntimeException notAnId) {
+            sdkFailed(
+                    "decode",
+                    new IllegalArgumentException(
+                            "the message's event id is no URN, and the routing key names " + routed, notAnId));
+            return true;
+        }
+        if (routed.equals(named)) {
+            return false;
+        }
+        sdkFailed(
+                "decode",
+                new IllegalArgumentException("the routing key names " + routed + " and the message names " + named));
+        return true;
     }
 
     /**
@@ -670,6 +708,20 @@ public final class SessionDispatcher implements AutoCloseable {
                 sent == null ? 0 : sent.toEpochMilli(),
                 delivery.receivedAt().toEpochMilli(),
                 pipeline.clock().wallMillis());
+    }
+
+    /** The event id a message carries, or null for one that carries none: an alive or a snapshot complete. */
+    private static @Nullable String eventId(BasicMessage message) {
+        return switch (message) {
+            case OFOddsChange odds -> odds.getEventId();
+            case OFBetStop stop -> stop.getEventId();
+            case OFBetSettlement settlement -> settlement.getEventId();
+            case OFRollbackBetSettlement rollback -> rollback.getEventId();
+            case OFBetCancel cancel -> cancel.getEventId();
+            case OFRollbackBetCancel rollback -> rollback.getEventId();
+            case OFFixtureChange change -> change.getEventId();
+            default -> null;
+        };
     }
 
     private static @Nullable Long requestId(BasicMessage message) {
