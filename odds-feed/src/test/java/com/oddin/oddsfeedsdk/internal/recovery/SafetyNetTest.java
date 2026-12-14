@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
@@ -589,8 +590,7 @@ class SafetyNetTest {
     }
 
     @Test
-    void aDeferredEventRecoveryIsRefusedWhenTheResettingSessionWasTheLastToReceiveIt()
-            throws ExecutionException, InterruptedException {
+    void aDeferredEventRecoveryIsRefusedWhenTheResettingSessionWasTheLastToReceiveIt() throws Exception {
         Harness feed = resetUnderWay();
         CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
         assertThat(reply).isNotDone();
@@ -598,7 +598,7 @@ class SafetyNetTest {
 
         feed.close(1);
 
-        assertThat(reply.get()).isNull();
+        assertThat(reply.get(10, TimeUnit.SECONDS)).isNull();
         assertThat(feed.calls).as("nothing sent").hasSize(calls);
         assertThat(feed.counters.eventRefused()).isEqualTo(1);
     }
