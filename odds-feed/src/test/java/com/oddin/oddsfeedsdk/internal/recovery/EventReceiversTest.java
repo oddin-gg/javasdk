@@ -15,6 +15,7 @@ import com.oddin.oddsfeedsdk.LogCapture;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.schema.utils.URN;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -65,6 +66,19 @@ class EventReceiversTest {
 
     private EventRecoveryStatus status(Outbox.Call call) {
         return requireNonNull(feed.recoveryStatuses.get(call.requestId()), "a status for " + call.requestId());
+    }
+
+    /** A request that ended holds nothing: no room in flight, and a late marker of a session left changes nothing. */
+    private void assertReleased(Outbox.Call call) {
+        assertThat(feed.machine.pendingCompletions())
+                .as("no room held in flight")
+                .isZero();
+        assertThat(status(call).state()).isNotEqualTo(PENDING);
+        var state = status(call).state();
+        feed.machine.snapshotComplete(OTHER_SESSION, PRE, call.requestId());
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+        assertThat(status(call).state()).as("a late marker is ignored").isEqualTo(state);
+        assertThat(feed.events).as("no completion").isEmpty();
     }
 
     /** An ALL session and a specified matches session given another event, up and with nothing in flight. */
@@ -131,10 +145,28 @@ class EventReceiversTest {
 
     @Test
     void aRefusalTakesNoRoomOfTheOnesInFlightAndOneThatCanBeReceivedIsStillAsked() {
-        allAndOther();
+        var events = new HashSet<URN>();
+        for (int i = 1; i <= 129; i++) {
+            events.add(URN.parse("od:match:" + (1000 + i)));
+        }
+        feed.open(new SessionInfo(MATCH_SESSION, MessageInterest.SPECIFIED_MATCHES_ONLY, true, events));
+        feed.start();
+        feed.bothUp(MATCH_SESSION);
+        for (int i = 1; i <= 127; i++) {
+            assertThat(feed.recoverEvent(PRE, URN.parse("od:match:" + (1000 + i))))
+                    .as("request " + i)
+                    .isNotDone();
+        }
 
-        assertThat(feed.recoverEvent(PRE, MATCH)).isNotDone();
-        assertThat(eventCalls()).isEqualTo(1);
+        // refusals of events nobody receives hold no room, so the 128th that can be received is still taken
+        for (int i = 0; i < 200; i++) {
+            assertThat(feed.recoverEvent(PRE, URN.parse("od:match:" + (5000 + i))))
+                    .isCompletedWithValue(null);
+        }
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(127);
+        assertThat(feed.recoverEvent(PRE, URN.parse("od:match:1128"))).isNotDone();
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(128);
+        assertThat(feed.counters.eventRefused()).isEqualTo(200);
     }
 
     @Test
@@ -340,6 +372,7 @@ class EventReceiversTest {
         assertThat(status(call).state()).isEqualTo(FAILED);
         assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.RECEIVERS_GONE);
         assertThat(feed.events).as("no completion").isEmpty();
+        assertReleased(call);
     }
 
     @Test
@@ -356,6 +389,7 @@ class EventReceiversTest {
         feed.accept(call);
         assertThat(status(call).state()).as("a late answer changes nothing").isEqualTo(FAILED);
         assertThat(feed.events).isEmpty();
+        assertReleased(call);
     }
 
     @Test
@@ -370,6 +404,7 @@ class EventReceiversTest {
 
         assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.RECEIVERS_GONE);
         assertThat(reply).isCompletedWithValue(null);
+        assertReleased(call);
     }
 
     @Test

@@ -951,8 +951,8 @@ and REST workers post facts to it; it decides and posts work out.
   session of a pair closed, completes once the API has accepted it, since nothing else
   would ever complete it. An event recovery is the client's own, and an answer of the
   API says nothing of its snapshot: one that no session it awaited has seen complete -
-  no session took completions of its producer when it was asked for, as a prematch
-  producer on a live-only feed, which no session receives, or those that did closed
+  no session that receives its producer took completions of it when it was asked for, as with
+  a low-priority session on its own, or those that did closed
   before it - is still asked for, and its caller still hears its request id once the API
   accepts it, as in 0.0.x, but it ends as `FAILED`, with no completion reported, and counts
   as abandoned. One a session saw before it closed completes when the last one awaited
