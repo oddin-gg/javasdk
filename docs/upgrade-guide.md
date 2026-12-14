@@ -154,7 +154,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 | 27 | A channel the broker closes on a live connection is opened again and the gap recovered. | Nothing. |
 | 28 | `getTimestampForRecovery()` is the resume point the sessions processed, not the last alive. | Set it before `open()` and catch `IllegalArgumentException`. |
 | 29 | `build()` and `buildReplay()` after `open()` throw `IllegalStateException`. | Build before `open()`. |
-| 30 | An event recovery asked for before `open()` returns null; after `open()` it is refused while the connection is down or with 128 in flight. | Handle null. |
+| 30 | An event recovery asked for before `open()` returns null; after `open()` it is refused while the connection is down, with 128 in flight, or when no session can receive the event (the sessions of its producer are of specified matches only, none with that event). One that is accepted waits only for the sessions that can receive the event. | Handle null. |
 | 31 | Raw API data reaches the extended listener before `open()` too, on the events thread, and can be dropped past 1 000 entries or 32 MiB. | Read it on the events thread. |
 | 32 | A recovery-from timestamp set before `open()` is kept; one set after is ignored with a warning. | Set it before `open()`. |
 | 33 | A recovery after a producer gap starts from the newest subscribed alive, capped at the producer's now and the SDK's clock. | Nothing. |

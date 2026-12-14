@@ -188,7 +188,9 @@ ten minutes or when an alive arrives after a gap. An event recovery is asked for
 The request was not accepted: the feed is not open yet (no queue exists for its messages), the
 connection is down, 128 of that producer's event recoveries are in flight, 1024 completions of event
 recoveries are waiting to be heard (a global listener that is stuck or slow has not taken them), a
-session's channel did not come back in time, or the feed is closed or a replay feed.
+session's channel did not come back in time, no session can receive the event (every session of that
+producer is of specified matches only, and none was given this event: nothing is sent, and the log
+says so, at most once in a thousand), or the feed is closed or a replay feed.
 
 ### `setProducerRecoveryFromTimestamp` throws `IllegalArgumentException`.
 

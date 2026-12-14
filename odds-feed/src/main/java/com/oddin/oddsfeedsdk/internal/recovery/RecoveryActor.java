@@ -574,8 +574,9 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
     /**
      * Asks for one event's odds, or with {@code stateful} its stateful messages, again. The result
      * is the request id once the API has accepted the request, or null when it did not, the
-     * connection is down, too many are in flight or the actor is closed; it fails for a producer
-     * the list does not have. It completes on a thread of its own, so whoever waits for it waits on
+     * connection is down, too many are in flight, no session can receive the event - every session
+     * of the producer is of specified matches only, none with this event: nothing is sent - or the
+     * actor is closed; it fails for a producer the list does not have. It completes on a thread of its own, so whoever waits for it waits on
      * theirs, with a deadline, and what they chain to it never runs on the actor.
      */
     public CompletableFuture<@Nullable Long> recoverEvent(long producerId, URN eventId, boolean stateful) {
