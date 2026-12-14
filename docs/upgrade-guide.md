@@ -161,7 +161,7 @@ The list of behaviour changes is [`system-tests/KNOWN-DIFFERENCES.md`](../system
 | 34 | `open()` is one-shot. | `close()` and build a new `OddsFeed`. |
 | 35 | Global callbacks run in order on one thread; a queued status gives way to the newest. | Do not count every step. |
 | 36 | A start needs the API and waits up to 90 s (`setStartupTimeout`). | Set a shorter timeout if you want a quick failure. |
-| 37 | A recovery completes when every session that takes the producer has seen its `snapshot_complete`. With a high and a low priority session, the raw listener (`onRawFeedMessageReceived`, `onRawFeedMessageBytes`) sees each `snapshot_complete` twice, once per session. | Tell the two by `interest`, or do not count raw completions. |
+| 37 | A recovery completes when every session that takes the producer has seen its `snapshot_complete`. A node id of 0 binds it as no node id does, since the feed publishes node id 0 as `-`; 0.0.x bound `0` there and never received it for node 0. With a high and a low priority session, the raw listener (`onRawFeedMessageReceived`, `onRawFeedMessageBytes`) sees each `snapshot_complete` twice, once per session. | Tell the two by `interest`, or do not count raw completions. |
 | 38 | The processing delay follows your sessions only. | Nothing. |
 | 39 | A field a message leaves out keeps its value. | Nothing. |
 | 40 | A tournament with no competitors has an empty list. | Nothing. |
