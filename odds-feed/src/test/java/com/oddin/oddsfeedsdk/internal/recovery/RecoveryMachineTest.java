@@ -6226,13 +6226,11 @@ class RecoveryMachineTest {
 
     /**
      * A live-only feed: the prematch producer is disabled, as the open disables it when no session
-     * asks for it, and no session receives it. An event recovery of it is asked for, and its caller
-     * hears its request id, as in 0.0.x; no session can receive its snapshot, so it ends as failed,
-     * with no completion.
+     * asks for it, and no session receives it. An event recovery of it is refused before the API is
+     * asked: no session can receive its messages, so the caller hears null, and nothing is sent or tracked.
      */
     @Test
-    void anEventRecoveryNoSessionReceivesIsAskedForAndAnsweredButNeverCompleted()
-            throws ExecutionException, InterruptedException {
+    void anEventRecoveryNoSessionReceivesIsRefusedAndNeverSent() throws ExecutionException, InterruptedException {
         feed.producers.setProducerState(PRE, false);
         feed.open(1, MessageInterest.LIVE_ONLY);
         feed.start();
@@ -6244,15 +6242,11 @@ class RecoveryMachineTest {
                 .isEmpty();
 
         CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE);
-        Outbox.Call event = feed.calls.getLast();
-        assertThat(event).isInstanceOf(Outbox.Call.Event.class);
-        assertThat(event.producerId()).isEqualTo(PRE);
-        assertThat(statusOf(event).state()).isEqualTo(EventRecoveryStatus.State.PENDING);
-        feed.accept(event);
-        assertThat(done(reply)).as("the caller's answer").isEqualTo(event.requestId());
+        assertThat(done(reply)).as("the caller's answer").isNull();
+        assertThat(feed.calls).as("nothing sent").noneMatch(call -> call instanceof Outbox.Call.Event);
+        assertThat(feed.counters.eventRefused()).isEqualTo(1);
         assertThat(feed.events).as("no completion").isEmpty();
-        assertNotAwaited(statusOf(event));
-        assertThat(feed.machine.inFlight(event.requestId())).as("it ended").isFalse();
+        assertThat(feed.recoveryStatuses.size()).as("no status").isZero();
     }
 
     /**

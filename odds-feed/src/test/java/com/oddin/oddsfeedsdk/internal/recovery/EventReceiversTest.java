@@ -1,0 +1,462 @@
+package com.oddin.oddsfeedsdk.internal.recovery;
+
+import static com.oddin.oddsfeedsdk.internal.recovery.EventRecoveryStatus.State.COMPLETED;
+import static com.oddin.oddsfeedsdk.internal.recovery.EventRecoveryStatus.State.FAILED;
+import static com.oddin.oddsfeedsdk.internal.recovery.EventRecoveryStatus.State.PENDING;
+import static com.oddin.oddsfeedsdk.internal.recovery.EventRecoveryStatus.State.TIMED_OUT;
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.LIVE;
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.MATCH;
+import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import ch.qos.logback.classic.Level;
+import com.oddin.oddsfeedsdk.LogCapture;
+import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.oddin.oddsfeedsdk.schema.utils.URN;
+import java.time.Duration;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.Test;
+
+/**
+ * An event recovery waits only for the sessions that can receive the event: a session of specified matches only
+ * receives the events it was given, and a snapshot complete of the others says nothing of the event. Where no
+ * session can receive it, the request is refused before the API is asked.
+ */
+class EventReceiversTest {
+
+    private static final URN OTHER = URN.parse("od:match:2");
+    private static final int ALL_SESSION = 1;
+    /** A session of specified matches, given only {@link #OTHER}. */
+    private static final int OTHER_SESSION = 2;
+    /** A session of specified matches, given {@link Harness#MATCH}. */
+    private static final int MATCH_SESSION = 3;
+
+    private final Harness feed = new Harness();
+
+    private static SessionInfo specified(int id, URN... events) {
+        return new SessionInfo(id, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(events));
+    }
+
+    private Outbox.Call lastEvent() {
+        return feed.calls.stream()
+                .filter(call -> call instanceof Outbox.Call.Event)
+                .reduce((first, second) -> second)
+                .orElseThrow();
+    }
+
+    /** Asks for the event's recovery, and leaves the reply to the status and the calls. */
+    private void ask(long producer, URN event) {
+        var _ = feed.recoverEvent(producer, event);
+    }
+
+    private void ask(long producer) {
+        ask(producer, MATCH);
+    }
+
+    private long eventCalls() {
+        return feed.calls.stream()
+                .filter(call -> call instanceof Outbox.Call.Event)
+                .count();
+    }
+
+    private EventRecoveryStatus status(Outbox.Call call) {
+        return requireNonNull(feed.recoveryStatuses.get(call.requestId()), "a status for " + call.requestId());
+    }
+
+    /** An ALL session and a specified matches session given another event, up and with nothing in flight. */
+    private void allAndOther() {
+        feed.open(ALL_SESSION, MessageInterest.ALL);
+        feed.open(specified(OTHER_SESSION, OTHER));
+        feed.start();
+        feed.bothUp(ALL_SESSION, OTHER_SESSION);
+    }
+
+    // ---- the request: no session can receive the event
+
+    @Test
+    void noSessionThatCanReceiveTheEventRefusesItBeforeTheApiIsAsked() {
+        feed.open(specified(OTHER_SESSION, OTHER));
+        feed.start();
+        feed.bothUp(OTHER_SESSION);
+        var calls = feed.calls.size();
+        var requested = feed.counters.eventRequested();
+
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE);
+
+        assertThat(reply).isCompletedWithValue(null);
+        assertThat(feed.calls).as("no request to the API").hasSize(calls);
+        assertThat(feed.counters.eventRefused()).isEqualTo(1);
+        assertThat(feed.counters.eventRequested()).isEqualTo(requested);
+        assertThat(feed.recoveryStatuses.size()).as("no status entry").isZero();
+        assertThat(feed.machine.pendingCompletions()).as("nothing tracked").isZero();
+    }
+
+    @Test
+    void aSessionOfSpecifiedMatchesWithNoEventsIsNoReceiver() {
+        feed.open(new SessionInfo(OTHER_SESSION, MessageInterest.SPECIFIED_MATCHES_ONLY, false));
+        feed.start();
+
+        assertThat(feed.recoverEvent(PRE)).isCompletedWithValue(null);
+        assertThat(eventCalls()).isZero();
+    }
+
+    @Test
+    void noSessionThatReceivesTheProducerRefusesItToo() {
+        feed.open(1, MessageInterest.LIVE_ONLY);
+        feed.start();
+
+        assertThat(feed.recoverEvent(PRE)).isCompletedWithValue(null);
+        assertThat(feed.counters.eventRefused()).isEqualTo(1);
+        assertThat(eventCalls()).isZero();
+    }
+
+    @Test
+    void aRefusalIsWarnedOfAtTheFirstAndThenOneInAThousand() {
+        feed.open(specified(OTHER_SESSION, OTHER));
+        feed.start();
+        try (var log = LogCapture.of(RecoveryMachine.class, Level.WARN)) {
+            ask(PRE);
+            ask(PRE);
+            ask(PRE);
+
+            assertThat(log.lines()).hasSize(1);
+            assertThat(log.lines().getFirst()).startsWith("WARN ").contains(MATCH.toString(), "no session can receive");
+        }
+        assertThat(feed.counters.eventRefused()).isEqualTo(3);
+    }
+
+    @Test
+    void aRefusalTakesNoRoomOfTheOnesInFlightAndOneThatCanBeReceivedIsStillAsked() {
+        allAndOther();
+
+        assertThat(feed.recoverEvent(PRE, MATCH)).isNotDone();
+        assertThat(eventCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void aSessionGivenTheEventReceivesIt() {
+        feed.open(specified(MATCH_SESSION, MATCH));
+        feed.start();
+        feed.bothUp(MATCH_SESSION);
+
+        assertThat(feed.recoverEvent(PRE, MATCH)).isNotDone();
+        assertThat(eventCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void theEventsCountForSpecifiedMatchesOnlyAndAnotherInterestReceivesTheProducerWhole() {
+        // a session whose interest was set over the events it was given: they are kept, and ignored
+        feed.open(new SessionInfo(1, MessageInterest.LIVE_ONLY, true, Set.of(OTHER)));
+        feed.start();
+        feed.alive(LIVE);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE, MATCH);
+        assertThat(reply).isNotDone();
+        var call = lastEvent();
+        feed.accept(call);
+        feed.machine.snapshotComplete(1, LIVE, call.requestId());
+
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void theMembershipIsDecidedBySessionInfo() {
+        assertThat(specified(1, OTHER).receives(OTHER)).isTrue();
+        assertThat(specified(1, OTHER).receives(MATCH)).isFalse();
+        assertThat(new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, false).receives(MATCH))
+                .isFalse();
+        for (var interest : List.of(
+                MessageInterest.ALL,
+                MessageInterest.LIVE_ONLY,
+                MessageInterest.PREMATCH_ONLY,
+                MessageInterest.HI_PRIORITY_ONLY,
+                MessageInterest.LOW_PRIORITY_ONLY)) {
+            assertThat(new SessionInfo(1, interest, true, Set.of(OTHER)).receives(MATCH))
+                    .as(interest.toString())
+                    .isTrue();
+        }
+    }
+
+    // ---- the sessions it waits for
+
+    @Test
+    void theMarkersOfTheSessionsThatReceiveItCompleteItWithoutTheOnesOfTheOthers() {
+        allAndOther();
+        feed.open(specified(MATCH_SESSION, MATCH));
+
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+        assertThat(status(call).state()).as("one of two that receive it").isEqualTo(PENDING);
+        feed.machine.snapshotComplete(MATCH_SESSION, PRE, call.requestId());
+
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+        assertThat(feed.events)
+                .filteredOn(e -> e.contains("" + call.requestId()))
+                .hasSize(1);
+    }
+
+    @Test
+    void theMarkerOfASessionThatCannotReceiveItNeitherCompletesItNorAcceptsIt() {
+        allAndOther();
+
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE, MATCH);
+        var call = lastEvent();
+        feed.machine.snapshotComplete(OTHER_SESSION, PRE, call.requestId());
+
+        assertThat(reply)
+                .as("the API has not answered, and the marker says nothing")
+                .isNotDone();
+        assertThat(status(call).state()).isEqualTo(PENDING);
+        feed.accept(call);
+        assertThat(reply).isCompletedWithValue(call.requestId());
+        assertThat(status(call).state()).isEqualTo(PENDING);
+        feed.machine.snapshotComplete(OTHER_SESSION, PRE, call.requestId());
+        assertThat(status(call).state()).as("after the API accepted it").isEqualTo(PENDING);
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void theMarkerOfASessionThatCannotReceiveItDoesNotPutOffItsDeadline() {
+        allAndOther();
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+
+        feed.advance(feed.settings.snapshotCompleteTimeout().minusSeconds(30));
+        feed.machine.snapshotComplete(OTHER_SESSION, PRE, call.requestId());
+        feed.advance(Duration.ofSeconds(31));
+
+        assertThat(status(call).state()).isEqualTo(TIMED_OUT);
+    }
+
+    @Test
+    void aMissingMarkerOfASessionThatCannotReceiveItDelaysNothing() {
+        allAndOther();
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+
+        assertThat(status(call).state())
+                .as("the other session's marker is not waited for")
+                .isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void aMissingMarkerOfASessionThatReceivesItStillTimesItOut() {
+        allAndOther();
+        feed.open(specified(MATCH_SESSION, MATCH));
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+
+        feed.advance(feed.settings.snapshotCompleteTimeout().plusSeconds(1));
+
+        assertThat(status(call).state()).isEqualTo(TIMED_OUT);
+    }
+
+    @Test
+    void aLostQueueOfASessionThatCannotReceiveItFailsNothingAndOneOfASessionThatDoesStillFailsIt() {
+        allAndOther();
+        feed.open(specified(MATCH_SESSION, MATCH));
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+
+        feed.machine.channelLost(OTHER_SESSION);
+        assertThat(status(call).state()).isEqualTo(PENDING);
+        feed.machine.channelReopened(OTHER_SESSION);
+        assertThat(status(call).state()).isEqualTo(PENDING);
+
+        feed.machine.channelLost(MATCH_SESSION);
+        assertThat(status(call).state()).isEqualTo(FAILED);
+        assertThat(status(call).reason()).isEqualTo("its snapshot went with a lost queue");
+    }
+
+    @Test
+    void aSessionThatCannotReceiveItClosingChangesNothing() {
+        allAndOther();
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+
+        feed.close(OTHER_SESSION);
+        assertThat(status(call).state()).isEqualTo(PENDING);
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void aLowPrioritySessionNextToAHighOneIsNeverAwaited() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.start();
+        feed.bothUp(1);
+
+        ask(PRE);
+        var call = lastEvent();
+        feed.accept(call);
+        feed.machine.snapshotComplete(1, PRE, call.requestId());
+
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void oneThatReceivesItButNoneAwaitsEndsAsItDidOnceTheApiAcceptedIt() {
+        feed.open(new SessionInfo(1, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.open(specified(OTHER_SESSION, OTHER));
+        feed.start();
+
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+
+        assertThat(status(call).state()).isEqualTo(FAILED);
+        assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.NOT_AWAITED);
+    }
+
+    // ---- a session that closes while it is in flight
+
+    @Test
+    void theLastSessionThatCouldReceiveItClosingAfterTheApiAcceptedItFailsIt() {
+        allAndOther();
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+
+        feed.close(ALL_SESSION);
+
+        assertThat(status(call).state()).isEqualTo(FAILED);
+        assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.RECEIVERS_GONE);
+        assertThat(feed.events).as("no completion").isEmpty();
+    }
+
+    @Test
+    void theLastSessionThatCouldReceiveItClosingBeforeTheApiAnswersFailsItAndTheCallerHearsNull() {
+        allAndOther();
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE, MATCH);
+        var call = lastEvent();
+
+        feed.close(ALL_SESSION);
+
+        assertThat(status(call).state()).isEqualTo(FAILED);
+        assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.RECEIVERS_GONE);
+        assertThat(reply).isCompletedWithValue(null);
+        feed.accept(call);
+        assertThat(status(call).state()).as("a late answer changes nothing").isEqualTo(FAILED);
+        assertThat(feed.events).isEmpty();
+    }
+
+    @Test
+    void aReceiverThatTakesNoMarkersBeingTheLastToCloseAlsoFailsIt() {
+        feed.open(new SessionInfo(1, MessageInterest.LOW_PRIORITY_ONLY, false));
+        feed.open(specified(OTHER_SESSION, OTHER));
+        feed.start();
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE, MATCH);
+        var call = lastEvent();
+
+        feed.close(1);
+
+        assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.RECEIVERS_GONE);
+        assertThat(reply).isCompletedWithValue(null);
+    }
+
+    @Test
+    void oneThatReceiversRemainForStaysInFlightWhenAnotherCloses() {
+        allAndOther();
+        feed.open(specified(MATCH_SESSION, MATCH));
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+
+        feed.close(ALL_SESSION);
+        assertThat(status(call).state()).isEqualTo(PENDING);
+        feed.machine.snapshotComplete(MATCH_SESSION, PRE, call.requestId());
+
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void oneAMemberTookBeforeItClosedStillCompletesWhenTheRestHaveLeft() {
+        feed.open(ALL_SESSION, MessageInterest.ALL);
+        feed.open(MATCH_SESSION, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(ALL_SESSION, MATCH_SESSION);
+        ask(PRE, MATCH);
+        var call = lastEvent();
+        feed.accept(call);
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+
+        feed.close(ALL_SESSION);
+        feed.close(MATCH_SESSION);
+
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    // ---- a session whose channel is lost
+
+    @Test
+    void aSessionThatReceivesItHavingLostItsChannelHoldsTheRequestBackUntilItIsBack() {
+        allAndOther();
+        feed.machine.channelLost(ALL_SESSION);
+        var before = eventCalls();
+
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(PRE, MATCH);
+
+        assertThat(reply).isNotDone();
+        assertThat(eventCalls()).as("held back").isEqualTo(before);
+        feed.machine.channelReopened(ALL_SESSION);
+        assertThat(eventCalls()).isEqualTo(before + 1);
+    }
+
+    @Test
+    void aSessionThatCannotReceiveItHavingLostItsChannelHoldsNothingBack() {
+        allAndOther();
+        feed.machine.channelLost(OTHER_SESSION);
+        var before = eventCalls();
+
+        assertThat(feed.recoverEvent(PRE, MATCH)).isNotDone();
+
+        assertThat(eventCalls()).as("asked at once").isEqualTo(before + 1);
+    }
+
+    @Test
+    void aSessionThatCannotReceiveItKeepsNothingBackOnceTheOnesThatDoAreBack() {
+        allAndOther();
+        feed.machine.channelLost(ALL_SESSION);
+        feed.machine.channelLost(OTHER_SESSION);
+        var before = eventCalls();
+        ask(PRE, MATCH);
+
+        feed.machine.channelReopened(ALL_SESSION);
+
+        assertThat(eventCalls()).as("the other session's channel is still lost").isEqualTo(before + 1);
+    }
+
+    // ---- the producer's own recovery
+
+    @Test
+    void aRecoveryOfTheProducerStillWaitsForEverySessionThatTakesItsCompletes() {
+        feed.open(ALL_SESSION, MessageInterest.ALL);
+        feed.open(specified(OTHER_SESSION, OTHER));
+        feed.start();
+        feed.alive(PRE);
+        var snapshot = feed.lastSnapshot(PRE);
+        feed.complete(snapshot, ALL_SESSION);
+
+        assertThat(feed.producers.isProducerDown(PRE)).isTrue();
+        feed.machine.snapshotComplete(OTHER_SESSION, PRE, snapshot.requestId());
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+    }
+}

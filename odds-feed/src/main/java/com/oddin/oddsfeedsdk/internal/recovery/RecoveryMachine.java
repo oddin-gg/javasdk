@@ -270,6 +270,8 @@ final class RecoveryMachine {
     private final Throttle refusedForCompletions = new Throttle();
     /** The deferred event recoveries that expired while a reset they waited for never ended. */
     private final Throttle expiredDeferred = new Throttle();
+    /** The event recoveries refused because no session can receive the event. */
+    private final Throttle refusedForNoReceiver = new Throttle();
 
     private boolean started;
     /**
@@ -387,7 +389,12 @@ final class RecoveryMachine {
         }
         releaseDeferred();
         for (EventRecovery recovery : new ArrayList<>(eventRecoveries.values())) {
-            if (recovery.awaited.remove(id)) {
+            boolean receiver = recovery.receivers.remove(id);
+            if (receiver && recovery.receivers.isEmpty() && !recovery.sawComplete) {
+                // no session is left that can receive the event, and none took its snapshot complete: nothing will
+                // say it arrived. One a session of it took ends as it does when the sessions awaited have left
+                receiversGone(recovery);
+            } else if (recovery.awaited.remove(id)) {
                 boolean seenAny = !recovery.seen.isEmpty();
                 recovery.seen.remove(id);
                 boolean answered = !replies.containsKey(recovery.requestId);
@@ -836,7 +843,7 @@ final class RecoveryMachine {
     private void releaseDeferred() {
         for (DeferredEvent event : new ArrayList<>(deferred)) {
             Track track = track(event.producerId());
-            if (!awaitsChannel(track)) {
+            if (!awaitsChannel(track, receivers(track, event.eventId()))) {
                 deferred.remove(event);
                 if (pastMaximum(event.deferredAt(), mono())) {
                     expired(event);
@@ -1748,9 +1755,10 @@ final class RecoveryMachine {
                         outbox.reply(reply, requestId);
                     }
                 }
-            } else if (session != null) {
+            } else if (session != null && event.receivers.contains(id)) {
                 // a session taken out of it, or one it never waited for, changes nothing for itself, but its marker
-                // still says the API took the request
+                // still says the API took the request. A session that cannot receive the event says nothing of
+                // it: its marker is ignored
                 CompletableFuture<@Nullable Long> reply = replies.remove(requestId);
                 if (reply != null) {
                     eventAccepted(requestId, event, reply, mono());
@@ -2330,6 +2338,26 @@ final class RecoveryMachine {
             outbox.reply(reply, null);
             return;
         }
+        var receivers = receivers(track, eventId);
+        if (receivers.isEmpty()) {
+            // no session could take its replay, and no snapshot complete would say anything: the request would
+            // load the API for nothing, and the caller could not tell from its end
+            counters.eventRefused.incrementAndGet();
+            long refusals = refusedForNoReceiver.count();
+            if (Throttle.due(refusals)) {
+                LOG.warn(
+                        "Event recovery of {} not asked for: no session can receive it: none receives producer {} or"
+                                + " every one that does is of specified matches only, without that event, {} refused"
+                                + " so far",
+                        eventId,
+                        producerId,
+                        refusals);
+            } else {
+                LOG.debug("Event recovery of {} not asked for: no session receives it", eventId);
+            }
+            outbox.reply(reply, null);
+            return;
+        }
         // a deferred one whose caller stopped waiting will not be asked for, and takes no room
         deferred.removeIf(event -> {
             boolean gone = event.reply().isDone();
@@ -2367,7 +2395,7 @@ final class RecoveryMachine {
             outbox.reply(reply, null);
             return;
         }
-        if (awaitsChannel(track)) {
+        if (awaitsChannel(track, receivers)) {
             // a session that receives it is being reset, or has lost its channel: its snapshot could
             // go to either channel, or to none
             LOG.debug("Event recovery of {} waits for a session's channel", eventId);
@@ -2377,7 +2405,16 @@ final class RecoveryMachine {
         long requestId = ids.next(this::inFlight);
         long wall = wall();
         var recovery = new EventRecovery(
-                requestId, ++sentSeq, producerId, eventId, wall, askedAt, mono(), producerNow(track), awaited(track));
+                requestId,
+                ++sentSeq,
+                producerId,
+                eventId,
+                wall,
+                askedAt,
+                mono(),
+                producerNow(track),
+                receivers,
+                awaited(receivers));
         eventRecoveries.put(requestId, recovery);
         statuses.pending(requestId, producerId, eventId, Instant.ofEpochMilli(recovery.issuedWall));
         replies.put(requestId, reply);
@@ -3383,6 +3420,26 @@ final class RecoveryMachine {
         } else {
             notAwaited(recovery);
         }
+    }
+
+    /**
+     * The last session that could receive the event has closed with no snapshot complete of it taken: it ends as
+     * failed. The caller hears null if the API has not answered, as for a lost queue.
+     */
+    private void receiversGone(EventRecovery recovery) {
+        eventRecoveries.remove(recovery.requestId);
+        endedWithoutCompleting(recovery);
+        ended(recovery, EventRecoveryStatus.State.FAILED, EventRecoveryStatuses.RECEIVERS_GONE);
+        counters.eventAbandoned.incrementAndGet();
+        CompletableFuture<@Nullable Long> reply = replies.remove(recovery.requestId);
+        if (reply != null) {
+            outbox.reply(reply, null);
+        }
+        LOG.info(
+                "Event recovery {} of {} ended, not completed: {}",
+                recovery.requestId,
+                recovery.eventId,
+                EventRecoveryStatuses.RECEIVERS_GONE);
     }
 
     private void notAwaited(EventRecovery recovery) {
@@ -4570,6 +4627,21 @@ final class RecoveryMachine {
     }
 
     /**
+     * Whether a session among {@code receivers}, the ones the event's messages can reach, has no bound queue
+     * to send to yet: its reset is with the transport, or its lost channel has not been opened again. One that
+     * cannot receive the event does not hold it back.
+     */
+    private boolean awaitsChannel(Track track, Set<Integer> receivers) {
+        for (int id : receivers) {
+            var session = sessions.get(id);
+            if (session != null && (session.underway != 0 || session.lost) && session.lanes.containsKey(track.id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a session that receives the producer has no bound queue to send to yet: its reset is
      * with the transport, or its lost channel has not been opened again.
      */
@@ -4652,6 +4724,32 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             if (session.info.takesSnapshotComplete() && session.lanes.containsKey(track.id)) {
                 awaited.add(session.info.id());
+            }
+        }
+        return awaited;
+    }
+
+    /**
+     * The sessions that can receive the messages of one event of the producer: those that receive the producer and
+     * are not of specified matches, or are and were given the event. A session that is not among them gets no
+     * replay of the event, so its snapshot complete says nothing of it.
+     */
+    private Set<Integer> receivers(Track track, URN eventId) {
+        var receivers = new HashSet<Integer>();
+        for (SessionState session : sessions.values()) {
+            if (session.lanes.containsKey(track.id) && session.info.receives(eventId)) {
+                receivers.add(session.info.id());
+            }
+        }
+        return receivers;
+    }
+
+    /** The sessions an event recovery waits for: those among its receivers that take snapshot completes. */
+    private Set<Integer> awaited(Set<Integer> receivers) {
+        var awaited = new HashSet<Integer>();
+        for (int id : receivers) {
+            if (requireNonNull(sessions.get(id)).info.takesSnapshotComplete()) {
+                awaited.add(id);
             }
         }
         return awaited;
@@ -5291,6 +5389,9 @@ final class RecoveryMachine {
         /** When it was sent, by the producer's clock. */
         final long requestedAt;
 
+        /** The sessions that could receive the event when it was asked for, less those that have closed since. */
+        final Set<Integer> receivers;
+
         final Set<Integer> awaited;
         final Set<Integer> seen = new HashSet<>();
         /** The awaited sessions that discarded part of what it sent; each is awaited until its marker or its close. */
@@ -5314,6 +5415,7 @@ final class RecoveryMachine {
                 long askedMono,
                 long issuedMono,
                 long requestedAt,
+                Set<Integer> receivers,
                 Set<Integer> awaited) {
             this.requestId = requestId;
             this.seq = seq;
@@ -5322,6 +5424,7 @@ final class RecoveryMachine {
             this.issuedWall = issuedWall;
             this.askedMono = askedMono;
             this.requestedAt = requestedAt;
+            this.receivers = receivers;
             this.awaited = awaited;
             this.heardAt = issuedMono;
         }

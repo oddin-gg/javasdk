@@ -503,8 +503,12 @@ final class Harness {
     }
 
     CompletableFuture<@Nullable Long> recoverEvent(long producer) {
+        return recoverEvent(producer, MATCH);
+    }
+
+    CompletableFuture<@Nullable Long> recoverEvent(long producer, URN event) {
         var reply = new CompletableFuture<@Nullable Long>();
-        machine.recoverEvent(producer, MATCH, false, reply);
+        machine.recoverEvent(producer, event, false, reply);
         return reply;
     }
 

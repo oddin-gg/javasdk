@@ -581,9 +581,26 @@ class SafetyNetTest {
     @Test
     void aDeferredEventRecoveryGoesOutWhenTheResettingSessionCloses() {
         Harness feed = resetUnderWay();
+        // a session that stays: with none left to receive it, the request would be refused instead
+        feed.open(2, MessageInterest.ALL);
         assertThat(feed.recoverEvent(LIVE)).isNotDone();
         feed.close(1);
         assertThat(feed.calls).last().isInstanceOf(Outbox.Call.Event.class);
+    }
+
+    @Test
+    void aDeferredEventRecoveryIsRefusedWhenTheResettingSessionWasTheLastToReceiveIt()
+            throws ExecutionException, InterruptedException {
+        Harness feed = resetUnderWay();
+        CompletableFuture<@Nullable Long> reply = feed.recoverEvent(LIVE);
+        assertThat(reply).isNotDone();
+        int calls = feed.calls.size();
+
+        feed.close(1);
+
+        assertThat(reply.get()).isNull();
+        assertThat(feed.calls).as("nothing sent").hasSize(calls);
+        assertThat(feed.counters.eventRefused()).isEqualTo(1);
     }
 
     @Test
