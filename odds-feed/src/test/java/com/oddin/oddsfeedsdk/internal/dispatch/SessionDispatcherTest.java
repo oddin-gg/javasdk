@@ -63,11 +63,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -589,12 +592,30 @@ class SessionDispatcherTest {
     }
 
     @Test
-    void aFixtureChangeWhoseEventIdIsNoUrnIsReportedAndNotRemembered() throws InterruptedException {
+    void aFixtureChangeWhoseEventIdIsNoUrnIsUnparsableAndNotRemembered() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         String key = "hi.-.live.fixture_change.-.od:match.198314.-";
         handle(dispatcher, Fixtures.read(FIXTURE_CHANGE).replace("od:match:198314", "x".repeat(16_384)), key);
+        var failure = failures.next();
+        assertThat(failure.callback()).isEqualTo("decode");
+        assertThat(failure.exception().getMessage())
+                .as("not the id, which is the broker's")
+                .hasSizeLessThan(200);
+        assertThat(listener.messages).isEmpty();
+        assertThat(requireNonNull(listener.unparsable.poll()).getEvent().getId())
+                .isEqualTo(MATCH);
+        assertThat(fixtureChanges.size()).as("remembered").isZero();
+        assertThat(transport.acked).hasSize(1);
+    }
+
+    @Test
+    void aFixtureChangeWithNoEventIdIsReportedAsACacheWriteAndNotRemembered() throws InterruptedException {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String key = "hi.-.live.fixture_change.-.od:match.198314.-";
+        handle(dispatcher, Fixtures.read(FIXTURE_CHANGE).replace(" event_id=\"od:match:198314\"", ""), key);
         assertThat(failures.next().callback()).isEqualTo("cache write");
         assertThat(listener.messages).isEmpty();
+        assertThat(listener.unparsable).isEmpty();
         assertThat(fixtureChanges.size()).as("remembered").isZero();
         assertThat(transport.acked).hasSize(1);
     }
@@ -1190,10 +1211,225 @@ class SessionDispatcherTest {
         assertThat(transport.acked).hasSize(1);
     }
 
+    // ---- the routing key and the message name one event
+
+    /** The messages of every family that carries an event id, from producer 2, all naming {@code MATCH}. */
+    private static Stream<Arguments> eventFamilies() {
+        return Stream.of(
+                Arguments.of("odds_change", live(ODDS_CHANGE)),
+                Arguments.of("bet_stop", live(BET_STOP)),
+                Arguments.of("bet_settlement", live("feed/bet_settlement/bet_settlement.xml")),
+                Arguments.of(
+                        "rollback_bet_settlement", live("feed/rollback_bet_settlement/rollback_bet_settlement.xml")),
+                Arguments.of("bet_cancel", live("feed/bet_cancel/bet_cancel.xml")),
+                Arguments.of("rollback_bet_cancel", live("feed/rollback_bet_cancel/rollback_bet_cancel.xml")),
+                Arguments.of("fixture_change", live(FIXTURE_CHANGE)));
+    }
+
+    /** The routing key of the message, with its event another match's. */
+    private static String routedToAnotherMatch(String xml) {
+        return FakeFeed.routingKey(xml).replace("od:match.198314", "od:match.198315");
+    }
+
+    /**
+     * The routing key names one match and the message another: the callback would be built for the first and the caches
+     * written for the second, so it is unparsable, whatever its family. It is reported as a decode failure, names the
+     * routing key's event, carries the bytes, reaches no typed callback and nothing is remembered; the session goes on.
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("eventFamilies")
+    void aMessageWhoseRoutingKeyNamesAnotherEventIsUnparsableWhateverItsFamily(String family, String xml)
+            throws InterruptedException {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(dispatcher, xml, routedToAnotherMatch(xml));
+
+        UnparsableMessage<?> unparsable = requireNonNull(listener.unparsable.poll());
+        assertThat(unparsable.getEvent().getId()).isEqualTo(URN.parse("od:match:198315"));
+        assertThat(unparsable.getRawMessage()).isEqualTo(xml.getBytes(StandardCharsets.UTF_8));
+        CallbackFailure failure = failures.next();
+        assertThat(failure.callback()).isEqualTo("decode");
+        assertThat(failure.clientCode()).isFalse();
+        assertThat(failure.exception())
+                .hasMessage("the routing key names od:match:198315 and the message names od:match:198314");
+        assertThat(listener.messages).as("no typed callback").isEmpty();
+        assertThat(fixtureChanges.size()).as("remembered").isZero();
+        assertThat(facts.facts).as("as any message that did not decode").isEmpty();
+        assertThat(transport.acked).hasSize(1);
+        assertThat(dispatcher.unparsable()).isEqualTo(1);
+        assertThat(dispatcher.handled()).isEqualTo(1);
+
+        handle(dispatcher, xml);
+        assertThat(listener.messages)
+                .as("the next one, naming one event, is delivered")
+                .hasSize(1);
+        assertThat(((EventMessage<?>) listener.messages.getFirst().message())
+                        .getEvent()
+                        .getId())
+                .isEqualTo(MATCH);
+    }
+
+    /** The same, for a message that is a replay session's. */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("eventFamilies")
+    void aReplaySessionTakesAMessageWhoseRoutingKeyNamesAnotherEventAsUnparsableToo(String family, String xml) {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL, true);
+        handle(dispatcher, xml, routedToAnotherMatch(xml));
+        assertThat(listener.unparsable).hasSize(1);
+        assertThat(listener.messages).isEmpty();
+        assertThat(fixtureChanges.size()).isZero();
+    }
+
+    /** An odds change that is unparsable for its event writes no status, though the match it names is known. */
+    @Test
+    void anOddsChangeWhoseRoutingKeyNamesAnotherEventWritesNoStatus() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String change = withStatus("5", System.currentTimeMillis());
+        handle(dispatcher, change, routedToAnotherMatch(change));
+        assertThat(listener.unparsable).hasSize(1);
+
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        assertThat(status((EventMessage<?>) listener.messages.getFirst().message()))
+                .as("the summary's status: the odds change wrote none for either match")
+                .isEqualTo(EventStatus.Finished);
+    }
+
+    /** A fixture change that is unparsable for its event does not invalidate the match it names. */
+    @Test
+    void aFixtureChangeWhoseRoutingKeyNamesAnotherEventInvalidatesNothing() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        var match = (Match) ((BetStop<?>) listener.messages.getFirst().message()).getEvent();
+        assertThat(match.getName(Locale.ENGLISH)).isEqualTo("Team Alpha vs Team Beta");
+        world.api.respond(
+                SUMMARY,
+                200,
+                Fixtures.read("rest/match_summary/match_summary.xml")
+                        .replace("name=\"Team Alpha vs Team Beta\"", "name=\"Team Alpha vs Team Gamma\""));
+
+        String change = Fixtures.read(FIXTURE_CHANGE);
+        handle(dispatcher, change, routedToAnotherMatch(change));
+        assertThat(listener.unparsable).hasSize(1);
+
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        var again = (Match) ((BetStop<?>) listener.messages.getLast().message()).getEvent();
+        assertThat(again.getName(Locale.ENGLISH)).as("not invalidated").isEqualTo("Team Alpha vs Team Beta");
+    }
+
+    /** The routing key names the same event of another type: the message names another event. */
+    @Test
+    void aRoutingKeyOfAnotherTypeOfEventThanTheMessageNamesIsUnparsable() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(dispatcher, Fixtures.read(BET_STOP), "hi.-.live.bet_stop.5.od:tournament.198314.-");
+        assertThat(listener.unparsable).hasSize(1);
+        assertThat(listener.messages).isEmpty();
+    }
+
+    /** A routing key with no event (a dash) is not compared: the message is handled as it was. */
+    @Test
+    void aRoutingKeyThatNamesNoEventIsNotComparedAndIsHandledAsBefore() throws InterruptedException {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(dispatcher, withStatus("5", System.currentTimeMillis()), "-.-.-.odds_change.-.-.-.-");
+        assertThat(listener.unparsable).isEmpty();
+        assertThat(listener.messages).isEmpty();
+        assertThat(failures.next().callback())
+                .as("there is no event to build it for")
+                .isEqualTo("build");
+        assertThat(facts.facts).hasSize(1);
+
+        handle(dispatcher, Fixtures.read(BET_STOP));
+        assertThat(status((EventMessage<?>) listener.messages.getFirst().message()))
+                .as("its status was written")
+                .isEqualTo(EventStatus.Cancelled);
+    }
+
+    /** A message with no event id is not compared: it is delivered for the event of its routing key. */
+    @Test
+    void aMessageThatCarriesNoEventIdIsNotComparedAndIsDeliveredForTheRoutingKeysEvent() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(
+                dispatcher,
+                Fixtures.read(BET_STOP).replace(" event_id=\"od:match:198314\"", ""),
+                routedToAnotherMatch(Fixtures.read(BET_STOP)));
+        assertThat(listener.unparsable).isEmpty();
+        assertThat(listener.messages).hasSize(1);
+        assertThat(((EventMessage<?>) listener.messages.getFirst().message())
+                        .getEvent()
+                        .getId())
+                .isEqualTo(URN.parse("od:match:198315"));
+    }
+
+    /** Ids are compared as the caches key them: as URNs, so leading zeros do not matter. */
+    @ParameterizedTest
+    @ValueSource(strings = {"od:match:0198314", "od:match:+198314"})
+    void anIdInAnotherFormOfTheSameNumberIsTheSameEvent(String id) {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(
+                dispatcher,
+                Fixtures.read(BET_STOP).replace("od:match:198314", id),
+                "hi.-.live.bet_stop.-.od:match.198314.-");
+        String change = withStatus("5", System.currentTimeMillis()).replace("od:match:198314", id);
+        handle(dispatcher, change, "hi.-.live.odds_change.-.od:match.198314.-");
+        assertThat(listener.unparsable).isEmpty();
+        assertThat(listener.messages).hasSize(2);
+        assertThat(status((EventMessage<?>) listener.messages.getLast().message()))
+                .isEqualTo(EventStatus.Cancelled);
+    }
+
+    /** The prefix and the type are compared as written, as the caches key them: another case is another event. */
+    @ParameterizedTest
+    @ValueSource(strings = {"OD:match:198314", "od:Match:198314", "xx:match:198314", "od:match:198314:1", "bad", ""})
+    void anIdThatIsNotTheRoutingKeysUrnIsAnotherEvent(String id) {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        handle(
+                dispatcher,
+                Fixtures.read(BET_STOP).replace("od:match:198314", id),
+                "hi.-.live.bet_stop.-.od:match.198314.-");
+        assertThat(listener.unparsable).hasSize(1);
+        assertThat(listener.messages).isEmpty();
+    }
+
+    /**
+     * A message that answers a recovery request (it carries the request id), unparsable for its event: the recovery
+     * actor hears nothing of it, as of one that did not decode, and the recovery's snapshot complete, which names no
+     * event, still reaches it.
+     */
+    @Test
+    void aRecoveryMessageWhoseRoutingKeyNamesAnotherEventIsToldToNoOneAndTheSnapshotCompleteStillCompletes() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String xml = Fixtures.read(ODDS_CHANGE);
+        assertThat(xml).contains("request_id=\"" + ODDS_CHANGE_REQUEST + "\"");
+        handle(dispatcher, xml, routedToAnotherMatch(xml));
+        handle(dispatcher, FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST));
+
+        assertThat(listener.unparsable).hasSize(1);
+        assertThat(listener.messages).isEmpty();
+        assertThat(facts.facts).containsExactly("snapshotComplete 2 " + ODDS_CHANGE_REQUEST);
+        assertThat(facts.marks).as("no checkpoint is taken from it").isEmpty();
+        assertThat(transport.acked).hasSize(2);
+    }
+
+    /** The producer is disabled: its message is dropped as before, and the recovery it answers is told as discarded. */
+    @Test
+    void aRecoveryMessageOfADisabledProducerIsDiscardedWhateverItsRoutingKeyNames() {
+        world.producers.setProducerState(2, false);
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String xml = Fixtures.read(ODDS_CHANGE);
+        handle(dispatcher, xml, routedToAnotherMatch(xml));
+
+        assertThat(facts.facts).containsExactly("recoveryDiscarded 2 " + ODDS_CHANGE_REQUEST);
+        assertThat(listener.unparsable)
+                .as("the client hears nothing of a disabled producer")
+                .isEmpty();
+        assertThat(dispatcher.unparsable()).isZero();
+    }
+
     @Test
     void aMessageTheSdkCannotBuildReachesNoCallbackAndIsReported() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
-        handle(dispatcher, Fixtures.read(BET_STOP), "hi.-.live.bet_stop.-.od:tournament.7.-");
+        handle(
+                dispatcher,
+                Fixtures.read(BET_STOP).replace("od:match:198314", "od:tournament:7"),
+                "hi.-.live.bet_stop.-.od:tournament.7.-");
         assertThat(listener.messages).isEmpty();
         CallbackFailure failure = failures.next();
         assertThat(failure.callback()).isEqualTo("build");
@@ -1203,17 +1439,34 @@ class SessionDispatcherTest {
     }
 
     @Test
-    void aMessageTheSdkCannotBuildStillWritesItsStatus() throws InterruptedException {
+    void aMessageTheSdkCannotBuildStillWritesItsCaches() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
-        // the body's match, a routing key's event the SDK cannot build: a tournament without its sport
-        handle(dispatcher, withStatus("5", System.currentTimeMillis()), "hi.-.live.odds_change.-.od:tournament.7.-");
-        assertThat(listener.messages).isEmpty();
-        assertThat(failures.next().callback()).isEqualTo("build");
+        handle(
+                dispatcher,
+                Fixtures.read(BET_STOP).replace("od:match:198314", TOURNAMENT),
+                "hi.-.live.bet_stop.5.od:tournament.1042.-");
+        var tournament = (Tournament) ((BetStop<?>) listener.messages.getFirst().message()).getEvent();
+        assertThat(tournament.getName(Locale.ENGLISH)).isEqualTo("Test Tournament");
+        world.api.respond(
+                "/v1/sports/en/tournaments/" + TOURNAMENT + "/info",
+                200,
+                Fixtures.read("rest/tournament_info/tournament_info.xml")
+                        .replace("name=\"Test Tournament\"", "name=\"Renamed Tournament\""));
 
-        handle(dispatcher, Fixtures.read(BET_STOP));
-        assertThat(status((EventMessage<?>) listener.messages.getFirst().message()))
-                .as("written before the build")
-                .isEqualTo(EventStatus.Cancelled);
+        // the tournament's own id in the key and the message, but no sport in the key: the SDK cannot build it
+        handle(
+                dispatcher,
+                Fixtures.read(FIXTURE_CHANGE).replace("od:match:198314", TOURNAMENT),
+                "hi.-.live.fixture_change.-.od:tournament.1042.-");
+        assertThat(failures.next().callback()).isEqualTo("build");
+        assertThat(listener.messages).hasSize(1);
+
+        handle(
+                dispatcher,
+                Fixtures.read(BET_STOP).replace("od:match:198314", TOURNAMENT),
+                "hi.-.live.bet_stop.5.od:tournament.1042.-");
+        var again = (Tournament) ((BetStop<?>) listener.messages.getLast().message()).getEvent();
+        assertThat(again.getName(Locale.ENGLISH)).as("written before the build").isEqualTo("Renamed Tournament");
     }
 
     @Test
@@ -1221,7 +1474,7 @@ class SessionDispatcherTest {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(
                 dispatcher,
-                withStatus("5", System.currentTimeMillis()).replace("event_id=\"od:match:198314\"", "event_id=\"bad\""),
+                withStatus("5", System.currentTimeMillis()).replace(" event_id=\"od:match:198314\"", ""),
                 "hi.-.live.odds_change.-.od:match.198314.-");
         assertThat(listener.messages).isEmpty();
         assertThat(failures.next().callback()).isEqualTo("cache write");
@@ -1314,7 +1567,10 @@ class SessionDispatcherTest {
         // the close begins before the build, which then fails, as one the close cuts short does: the
         // delivery returns early, without reaching a listener
         ext.afterBytes = dispatcher::stop;
-        handle(dispatcher, Fixtures.read(BET_STOP), "hi.-.live.bet_stop.-.od:tournament.7.-");
+        handle(
+                dispatcher,
+                Fixtures.read(BET_STOP).replace("od:match:198314", "od:tournament:7"),
+                "hi.-.live.bet_stop.-.od:tournament.7.-");
         assertThat(failures.next().callback()).as("the build that failed").isEqualTo("build");
         assertThat(listener.messages).as("callbacks").isEmpty();
         assertThat(facts.facts).as("facts posted").isEmpty();
