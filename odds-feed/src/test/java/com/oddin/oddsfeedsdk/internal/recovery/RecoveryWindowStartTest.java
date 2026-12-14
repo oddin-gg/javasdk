@@ -975,7 +975,7 @@ class RecoveryWindowStartTest {
      * as it is five seconds on, inside the API's window, not again from the start it rejected.
      */
     @ParameterizedTest
-    @ValueSource(ints = {400, 404})
+    @ValueSource(ints = {404})
     @Timeout(60)
     void aStartTheApiRejectedIsNotAskedAgainAfterADisableAndAnEnableNumberedTheGapAnew(int status) {
         var refused = new Harness(Harness.settings(), false, 60);
@@ -998,7 +998,7 @@ class RecoveryWindowStartTest {
      * reissue asks from where the request asked, which is still inside the window.
      */
     @ParameterizedTest
-    @ValueSource(ints = {0, 401, 403, 408, 429, 500, 503})
+    @ValueSource(ints = {0, 400, 401, 403, 408, 429, 500, 503})
     @Timeout(60)
     void aStartTheApiDidNotRejectIsAskedAgainAfterADisableAndAnEnableNumberedTheGapAnew(int status) {
         var refused = new Harness(Harness.settings(), false, 60);

@@ -181,7 +181,10 @@ and nothing is lost.
 
 A producer's recovery waits 5 minutes at most for its `snapshot_complete`; a request the API refuses
 or that times out is asked for again with backoff, three times in a row, then after a cool-down of
-ten minutes or when an alive arrives after a gap. An event recovery is asked for with
+ten minutes or when an alive arrives after a gap. Only the API's answer that the start lies outside its
+range (a 404 that says "Supported is only 3 day range") moves the start of the next request to the edge
+of the range; any other failure, a 400 from a proxy or for a malformed request included, is asked for
+again from the same start. An event recovery is asked for with
 `RecoveryManager`, and its status is `getEventRecoveryStatus(requestId)`: `PENDING`, `COMPLETED`,
 `FAILED` or `TIMED_OUT`, kept five minutes after it ends.
 

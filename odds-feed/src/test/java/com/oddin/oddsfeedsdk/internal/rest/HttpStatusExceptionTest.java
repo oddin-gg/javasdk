@@ -21,11 +21,10 @@ class HttpStatusExceptionTest {
         return new ApiException("answered " + status, null, cause);
     }
 
-    /** The API answers a start outside its range with a 404 that says so; a 400 is taken alike. */
-    @ParameterizedTest
-    @ValueSource(ints = {400, 404})
-    void aRequestTheApiDoesNotTakeIsRejected(int status) {
-        assertThat(HttpStatusException.rejected(failedWith(status, true))).isTrue();
+    /** The API answers a start outside its range with a 404 that says so: that, and nothing else, is a rejected start. */
+    @Test
+    void aFourOhFourThatGivesTheRangeAnswerIsRejected() {
+        assertThat(HttpStatusException.rejected(failedWith(404, true))).isTrue();
     }
 
     /** Any other 404 may clear: a plain one, or one with another body or none, is not rejected. */
@@ -37,13 +36,15 @@ class HttpStatusExceptionTest {
                 .isFalse();
     }
 
+    /** A 400 is no evidence of a start out of range (a proxy, a malformed parameter): it keeps the start, whatever its body. */
     @Test
-    void aFourHundredIsRejectedWhateverItsBody() {
-        assertThat(HttpStatusException.rejected(failedWith(400))).isTrue();
+    void aFourHundredIsNotRejectedWhateverItsBody() {
+        assertThat(HttpStatusException.rejected(failedWith(400))).isFalse();
+        assertThat(HttpStatusException.rejected(failedWith(400, true))).isFalse();
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {301, 401, 403, 405, 408, 409, 429, 500, 502, 503, 504})
+    @ValueSource(ints = {301, 400, 401, 403, 405, 408, 409, 429, 500, 502, 503, 504})
     void anyOtherAnswerIsNotRejected(int status) {
         assertThat(HttpStatusException.rejected(failedWith(status, true))).isFalse();
     }

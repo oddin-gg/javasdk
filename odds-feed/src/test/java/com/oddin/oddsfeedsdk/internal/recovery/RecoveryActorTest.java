@@ -3608,12 +3608,12 @@ class RecoveryActorTest {
     /**
      * The client's start, 70 hours old when it is set, lies before the window (three days) five hours on, so the first
      * recovery is clamped to the window. While the API holds the answer the client disables the producer and enables it again: the
-     * lane's gap, which the recovery covers, takes the recovery's start. The API then answers 404 (or 400, as a proxy may): the actor tells the
+     * lane's gap, which the recovery covers, takes the recovery's start. The API then answers 404 with its range answer: the actor tells the
      * machine so, and the recovery asked for again does not ask from the start the API rejected but from the edge as it
      * is a moment on.
      */
     @ParameterizedTest
-    @ValueSource(ints = {400, 404})
+    @ValueSource(ints = {404})
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aStartTheApiAnsweredWithAStatusOfRejectionIsNotAskedAgain(int status) throws InterruptedException {
         var asked = askedAgainAfterARefusalWith(status);
@@ -3626,12 +3626,12 @@ class RecoveryActorTest {
     }
 
     /**
-     * As above, the API answering with a 503, or with no status at all (the call never got an answer): the start is
+     * As above, the API answering with a 400 (as a proxy may), a 503, or with no status at all (the call never got an answer): the start is
      * no rejected one, and the actor does not tell the machine it is. The recovery asked for again asks from the same
      * start.
      */
     @ParameterizedTest
-    @ValueSource(ints = {0, 503})
+    @ValueSource(ints = {0, 400, 503})
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aStartTheApiDidNotRejectIsAskedAgainFromTheSameStart(int status) throws InterruptedException {
         var asked = askedAgainAfterARefusalWith(status);
