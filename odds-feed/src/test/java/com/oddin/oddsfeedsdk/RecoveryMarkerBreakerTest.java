@@ -142,12 +142,12 @@ class RecoveryMarkerBreakerTest {
     }
 
     /**
-     * The only session takes the specified matches of another event than the one asked for: no replay reaches it, and
-     * its own copy of the snapshot complete does. The completion is heard, and is not awaited for ever.
+     * The only session takes the specified matches of another event than the one asked for: no replay can reach it,
+     * so the request is refused before the API is asked, and the caller hears null.
      */
     @Test
     @Timeout(value = 90, threadMode = ThreadMode.SEPARATE_THREAD)
-    void theEventRecoveryOfAnEventNoSessionSubscribesToIsCompleted() throws Exception {
+    void theEventRecoveryOfAnEventNoSessionSubscribesToIsRefused() throws Exception {
         try (var api = FakeRestServer.start()) {
             var feed = feedAgainst(api);
             try {
@@ -158,11 +158,8 @@ class RecoveryMarkerBreakerTest {
                         .build();
                 feed.open();
 
-                var request = requireNonNull(feed.getRecoveryManager().initiateEventOddsMessagesRecovery(2, MATCH));
-                broker().publish(replayOf(request, 2));
-                broker().publish(FeedMessages.snapshotComplete(2, request));
-
-                assertThat(next()).isEqualTo("event recovery completed " + request);
+                assertThat(feed.getRecoveryManager().initiateEventOddsMessagesRecovery(2, MATCH))
+                        .isNull();
             } finally {
                 completionHeard.countDown();
                 release.countDown();

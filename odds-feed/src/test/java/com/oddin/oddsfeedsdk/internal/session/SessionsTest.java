@@ -192,6 +192,19 @@ class SessionsTest {
     }
 
     @Test
+    void theSessionTheRecoveryActorKnowsCarriesItsEvents() {
+        var plan = Sessions.plan(
+                List.of(spec(1, SPECIFIED_MATCHES_ONLY, MATCH, TOURNAMENT), spec(2, LIVE_ONLY)), PRODUCERS, null);
+
+        var specified = plan.sessions().get(0).info();
+        assertThat(specified.events()).containsExactlyInAnyOrder(MATCH, TOURNAMENT);
+        assertThat(specified.receives(MATCH)).isTrue();
+        assertThat(specified.receives(URN.parse("od:match:1"))).isFalse();
+        assertThat(plan.sessions().get(1).info().receives(URN.parse("od:match:1")))
+                .isTrue();
+    }
+
+    @Test
     void aSpecifiedMatchesSessionWithoutEventsIsBoundToTheAlivesOnly() {
         var plan = Sessions.plan(List.of(spec(1, SPECIFIED_MATCHES_ONLY), spec(2, LIVE_ONLY)), PRODUCERS, 4);
 

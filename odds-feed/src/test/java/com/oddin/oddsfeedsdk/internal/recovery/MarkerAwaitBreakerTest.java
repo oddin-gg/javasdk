@@ -6,8 +6,10 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.oddin.oddsfeedsdk.schema.utils.URN;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -289,9 +291,27 @@ class MarkerAwaitBreakerTest {
     // ---- a session that takes the marker and is none the less not the one the replay goes to
 
     @Test
-    void aSessionOfSpecifiedMatchesIsAwaitedForTheMarkerOfAnEventRecoveryOfAnotherEvent() {
+    void aSessionOfSpecifiedMatchesGivenOtherEventsIsNotAwaitedForTheMarkerOfAnEventRecovery() {
         feed.open(HIGH, MessageInterest.HI_PRIORITY_ONLY);
-        feed.open(new SessionInfo(MATCHES, MessageInterest.SPECIFIED_MATCHES_ONLY, true));
+        feed.open(new SessionInfo(
+                MATCHES, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("od:match:2"))));
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), HIGH, MATCHES);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        long request = eventRecovery();
+
+        feed.machine.snapshotComplete(HIGH, PRE, request);
+
+        assertThat(toldCompleted(request))
+                .as("the session holds no replay of the event: its copy of the marker says nothing of it")
+                .isEqualTo(1);
+    }
+
+    @Test
+    void aSessionOfSpecifiedMatchesGivenTheEventIsAwaitedForItsMarker() {
+        feed.open(HIGH, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(MATCHES, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(MATCH)));
         feed.start();
         feed.alive(PRE);
         feed.complete(feed.lastSnapshot(PRE), HIGH, MATCHES);
@@ -353,7 +373,11 @@ class MarkerAwaitBreakerTest {
         feed.close(LOW);
         feed.close(HIGH);
 
-        assertThat(reply).as("the API has not answered").isNotCompleted();
+        assertThat(reply)
+                .as("no session is left to receive it, and the API has not answered")
+                .isCompletedWithValue(null);
+        assertThat(requireNonNull(feed.recoveryStatuses.get(call.requestId())).state())
+                .isEqualTo(EventRecoveryStatus.State.FAILED);
         assertThat(toldCompleted(call.requestId()))
                 .as("nothing says the replay reached anyone")
                 .isZero();
