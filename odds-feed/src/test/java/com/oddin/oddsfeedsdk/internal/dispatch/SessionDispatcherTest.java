@@ -609,13 +609,13 @@ class SessionDispatcherTest {
     }
 
     @Test
-    void aFixtureChangeWithNoEventIdIsReportedAsACacheWriteAndNotRemembered() throws InterruptedException {
+    void aFixtureChangeWithNoEventIdIsUnparsableAndNotRemembered() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         String key = "hi.-.live.fixture_change.-.od:match.198314.-";
         handle(dispatcher, Fixtures.read(FIXTURE_CHANGE).replace(" event_id=\"od:match:198314\"", ""), key);
-        assertThat(failures.next().callback()).isEqualTo("cache write");
+        assertThat(failures.next().callback()).isEqualTo("decode");
         assertThat(listener.messages).isEmpty();
-        assertThat(listener.unparsable).isEmpty();
+        assertThat(listener.unparsable).hasSize(1);
         assertThat(fixtureChanges.size()).as("remembered").isZero();
         assertThat(transport.acked).hasSize(1);
     }
@@ -1324,38 +1324,42 @@ class SessionDispatcherTest {
         assertThat(listener.messages).isEmpty();
     }
 
-    /** A routing key with no event (a dash) is not compared: the message is handled as it was. */
+    /** A routing key with no event names no event to build the callback for: the message is unparsable. */
     @Test
-    void aRoutingKeyThatNamesNoEventIsNotComparedAndIsHandledAsBefore() throws InterruptedException {
+    void aRoutingKeyThatNamesNoEventMakesTheMessageUnparsableAndWritesNoCache() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(dispatcher, withStatus("5", System.currentTimeMillis()), "-.-.-.odds_change.-.-.-.-");
-        assertThat(listener.unparsable).isEmpty();
+        assertThat(listener.unparsable).as("no event to deliver it for").isEmpty();
         assertThat(listener.messages).isEmpty();
-        assertThat(failures.next().callback())
-                .as("there is no event to build it for")
-                .isEqualTo("build");
-        assertThat(facts.facts).hasSize(1);
+        var failure = failures.next();
+        assertThat(failure.callback()).isEqualTo("decode");
+        assertThat(failure.exception()).hasMessageContaining("no usable event");
+        assertThat(facts.facts).as("told to no one").isEmpty();
+        assertThat(dispatcher.unparsable()).isEqualTo(1);
+        assertThat(transport.acked).hasSize(1);
 
         handle(dispatcher, Fixtures.read(BET_STOP));
         assertThat(status((EventMessage<?>) listener.messages.getFirst().message()))
-                .as("its status was written")
-                .isEqualTo(EventStatus.Cancelled);
+                .as("no status was written")
+                .isEqualTo(EventStatus.Finished);
     }
 
-    /** A message with no event id is not compared: it is delivered for the event of its routing key. */
+    /** The schema requires the event id: a message without it is unparsable, whatever event its routing key names. */
     @Test
-    void aMessageThatCarriesNoEventIdIsNotComparedAndIsDeliveredForTheRoutingKeysEvent() {
+    void aMessageThatCarriesNoEventIdIsUnparsableForTheRoutingKeysEvent() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(
                 dispatcher,
                 Fixtures.read(BET_STOP).replace(" event_id=\"od:match:198314\"", ""),
                 routedToAnotherMatch(Fixtures.read(BET_STOP)));
-        assertThat(listener.unparsable).isEmpty();
-        assertThat(listener.messages).hasSize(1);
-        assertThat(((EventMessage<?>) listener.messages.getFirst().message())
-                        .getEvent()
-                        .getId())
+        assertThat(listener.messages).isEmpty();
+        assertThat(listener.unparsable).hasSize(1);
+        assertThat(requireNonNull(listener.unparsable.peek()).getEvent().getId())
                 .isEqualTo(URN.parse("od:match:198315"));
+        var failure = failures.next();
+        assertThat(failure.callback()).isEqualTo("decode");
+        assertThat(failure.exception()).hasMessageContaining("no event id");
+        assertThat(facts.facts).as("told to no one").isEmpty();
     }
 
     /** Ids are compared as the caches key them: as URNs, so leading zeros do not matter. */
@@ -1470,14 +1474,14 @@ class SessionDispatcherTest {
     }
 
     @Test
-    void aCacheWriteThatFailsReachesNoCallbackAndIsReported() throws InterruptedException {
+    void anOddsChangeThatNamesNoEventReachesNoCallbackIsReportedAndTheSessionGoesOn() throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(
                 dispatcher,
                 withStatus("5", System.currentTimeMillis()).replace(" event_id=\"od:match:198314\"", ""),
                 "hi.-.live.odds_change.-.od:match.198314.-");
         assertThat(listener.messages).isEmpty();
-        assertThat(failures.next().callback()).isEqualTo("cache write");
+        assertThat(failures.next().callback()).isEqualTo("decode");
         assertThat(transport.acked).hasSize(1);
         handle(dispatcher, Fixtures.read(BET_STOP));
         assertThat(listener.messages).hasSize(1);
