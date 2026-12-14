@@ -7,8 +7,9 @@ import com.oddin.oddsfeedsdk.mq.entities.UnparsedMessage;
 import java.net.URI;
 
 /**
- * Everything as it arrived: each feed message as its XML class, each API response as its XML class,
- * and each of them as the bytes it came in. The feed's messages are delivered on the thread of the
+ * What arrived and decoded: each feed message as its XML class, each API response as its XML class,
+ * and each of them as the bytes it came in. A delivery that did not decode is not shown here (it goes to
+ * {@code onUnparsableMessage}). The feed's messages are delivered on the thread of the
  * session that received them, before the session's own callback for the message; the API's responses
  * on the feed's events thread (see {@link GlobalEventsListener}), where the responses waiting for a
  * slow callback are bounded by their bytes: past that budget a response is dropped, and counted.
@@ -17,10 +18,11 @@ import java.net.URI;
  * after the call (the message's own callback and the caches are built from them), so changing one, or
  * keeping one to change later, corrupts what the SDK works on. Copy what you need to change.
  *
- * <p>With a high and a low priority session, each {@code snapshot_complete} reaches {@link
- * #onRawFeedMessageReceived} and {@link #onRawFeedMessageBytes} twice, once per session, as each
- * session's queue holds its own copy: the {@code messageInterest} tells the two apart, and a client
- * that counts raw completions counts two per recovery.
+ * <p>Each {@code snapshot_complete} reaches {@link #onRawFeedMessageReceived} and {@link
+ * #onRawFeedMessageBytes} once per session whose queue binds it, as each such queue holds its own copy:
+ * every session does but a specified-matches one without events. With a high and a low priority
+ * session that is twice per recovery; the {@code messageInterest} tells the copies apart, and a client
+ * that counts raw completions must not take them for one.
  */
 public interface OddsFeedExtListener {
     void onRawFeedMessageReceived(

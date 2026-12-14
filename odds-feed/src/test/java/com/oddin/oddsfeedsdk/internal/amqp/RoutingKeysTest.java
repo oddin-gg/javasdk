@@ -26,12 +26,23 @@ class RoutingKeysTest {
                         "-.-.-.alive.#");
     }
 
-    /** The feed publishes the snapshot complete of node id 0 with "-", as it does one of no node id. */
+    /** The feed publishes the snapshot complete of node id 0 with "-", as it does one of no node id (see the negative case below). */
     @Test
     void nodeIdZeroBindsTheSnapshotCompletesOfNoNodeButTheMessagesOfItsOwn() {
         assertThat(RoutingKeys.forSession(MessageInterest.PREMATCH_ONLY, List.of(), 0, true))
                 .containsExactly(
                         "*.pre.*.*.*.*.*.0.#",
+                        "*.pre.*.*.*.*.*.-.#",
+                        "-.-.-.snapshot_complete.-.-.-.-",
+                        "-.-.-.alive.#");
+    }
+
+    /** The feed writes the node segment as digits only for a node id above 0, so "-" is what it sends for a negative one. */
+    @Test
+    void aNegativeNodeIdBindsTheSnapshotCompletesOfNoNodeToo() {
+        assertThat(RoutingKeys.forSession(MessageInterest.PREMATCH_ONLY, List.of(), -3, true))
+                .containsExactly(
+                        "*.pre.*.*.*.*.*.-3.#",
                         "*.pre.*.*.*.*.*.-.#",
                         "-.-.-.snapshot_complete.-.-.-.-",
                         "-.-.-.alive.#");

@@ -105,12 +105,14 @@ Two listeners:
 
 A listener written for 0.0.x compiles unchanged: the 1.0 additions are `default` methods.
 
-A third, optional listener, `OddsFeedExtListener`, sees every feed message and every API response as the
-SDK decoded it, and as bytes. What it is handed is **read-only**: the SDK goes on using the same objects
+A third, optional listener, `OddsFeedExtListener`, sees each feed message that decoded, and each API response that decoded, as the
+SDK decoded it, and as bytes. A delivery that did not decode (it goes to `onUnparsableMessage`) is not shown, and
+an API response is dropped when the events thread is behind past its byte budget or the feed is closing. What it is handed is **read-only**: the SDK goes on using the same objects
 and byte arrays after the call (the message's own callback and the caches are built from them), so a client
 that changes one, or keeps one to change later, corrupts what the SDK works on. Copy what you need to
-change. With a high and a low priority session, each `snapshot_complete` is seen twice, once by each
-(`interest` tells the two apart): a client that counts raw completions counts two per recovery.
+change. Each `snapshot_complete` is seen once per session whose queue binds it, which is every
+session but a specified-matches one without events (`interest` tells them apart): with a high and a low priority
+session a client that counts raw completions counts two per recovery.
 
 Which thread runs what:
 
