@@ -87,6 +87,25 @@ class CompletionCapacityTest {
         assertThat(feed.machine.pendingCompletions()).isEqualTo(2);
     }
 
+    /**
+     * The bound of a machine as it is built is 1024, the number the integration guide promises: with 1023 completions
+     * told and not delivered there is room for one request, and the next is refused.
+     */
+    @Test
+    void theBoundOfADefaultMachineIs1024() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(2, MessageInterest.LOW_PRIORITY_ONLY);
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.completionsTold = 1023;
+
+        assertThat(feed.recoverEvent(PRE)).as("the 1024th is admitted").isNotDone();
+        assertThat(refused(feed.recoverEvent(PRE))).as("the 1025th is refused").isNull();
+        assertThat(feed.machine.pendingCompletions()).isEqualTo(1024);
+    }
+
     /** The bound is the feed's, not a producer's: the other producer's completions fill it too. */
     @Test
     void theBoundIsSharedByTheProducersAndTheRoomOfOneIsFreeForTheOther() {

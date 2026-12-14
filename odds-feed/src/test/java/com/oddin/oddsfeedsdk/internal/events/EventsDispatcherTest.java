@@ -438,6 +438,42 @@ class EventsDispatcherTest {
     }
 
     /**
+     * The completions queued take no room of the control queue's: with more of them queued than the queue's capacity,
+     * a full capacity of ordinary events is still taken, and only the one beyond it is dropped. The completions are
+     * queued first, so that an admission check that counted them would refuse the ordinary events too.
+     */
+    @Test
+    void queuedCompletionsDoNotUseTheCapacityOfOrdinaryEvents() throws InterruptedException {
+        EventsDispatcher dispatcher = dispatcher(null, 3, 10);
+        dispatcher.start();
+        listener.wedge();
+        dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:0"), 0);
+        listener.awaitWedged();
+
+        for (int i = 1; i <= 4; i++) {
+            dispatcher.eventRecoveryCompleted(PRODUCER, URN.parse("od:match:" + i), i);
+        }
+        for (int i = 1; i <= 4; i++) {
+            dispatcher.safetyNetReset(1, PRODUCER, i);
+        }
+        assertThat(dispatcher.controlDropped())
+                .as("only the fourth ordinary event, beyond the three")
+                .isEqualTo(1);
+
+        listener.release();
+        assertThat(listener.take(8))
+                .containsExactly(
+                        "onEventRecoveryCompleted od:match:0 0",
+                        "onEventRecoveryCompleted od:match:1 1",
+                        "onEventRecoveryCompleted od:match:2 2",
+                        "onEventRecoveryCompleted od:match:3 3",
+                        "onEventRecoveryCompleted od:match:4 4",
+                        "onSafetyNetEvent RESET oddsfeed-events",
+                        "onSafetyNetEvent RESET oddsfeed-events",
+                        "onSafetyNetEvent RESET oddsfeed-events");
+    }
+
+    /**
      * The second design review's case: behind a wedge, a producer goes down, the connection is lost,
      * the producer is down for the loss, the connection comes back and the producer up. Each slot's
      * newest is heard where it was reported, so the client hears the connection lost before the
