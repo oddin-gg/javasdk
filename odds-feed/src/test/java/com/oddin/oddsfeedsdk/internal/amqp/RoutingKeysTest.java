@@ -26,6 +26,17 @@ class RoutingKeysTest {
                         "-.-.-.alive.#");
     }
 
+    /** The feed publishes the snapshot complete of node id 0 with "-", as it does one of no node id. */
+    @Test
+    void nodeIdZeroBindsTheSnapshotCompletesOfNoNodeButTheMessagesOfItsOwn() {
+        assertThat(RoutingKeys.forSession(MessageInterest.PREMATCH_ONLY, List.of(), 0, true))
+                .containsExactly(
+                        "*.pre.*.*.*.*.*.0.#",
+                        "*.pre.*.*.*.*.*.-.#",
+                        "-.-.-.snapshot_complete.-.-.-.-",
+                        "-.-.-.alive.#");
+    }
+
     @Test
     void specifiedMatchesBindOneKeyPerEvent() {
         assertThat(RoutingKeys.forSession(
