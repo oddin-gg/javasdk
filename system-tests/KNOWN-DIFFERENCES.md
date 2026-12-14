@@ -157,9 +157,10 @@ refusing it, so it is no difference (NEXT.md section 13, 2026-09-28).
   the global listener, `onCallbackFailure`, flagged as coming from client code. A failure of the
   SDK's own after the decode, in the cache write or the build, goes to the same hook, flagged as
   the SDK's, and reaches no session callback. The unparsable callback is only for a message that
-  did not decode, was over the maximum message size (KD-41), or names another event in its
-  routing key than in its body (the callback and the caches would not be for one event), which
-  also reach the hook (section 4, Delivery).
+  did not decode, was over the maximum message size (KD-41), or is a message of an event that
+  names no event id, no usable event in its routing key, or another event in its routing key than
+  in its body (the callback and the caches would not be for one event), which also reach the hook
+  (section 4, Delivery).
 - **Why:** A client bug shows up as a feed problem. A client that counts unparsable messages to
   see the SDK's own failures hears of them on the global listener instead.
 - **Pinned by:** `ThrowingCallbackScenarioIT.aCallbackThatThrowsDoesNotStopTheSession`

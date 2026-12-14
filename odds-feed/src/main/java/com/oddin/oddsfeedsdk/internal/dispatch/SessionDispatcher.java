@@ -105,8 +105,8 @@ public final class SessionDispatcher implements AutoCloseable {
     private static final Duration POLL = Duration.ofSeconds(1);
     /** How long close() waits for a callback to end; a feed closing gives every session one deadline instead. */
     private static final Duration CLOSE_WAIT = Duration.ofSeconds(5);
-    /** How much of a routing key a failure's text shows; the broker allows 255 bytes of it. */
-    private static final int ROUTING_KEY_SHOWN = 100;
+    /** How much of a routing key or an event id a failure's text shows; the broker allows 255 bytes of a key. */
+    private static final int TEXT_SHOWN = 100;
 
     private final int id;
     private final OddsFeedSession session;
@@ -473,36 +473,47 @@ public final class SessionDispatcher implements AutoCloseable {
     }
 
     /**
-     * Whether the message names an event other than its routing key does. The callback is built for the event of the
-     * route and the caches are written for the one of the message, so a message whose two disagree would reach the
-     * client under one event and write another's caches: it is unparsable, reported as any other, and handled no
-     * further, so the recovery actor hears nothing of it either. An id that is no URN names no event, so it
-     * disagrees with a route that names one. A route with no event, or a message with no event id (a snapshot
-     * complete, an alive), is not compared. The ids are compared as URNs, as the caches key them: {@code 007} is
-     * {@code 7}, and the prefix and the type are compared as they are written.
+     * Whether the message of an event family does not name, with its routing key and its payload both, one event. The
+     * callback is built for the event of the route and the caches are written for the one of the payload, so a message
+     * whose two disagree would reach the client under one event and write another's caches. The schema requires the
+     * payload's event id, and the route is the only other source of the event, so a route that names no usable event,
+     * a payload with no id or one that is no URN, and two ids that differ are all unparsable: reported as any other,
+     * handled no further, so that no cache is written, no typed callback is called and the recovery actor hears
+     * nothing of it either. The ids are compared as URNs, as the caches key them: {@code 007} is {@code 7}, and the
+     * prefix and the type are compared as they are written. An alive and a snapshot complete name no event and are
+     * not compared. The failure quotes the broker's text only as far as {@link #TEXT_SHOWN} characters.
      */
     private boolean namesAnotherEvent(BasicMessage message, RoutingKeyInfo route) {
+        if (message instanceof OFAlive || message instanceof OFSnapshotComplete) {
+            return false;
+        }
         URN routed = route.getEventId();
         String carried = eventId(message);
-        if (routed == null || carried == null) {
-            return false;
+        if (routed == null) {
+            return noSingleEvent("the routing key names no usable event: " + shown(route.getFullRoutingKey()));
+        }
+        if (carried == null) {
+            return noSingleEvent(
+                    "the message names no event id, and the routing key names " + shown(routed.toString()));
         }
         URN named;
         try {
             named = URN.parse(carried);
         } catch (RuntimeException notAnId) {
-            sdkFailed(
-                    "decode",
-                    new IllegalArgumentException(
-                            "the message's event id is no URN, and the routing key names " + routed, notAnId));
-            return true;
+            // the parse failure quotes the whole id, so it is not kept as the cause
+            return noSingleEvent("the message's event id is no URN: " + shown(carried) + ", and the routing key names "
+                    + shown(routed.toString()));
         }
         if (routed.equals(named)) {
             return false;
         }
-        sdkFailed(
-                "decode",
-                new IllegalArgumentException("the routing key names " + routed + " and the message names " + named));
+        return noSingleEvent("the routing key names " + shown(routed.toString()) + " and the message names "
+                + shown(named.toString()));
+    }
+
+    /** Reports a message that does not name one event as a failed decode; always true. */
+    private boolean noSingleEvent(String why) {
+        sdkFailed("decode", new IllegalArgumentException(why));
         return true;
     }
 
@@ -660,17 +671,24 @@ public final class SessionDispatcher implements AutoCloseable {
 
     /**
      * Why a delivery has no body, and on which routing key, in one line: the key is the broker's, so its
-     * control characters are replaced and it is cut at {@link #ROUTING_KEY_SHOWN} characters.
+     * control characters are replaced and it is cut at {@link #TEXT_SHOWN} characters.
      */
     private static String noBody(RawDelivery delivery, RoutingKeyInfo route) {
         var why = delivery.oversized()
                 ? "a message of " + delivery.size() + " bytes, over the maximum message size"
                 : requireNonNull(delivery.refusal());
-        var key = route.getFullRoutingKey();
+        return why + ", on " + shown(route.getFullRoutingKey());
+    }
+
+    /**
+     * Text of the broker's in one line of a failure: control characters are replaced and it is cut at
+     * {@link #TEXT_SHOWN} characters.
+     */
+    private static String shown(String text) {
         var shown = new StringBuilder();
-        key.codePoints().limit(ROUTING_KEY_SHOWN).forEach(c -> shown.appendCodePoint(lineBreaking(c) ? '?' : c));
-        var cut = key.codePointCount(0, key.length()) > ROUTING_KEY_SHOWN;
-        return why + ", on " + shown + (cut ? "..." : "");
+        text.codePoints().limit(TEXT_SHOWN).forEach(c -> shown.appendCodePoint(lineBreaking(c) ? '?' : c));
+        var cut = text.codePointCount(0, text.length()) > TEXT_SHOWN;
+        return shown + (cut ? "..." : "");
     }
 
     /** Whether the character ends a line or is a control one: either lets a text pose as a line of its own. */
