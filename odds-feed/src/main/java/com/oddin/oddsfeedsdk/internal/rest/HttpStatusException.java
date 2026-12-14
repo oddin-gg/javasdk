@@ -52,19 +52,20 @@ public final class HttpStatusException extends IOException {
     }
 
     /**
-     * Whether the API rejected the request itself as one it does not take: a 404 that gives its range answer ("Supported
-     * is only 3 day range", for a start before the window), or a 400. A request that asks for the same would be rejected
-     * again. Any other 404 is not: the API answers it also for an unknown product, and for a {@code NotFound} or an
-     * {@code InvalidArgument} it passes on from further down, which may clear, so such a request keeps its start (a
-     * 404 with no body, or one that cannot be read, is of that kind). A 400, as a proxy in front of the API may
-     * answer, is taken as rejected. Not a 401 or 403 (the access token, or a quota), a 408 or 429 (not now), nor a 5xx
-     * or a failure with no answer, where the API may have taken the request. The range answer says nothing of a request
-     * that asks for no start, such as one for an event: the caller tells which requests it asks of.
+     * Whether the API rejected the request as one that asks from a start outside its range: only a 404 that gives the
+     * range answer ("Supported is only 3 day range", for a start before the window). A request that asks for the same
+     * would be rejected again. Nothing else is: not a 400, which a proxy in front of the API or a malformed parameter
+     * answers as well, and which says nothing of the start; not any other 404, which the API answers also for an unknown
+     * product and for a {@code NotFound} or an {@code InvalidArgument} it passes on from further down, and which may
+     * clear (a 404 with no body, or one that cannot be read, is of that kind); not a 401 or 403 (the access token, or a
+     * quota), a 408 or 429 (not now), nor a 5xx or a failure with no answer, where the API may have taken the request.
+     * All of them keep the start. The range answer says nothing of a request that asks for no start, such as one for an
+     * event: the caller tells which requests it asks of.
      */
     public static boolean rejected(@Nullable Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof HttpStatusException answer) {
-                return answer.status == 400 || (answer.status == 404 && answer.rangeAnswer);
+                return answer.status == 404 && answer.rangeAnswer;
             }
         }
         return false;

@@ -53,7 +53,7 @@ class RejectedStartBreakerTest {
      * request (404) while the producer is disabled: the reissue after the enable must not ask from that start.
      */
     @ParameterizedTest
-    @ValueSource(ints = {400, 404})
+    @ValueSource(ints = {404})
     @Timeout(60)
     void aStartTheApiRejectedIsNotAskedAgainFromADisabledStartThatKeptIt(int status) {
         var split = new Harness(Harness.settings(), false, 60);

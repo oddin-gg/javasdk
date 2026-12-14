@@ -1009,14 +1009,28 @@ class ApiClientTest {
     }
 
     /** The API answers a recovery from a start outside its range with a 404: not retried, and rejected for the machine. */
-    @ParameterizedTest
-    @ValueSource(ints = {400, 404})
-    void aRecoveryFromAStartTheApiRejectsFailsAsRejected(int status) {
+    @Test
+    void aRecoveryFromAStartTheApiRejectsFailsAsRejected() {
         ApiClient client = client(b -> b);
-        api.respond(PRODUCER_RECOVERY, status, "Supported is only 3 day range");
+        api.respond(PRODUCER_RECOVERY, 404, "Supported is only 3 day range");
         assertThatThrownBy(() -> client.postRecovery("pre", 1, Instant.ofEpochMilli(1_000L)))
                 .isInstanceOf(ApiException.class)
                 .satisfies(e -> assertThat(HttpStatusException.rejected(e)).isTrue());
+        assertThat(api.requests("POST", PRODUCER_RECOVERY)).as("a 4xx is final").hasSize(1);
+    }
+
+    /** A 400 is not the range answer, whatever its body: not rejected, so the recovery keeps its start. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "Bad Request", "Supported is only 3 day range"})
+    void aFourHundredOfARecoveryIsNotRejected(String body) {
+        ApiClient client = client(b -> b);
+        api.respond(PRODUCER_RECOVERY, 400, body);
+        assertThatThrownBy(() -> client.postRecovery("pre", 1, Instant.ofEpochMilli(1_000L)))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> {
+                    assertThat(HttpStatusException.statusOf(e)).isEqualTo(400);
+                    assertThat(HttpStatusException.rejected(e)).isFalse();
+                });
         assertThat(api.requests("POST", PRODUCER_RECOVERY)).as("a 4xx is final").hasSize(1);
     }
 
