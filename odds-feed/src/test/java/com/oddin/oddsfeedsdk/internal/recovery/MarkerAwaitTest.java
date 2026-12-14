@@ -173,6 +173,45 @@ class MarkerAwaitTest {
         assertThat(feed.snapshots(PRE)).as("timed out and asked for again").hasSize(2);
     }
 
+    /**
+     * The first marker of a session is a sign of life for an event recovery too: a marker taken just before the
+     * deadline leaves the session whose copy is still on its way as long as the silence has always been allowed from
+     * there. The producer's recovery's counterpart is {@link #theFirstMarkerOfASessionPutsOffTheDeadlineForTheOthers}.
+     */
+    @Test
+    void theFirstMarkerOfASessionPutsOffTheDeadlineOfAnEventRecoveryForTheOthers() {
+        producerUp();
+        long request = eventRecovery();
+        var almost = Harness.settings().snapshotCompleteTimeout().minusSeconds(10);
+        feed.runWithAlives(almost);
+        feed.machine.snapshotComplete(HIGH, PRE, request);
+        feed.runWithAlives(almost);
+
+        assertThat(state(request))
+                .as("not timed out: the deadline began at the marker")
+                .isEqualTo(EventRecoveryStatus.State.PENDING);
+
+        feed.machine.snapshotComplete(LOW, PRE, request);
+
+        assertThat(state(request)).isEqualTo(EventRecoveryStatus.State.COMPLETED);
+        assertThat(feed.events).filteredOn(completed(request)::equals).hasSize(1);
+    }
+
+    /** A session's second marker is no sign of life for an event recovery's other sessions either. */
+    @Test
+    void aSecondMarkerOfTheSameSessionDoesNotPutOffTheDeadlineOfAnEventRecovery() {
+        producerUp();
+        long request = eventRecovery();
+        var almost = Harness.settings().snapshotCompleteTimeout().minusSeconds(10);
+        feed.runWithAlives(almost);
+        feed.machine.snapshotComplete(HIGH, PRE, request);
+        feed.runWithAlives(almost);
+        feed.machine.snapshotComplete(HIGH, PRE, request);
+        feed.runWithAlives(Duration.ofSeconds(30));
+
+        assertThat(state(request)).isEqualTo(EventRecoveryStatus.State.TIMED_OUT);
+    }
+
     @Test
     void aCopyThatNeverComesTimesTheEventRecoveryOutAndNothingIsTold() {
         producerUp();
@@ -260,11 +299,30 @@ class MarkerAwaitTest {
         var recovery = feed.lastSnapshot(PRE);
         feed.complete(recovery, HIGH);
 
+        var snapshots = feed.snapshots(PRE).size();
+
+        var abandoned = feed.counters.abandoned.get();
+        var completed = feed.counters.completed.get();
+
         feed.machine.channelLost(LOW, 1);
+        assertThat(feed.counters.abandoned.get()).as("given up with the queue").isEqualTo(abandoned + 1);
         feed.machine.snapshotComplete(LOW, PRE, recovery.requestId());
 
         assertThat(feed.producers.isProducerDown(PRE)).isTrue();
         assertThat(feed.statuses(PRE)).as("no up told").allMatch(ProducerStatusChange::down);
+        // the producer is down for the lost queue's gap whether or not the recovery was given up: that it was
+        // shows in the recovery not completing on the marker, and in the new queue being asked for what it missed
+        assertThat(feed.counters.completed.get())
+                .as("not completed on the marker")
+                .isEqualTo(completed);
+        feed.machine.channelReopened(LOW, 2);
+        feed.alive(PRE);
+        assertThat(feed.snapshots(PRE).size())
+                .as("a new snapshot is asked for after the reopen: the first was given up")
+                .isGreaterThan(snapshots);
+        assertThat(feed.lastSnapshot(PRE).requestId())
+                .as("not the one that was given up")
+                .isNotEqualTo(recovery.requestId());
     }
 
     // ---- row 4: a marker taken twice
