@@ -46,7 +46,8 @@ public final class RoutingKeys {
             }
         }
         if (withSnapshotComplete) {
-            // the feed publishes node id 0 as it does no node id: with "-"
+            // the feed writes the node segment as digits only for a node id above 0, else as "-": so for
+            // 0 and for a negative id alike
             keys.add(SNAPSHOT_COMPLETE_PREFIX + "-.-.-." + (nodeId == null || nodeId <= 0 ? "-" : nodeId));
         }
         if (interest != MessageInterest.SYSTEM_ALIVE_ONLY) {
