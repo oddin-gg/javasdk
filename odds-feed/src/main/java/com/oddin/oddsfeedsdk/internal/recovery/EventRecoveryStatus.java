@@ -25,12 +25,15 @@ public record EventRecoveryStatus(
     public enum State {
         /** Asked for, and its snapshot complete not seen by every session that awaits it yet. */
         PENDING,
-        /** Every session that awaits it has seen its snapshot complete, and there was one to see it. */
+        /**
+         * Every session that awaits it has seen its snapshot complete, and there was one to see it. Only the sessions
+         * that can receive the event are awaited: one of specified matches only, given other events, is not.
+         */
         COMPLETED,
         /**
          * The API did not accept it, its snapshot complete went with a lost queue, a session
          * discarded its snapshot while the client had the producer disabled, no session awaited its
-         * snapshot complete, or the feed closed first.
+         * snapshot complete, every session that could receive the event closed, or the feed closed first.
          */
         FAILED,
         /**

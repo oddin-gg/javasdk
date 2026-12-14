@@ -532,7 +532,11 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   Behaviour that stays: "an event recovery asked for before it is not accepted (null), since no
   queue exists yet for its messages"). The Go SDK refuses too, with an error saying the manager is
   not open, which a caller may retry. After `open()` a request is refused, null at once, while
-  the connection is down or with 128 of the producer's event recoveries in flight. While a
+  the connection is down, with 128 of the producer's event recoveries in flight, or when no session
+  can receive the event: every session that receives the producer is of specified matches only and
+  none was given the event, so nothing would deliver its messages. An event recovery waits only for
+  the sessions that can receive the event, so a session that was given other events neither holds
+  it back nor fails it. While a
   session's channel is lost or being reset it is held, and sent only if the channel is back before
   the caller's wait, the HTTP timeout and a second, ends; otherwise the caller gets null and it is
   not sent. A request already on its way to the API when that wait ends can still be accepted:

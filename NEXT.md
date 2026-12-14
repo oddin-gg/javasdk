@@ -956,7 +956,12 @@ and REST workers post facts to it; it decides and posts work out.
   before it - is still asked for, and its caller still hears its request id once the API
   accepts it, as in 0.0.x, but it ends as `FAILED`, with no completion reported, and counts
   as abandoned. One a session saw before it closed completes when the last one awaited
-  closes.
+  closes. An event recovery waits only for the sessions that can receive the event: those that
+  receive its producer and are not of specified matches only, or are and were given the event
+  (the events count for that interest alone). A snapshot complete, a lost queue or a reset of
+  any other session neither completes, fails, defers nor delays it. With no such session the request is
+  refused before the API is asked (null, counted as refused, a throttled warning in the log), and when
+  the last of them closes before one took its snapshot complete it ends as `FAILED`.
 - Requests for one producer are coalesced: while a recovery is in flight, further
   triggers join it instead of issuing a second one, and their reasons are recorded. A
   recovery covers the gaps open when it was asked for; a gap that opens while it is in
@@ -1026,8 +1031,8 @@ and REST workers post facts to it; it decides and posts work out.
 - Each event recovery has a status by its request id, as in the Go SDK: pending from
   the request, then completed, failed or timed out. Failed means the API refused it, its
   `snapshot_complete` went with a lost queue, a session discarded its snapshot while the client had
-  the producer disabled, no session awaited its `snapshot_complete` (above), or the feed closed
-  first; timed out means
+  the producer disabled, no session awaited its `snapshot_complete` (above), every session that could receive
+  the event closed, or the feed closed first; timed out means
   nothing of its snapshot, nor of what queues ahead of it, came for five minutes after the
   API accepted it or after the last of it came. Unlike the Go
   SDK, a producer going down for another reason fails none, since its snapshot can still
