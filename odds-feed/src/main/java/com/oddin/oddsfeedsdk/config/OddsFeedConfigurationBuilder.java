@@ -206,11 +206,14 @@ public final class OddsFeedConfigurationBuilder {
     /**
      * How many unacknowledged messages the broker hands each session. 200 unless set. New in 1.0.
      *
-     * <p>A session holds at most this many messages, so its memory is at most this times the
-     * {@linkplain #setMaxMessageSize maximum message size}, and one oversized body more while the
-     * AMQP client reads it. Each gzip body being decoded, on a consumer thread of the connection,
-     * holds up to twice the maximum message size more for the moment it takes: the buffer it grows
-     * and the copy it is trimmed to.
+     * <p>The messages the SDK has queued for a session are at most this many, so they hold at most
+     * this times the {@linkplain #setMaxMessageSize maximum message size}. The AMQP client holds a
+     * body before the SDK sees its size, though, up to its inbound limit of 64 MiB (or the maximum
+     * message size and 1 MiB, if more), so the worst case for a session is this times that limit:
+     * 200 times 64 MiB with the defaults, if the broker sent bodies of that size while the session's
+     * consumer thread was behind. Each gzip body being decoded, on a consumer thread of the
+     * connection, holds up to twice the maximum message size more for the moment it takes: the buffer
+     * it grows and the copy it is trimmed to.
      *
      * <p>A queue length limit the broker's operator sets counts only ready messages, not the
      * unacknowledged ones held under this prefetch. It decides how much backlog a session that falls

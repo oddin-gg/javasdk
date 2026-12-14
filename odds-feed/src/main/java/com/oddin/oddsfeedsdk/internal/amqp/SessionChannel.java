@@ -524,7 +524,8 @@ final class SessionChannel implements SessionTransport {
                         if (RoutingKeys.isSnapshotComplete(envelope.getRoutingKey())) {
                             // the one refusal a waiter cannot be left to: the recovery machine waits for this
                             // queue's copy of the snapshot complete, which is gone. It is a lost queue, as one the
-                            // broker took, which gives up what waited for it and asks again of the new one
+                            // broker took: a producer's recovery that waited for it is given up and asked for again
+                            // of the new one, an event recovery that did ends FAILED and the client asks again
                             taken(epochOfChannel);
                         }
                     } else if (offered == SessionQueue.Offer.QUEUED) {

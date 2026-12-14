@@ -105,6 +105,13 @@ Two listeners:
 
 A listener written for 0.0.x compiles unchanged: the 1.0 additions are `default` methods.
 
+A third, optional listener, `OddsFeedExtListener`, sees every feed message and every API response as the
+SDK decoded it, and as bytes. What it is handed is **read-only**: the SDK goes on using the same objects
+and byte arrays after the call (the message's own callback and the caches are built from them), so a client
+that changes one, or keeps one to change later, corrupts what the SDK works on. Copy what you need to
+change. With a high and a low priority session, each `snapshot_complete` is seen twice, once by each
+(`interest` tells the two apart): a client that counts raw completions counts two per recovery.
+
 Which thread runs what:
 
 - A session's callbacks run on a thread of that session, `oddsfeed-session-<id>`, one message at
@@ -220,19 +227,26 @@ Before you take the feed to production:
       condition on the prefetch, and a limit above the prefetch does not prevent the loss: it decides
       how much backlog a session that falls behind can build before the broker drops its oldest
       messages. The SDK does not see those messages unless the session falls behind enough to be
-      reported as delayed; a later release recovers them. Ask for the limit that applies to you and
-      keep your listeners fast enough for it.
-- [ ] **A memory budget per session.** A session holds at most `prefetch` messages, each at most
-      `maximumMessageSize`, so its queue holds at most their product: 200 x 1 MiB = 200 MiB by
-      default. On top of that the AMQP client assembles a body before the SDK can see its size, up
-      to its own inbound limit of `max(64 MiB, maximumMessageSize + 1 MiB)` per channel, so one
-      oversized body can be held briefly on each channel: 64 MiB by default, so 264 MiB per session
-      with the defaults. A body over the maximum is not decoded, is counted, and is reported as
-      unparsable; the limit sits above the maximum on purpose, so an oversized message is counted
-      instead of closing the connection. The SDK's own alive channel has the same inbound limit.
-      Size the heap for all sessions together. These are ceilings for the worst case, not what a
-      feed of ordinary messages uses, and the numbers move with `setAmqpPrefetch` (1 to 10 000) and
-      `setMaxMessageSize`.
+      reported as delayed; a later release recovers them. Each session's queue also takes its own
+      copy of a recovery's `snapshot_complete` (an event recovery adds one to every bound queue), and
+      in a queue at the limit that copy takes a place and evicts the oldest ready message like any
+      newer message does. The recovery still completes once the session takes its copy, so
+      `COMPLETED` and the producer's up do not mean that no message was lost to the length limit.
+      Ask for the limit that applies to you and keep your listeners fast enough for it.
+- [ ] **A memory budget per session.** The broker hands a session at most `prefetch` unacknowledged
+      messages. The ones the SDK has queued are at most `maximumMessageSize` each, so they hold at
+      most 200 x 1 MiB = 200 MiB by default. But the AMQP client assembles a body, and queues it for the
+      session's consumer thread, before the SDK can see its size, and it accepts one of up to
+      `max(64 MiB, maximumMessageSize + 1 MiB)` (its inbound limit; the alive channel has the same).
+      So the worst case is the prefetch times that limit: 200 x 64 MiB = 12 800 MiB (12.5 GiB) per
+      session with the defaults, if the broker sent bodies of that size back to back while the
+      session's consumer thread was behind. A body over the maximum is not decoded, is counted, and
+      is reported as unparsable; the limit sits above the maximum on purpose, so an oversized
+      message is counted instead of closing the connection. The ceiling is not a figure for a feed
+      of ordinary messages, which are far smaller, but it is what the settings allow: size the heap for
+      all sessions together, and lower `setAmqpPrefetch` (1 to 10 000) to lower it, or ask the broker's
+      operator for the largest body it publishes. Each gzip body being decoded adds up to twice
+      `maximumMessageSize` on a consumer thread of the connection for the moment it takes.
 - [ ] **Your IP address and token allowed by Oddin**, for the API and the broker.
 - [ ] **Resume points saved and restored** ([above](#resuming-after-a-restart)).
 - [ ] **Listeners that do not block.** A callback holds its session; watch `getHealth()` and
@@ -264,14 +278,19 @@ What is ordered against what, for a client that buffers live messages until the 
 
 - The up of `onProducerStatusChange` after a recovery, and `onEventRecoveryCompleted` for an event
   recovery, are called only after **every session has returned from the callback of every message of that
-  recovery that it took**. The feed sends a recovery's messages, then a `snapshot_complete`. Every session
+  recovery that it took before the recovery's `snapshot_complete`**. The feed sends a recovery's messages,
+  then a `snapshot_complete`. Every session
   that can receive the recovery, the low priority session next to a high priority one included, is bound to
   the `snapshot_complete` too, so each session's queue holds its own copy right behind the recovery's
   messages that queue took. A session hands its copy to the SDK when its thread takes it from the queue,
   which is after the callbacks of every message before it have returned, and the SDK waits for the copy of
   every session that was open and could receive the recovery when it was asked for. So nothing is judged by
   a clock, and nothing is waited for longer than the sessions' own callbacks take: the producer is up, and an
-  event recovery completes, when the last session has got to its copy. A session bound to the alives alone (a
+  event recovery completes, when the last session has got to its copy. This holds for what the feed sent
+  before the `snapshot_complete`, not for the whole of the request: the feed can publish an ordinary
+  `snapshot_complete` when the request's recovery deadline passes, or when part of the request failed,
+  while replay of it is still on its way or is missing, and the SDK cannot tell that one from a full one.
+  The up, and `onEventRecoveryCompleted`, can then come before a late replay message of the same request. A session bound to the alives alone (a
   specified matches session with no events) is not waited for, as no replay reaches it. Nor is a session opened
   after the request: the recovery that covers what it missed is its own.
 - A session that closes, or whose queue is lost (a channel the broker took, a reset of the safety net), leaves

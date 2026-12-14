@@ -327,7 +327,10 @@ class SessionsTest {
                 .toList();
     }
 
-    /** 0.0.x's {@code OddsFeed.generateKeys}, line by line, for one of the feed's sessions. */
+    /**
+     * 0.0.x's {@code OddsFeed.generateKeys} for one of the feed's sessions: the keys as 0.0.x bound them, but for
+     * the low priority session beside a high priority one, which 1.0 binds to the snapshot completes too.
+     */
     private static List<String> legacyKeys(SessionSpec it, @Nullable Integer nodeId) {
         var snapshotRoutingKey = String.format("-.-.-.snapshot_complete.-.-.-.%s", nodeId == null ? "-" : nodeId);
         var sessionRoutingKeys = new LinkedHashSet<String>();
