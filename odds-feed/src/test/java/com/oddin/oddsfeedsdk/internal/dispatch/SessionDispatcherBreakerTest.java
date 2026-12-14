@@ -1,6 +1,5 @@
 package com.oddin.oddsfeedsdk.internal.dispatch;
 
-import static com.oddin.oddsfeedsdk.internal.message.MessageWorld.MATCH;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -17,7 +16,6 @@ import com.oddin.oddsfeedsdk.internal.amqp.RawDelivery;
 import com.oddin.oddsfeedsdk.internal.amqp.SessionQueue;
 import com.oddin.oddsfeedsdk.internal.amqp.SessionTransport;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
-import com.oddin.oddsfeedsdk.internal.clock.SplitClock;
 import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.internal.events.EventsDispatcher;
 import com.oddin.oddsfeedsdk.internal.message.MessageWorld;
@@ -52,7 +50,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -68,7 +65,6 @@ import org.junit.jupiter.params.provider.ValueSource;
  * recovery actor hears, what the caches hold when the callback runs, and that nothing a step or a
  * callback throws stops the session.
  */
-@SuppressWarnings({"UnusedMethod", "UnusedVariable"})
 class SessionDispatcherBreakerTest {
 
     private static final long WAIT_SECONDS = 10;
@@ -79,8 +75,6 @@ class SessionDispatcherBreakerTest {
 
     private static final String BET_STOP = "feed/bet_stop/bet_stop_all_groups.xml";
     private static final String FIXTURE_CHANGE = "feed/fixture_change/fixture_change.xml";
-    private static final String SUMMARY = "/v1/sports/en/sport_events/" + MATCH + "/summary";
-    private static final String TOURNAMENT = "od:tournament:1042";
 
     private final MessageWorld world = MessageWorld.start();
     private final Failures failures = new Failures();
@@ -97,8 +91,6 @@ class SessionDispatcherBreakerTest {
     private long tag;
     /** The epoch of the channel the next delivery comes from. */
     private long epoch;
-
-    private Instant lastReceived = Instant.EPOCH;
 
     SessionDispatcherBreakerTest() {
         events.start();
@@ -154,7 +146,7 @@ class SessionDispatcherBreakerTest {
         return xml.replace("od:match:198314", id);
     }
 
-    private void assertNothingDeliveredNothingCached(SessionDispatcher dispatcher) {
+    private void assertNothingDeliveredNothingCached() {
         assertThat(listener.messages).as("no typed callback").isEmpty();
         assertThat(fixtureChanges.size()).as("fixture change memory").isZero();
         assertThat(facts.facts).as("no recovery fact").isEmpty();
@@ -167,7 +159,7 @@ class SessionDispatcherBreakerTest {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(dispatcher, withId(xml, id), routeOf(xml));
         assertThat(listener.unparsable).as("unparsable").hasSize(1);
-        assertNothingDeliveredNothingCached(dispatcher);
+        assertNothingDeliveredNothingCached();
         assertThat(transport.acked).hasSize(1);
     }
 
@@ -178,7 +170,7 @@ class SessionDispatcherBreakerTest {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(dispatcher, withId(xml, id), routeOf(xml));
         assertThat(listener.unparsable).as("unparsable").hasSize(1);
-        assertNothingDeliveredNothingCached(dispatcher);
+        assertNothingDeliveredNothingCached();
     }
 
     /** The payload names an event by non-ASCII digits: the same URN as the route's, so the same event for both. */
@@ -229,6 +221,14 @@ class SessionDispatcherBreakerTest {
                 withId(Fixtures.read(BET_STOP), "od:match:9223372036854775807"),
                 "hi.-.live.bet_stop.-.od:match.9223372036854775807.-");
         assertThat(listener.unparsable).isEmpty();
+        assertThat(listener.messages).extracting(Received::callback).containsExactly("onBetStop");
+        assertThat(((EventMessage<?>) listener.messages.getFirst().message())
+                        .getEvent()
+                        .getId())
+                .as("the event both ids name")
+                .hasToString("od:match:9223372036854775807");
+        assertThat(dispatcher.sdkFailures()).as("no failure of the SDK's").isZero();
+        assertThat(dispatcher.unparsable()).isZero();
         assertThat(transport.acked).hasSize(1);
     }
 
@@ -378,6 +378,9 @@ class SessionDispatcherBreakerTest {
                         "onRawFeedMessageReceived OFBetStop ALL hi.-.live.bet_stop.-.od:match.198315.-",
                         "onRawFeedMessageBytes bet_stop ALL");
         assertThat(listener.unparsable).hasSize(1);
+        assertThat(listener.unparsable.peek().getRawMessage())
+                .as("the bytes of the body are given, as the FAQ says")
+                .isEqualTo(Fixtures.read(BET_STOP).getBytes(StandardCharsets.UTF_8));
     }
 
     // -- invariant 2: as an undecodable body does
@@ -394,9 +397,14 @@ class SessionDispatcherBreakerTest {
             int unparsableCallbacks,
             List<String> failureCallbacks) {}
 
-    private Seen seen(SessionDispatcher dispatcher) {
+    /** What the dispatcher did, once the {@code expectedFailures} failures it reports have reached the global listener. */
+    private Seen seen(SessionDispatcher dispatcher, int expectedFailures) throws InterruptedException {
+        // a failure is reported on the events dispatcher's thread: wait for each, so none arrives after forget()
         var failed = new ArrayList<String>();
-        failures.failures.forEach(failure -> failed.add(failure.callback() + " " + failure.clientCode()));
+        for (int i = 0; i < expectedFailures; i++) {
+            var failure = failures.next();
+            failed.add(failure.callback() + " " + failure.clientCode());
+        }
         return new Seen(
                 List.copyOf(facts.facts),
                 List.copyOf(facts.marks),
@@ -422,8 +430,7 @@ class SessionDispatcherBreakerTest {
     }
 
     private static Stream<Arguments> scenarios() {
-        // the message and whether its producer is enabled
-        return Stream.of(Arguments.of("replay odds change", ODDS_CHANGE), Arguments.of("live bet stop", BET_STOP));
+        return Stream.of(Arguments.of("odds change", ODDS_CHANGE), Arguments.of("bet stop", BET_STOP));
     }
 
     /**
@@ -433,21 +440,21 @@ class SessionDispatcherBreakerTest {
      */
     @ParameterizedTest(name = "{0}")
     @MethodSource("scenarios")
-    void aMismatchIsToTheRecoveryWhatAnUndecodableBodyIs(String name, String fixture) {
+    void aMismatchIsToTheRecoveryWhatAnUndecodableBodyIs(String name, String fixture) throws InterruptedException {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         String xml = live(fixture);
         String route = "hi.-.live.odds_change.-.od:match.198315.-";
 
         handle(dispatcher, "<not-a-feed-message", route);
         handle(dispatcher, FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST));
-        Seen undecodable = seen(dispatcher);
+        Seen undecodable = seen(dispatcher, 1);
         forget();
         long unparsableBefore = dispatcher.unparsable();
         long handledBefore = dispatcher.handled();
 
         handle(dispatcher, xml, route);
         handle(dispatcher, FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST));
-        Seen mismatch = seen(dispatcher);
+        Seen mismatch = seen(dispatcher, 1);
 
         assertThat(mismatch.facts()).as("facts").isEqualTo(undecodable.facts());
         assertThat(mismatch.marks()).as("marks").isEqualTo(undecodable.marks());
@@ -457,6 +464,9 @@ class SessionDispatcherBreakerTest {
         assertThat(mismatch.unparsableCallbacks())
                 .as("unparsable callbacks")
                 .isEqualTo(undecodable.unparsableCallbacks());
+        assertThat(undecodable.failureCallbacks())
+                .as("the failure of the undecodable body")
+                .containsExactly("decode false");
         assertThat(mismatch.failureCallbacks()).as("failures").isEqualTo(undecodable.failureCallbacks());
         assertThat(mismatch.unparsable() - unparsableBefore)
                 .as("unparsable counter")
@@ -472,14 +482,18 @@ class SessionDispatcherBreakerTest {
      */
     @ParameterizedTest(name = "{0}")
     @MethodSource("scenarios")
-    void aMismatchOfADisabledProducerIsDiscardedAsAnyMessageOfItIs(String name, String fixture) {
+    void aMismatchOfADisabledProducerIsDiscardedAsAnyMessageOfItIs(String name, String fixture)
+            throws InterruptedException {
         world.producers.setProducerState(2, false);
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         String xml = live(fixture);
 
         handle(dispatcher, xml);
         handle(dispatcher, FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST));
-        Seen matching = seen(dispatcher);
+        Seen matching = seen(dispatcher, 0);
+        assertThat(dispatcher.sdkFailures())
+                .as("no failure of a matching message")
+                .isZero();
         forget();
         // a dispatcher of its own: one tells the recovery of a request's discarded message once
         SessionDispatcher another = dispatcher(MessageInterest.ALL);
@@ -487,7 +501,8 @@ class SessionDispatcherBreakerTest {
 
         handle(another, xml, "hi.-.live.odds_change.-.od:match.198315.-");
         handle(another, FeedMessages.snapshotComplete(2, ODDS_CHANGE_REQUEST));
-        Seen mismatch = seen(another);
+        Seen mismatch = seen(another, 0);
+        assertThat(another.sdkFailures()).as("no failure of a mismatch").isZero();
 
         assertThat(mismatch.facts()).as("facts").isEqualTo(matching.facts());
         assertThat(mismatch.messages()).as("typed callbacks").isZero();
@@ -512,7 +527,7 @@ class SessionDispatcherBreakerTest {
         assertThat(matching).isZero();
         assertThat(listener.unparsable.size()).as("the unparsable callback").isEqualTo(matching);
         assertThat(listener.messages).isEmpty();
-        assertThat(failures.failures).as("no failure").isEmpty();
+        assertThat(dispatcher.sdkFailures()).as("no failure").isZero();
     }
 
     // -- the close
@@ -585,25 +600,45 @@ class SessionDispatcherBreakerTest {
 
     // -- log and report safety
 
-    /** The failure the client reads and the log hold the broker's id: bounded, and with no line break in it. */
+    /**
+     * The failure the client reads and the log hold the broker's text: bounded, and with no line break in it. The
+     * line break reaches the dispatcher as a character reference, which the XML decoder keeps as a line break (a
+     * literal one in an attribute would become a space).
+     */
     @Test
     void theFailureOfAnIdThatIsNoUrnQuotesOnlyABoundedPreviewOfTheBrokersText() throws InterruptedException {
-        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String evil = "x&#10;ERROR forged line " + "y".repeat(300);
+        assertABoundedPreview(
+                Fixtures.read(BET_STOP).replace("od:match:198314", evil),
+                "hi.-.live.bet_stop.-.od:match.198314.-",
+                "the message's event id is no URN: x?ERROR forged line ");
+    }
+
+    /** The same for the routing key, which the failure quotes when it names no usable event. */
+    @Test
+    void theFailureOfARoutingKeyThatNamesNoEventQuotesOnlyABoundedPreviewOfTheBrokersText()
+            throws InterruptedException {
         String evil = "x\nERROR forged line " + "y".repeat(300);
+        assertABoundedPreview(
+                Fixtures.read(BET_STOP), evil, "the routing key names no usable event: x?ERROR forged line ");
+    }
+
+    private void assertABoundedPreview(String xml, String route, String expectedStart) throws InterruptedException {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         try (var log = LogCapture.of(SessionDispatcher.class)) {
-            handle(
-                    dispatcher,
-                    Fixtures.read(BET_STOP).replace("od:match:198314", evil),
-                    "hi.-.live.bet_stop.-.od:match.198314.-");
+            handle(dispatcher, xml, route);
             var failure = failures.next();
             assertThat(failure.exception()).as("reached the new check").isInstanceOf(IllegalArgumentException.class);
+            assertThat(failure.exception().getMessage())
+                    .as("the line break was there, and is replaced")
+                    .startsWith(expectedStart);
             var chain = new ArrayList<String>();
             for (Throwable t = failure.exception(); t != null; t = t.getCause()) {
                 chain.add(String.valueOf(t.getMessage()));
             }
             assertThat(chain).as("every message the client gets").allSatisfy(text -> {
                 assertThat(text).as("no line break").doesNotContain("\n").doesNotContain("\r");
-                assertThat(text).as("bounded").doesNotContain("y".repeat(150));
+                assertThat(text).as("bounded").doesNotContain("y".repeat(150)).contains("...");
             });
             assertThat(String.join("\n", log.stacks()))
                     .as("the log")
@@ -612,18 +647,31 @@ class SessionDispatcherBreakerTest {
         }
     }
 
-    // ---- helpers
+    // -- a producer the session takes no message of
 
-    /** Until the thread waits in its poll for the next delivery. */
-    private static void awaitWaitingForADelivery(Thread thread) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
-        while (thread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
-            Thread.sleep(5);
-        }
-        assertThat(thread.getState())
-                .as("the dispatcher waiting for a delivery")
-                .isEqualTo(Thread.State.TIMED_WAITING);
+    /**
+     * A message of a producer outside the session's interest is dropped before its ids are compared, whatever they
+     * say: no failure, no unparsable callback, no fact, and nothing acknowledged but what a message of it always is.
+     */
+    @Test
+    void aMismatchOfAProducerOutsideTheSessionsInterestIsDroppedAsAnyMessageOfItIs() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.PREMATCH_ONLY);
+        String xml = live(BET_STOP);
+        handle(dispatcher, xml, "hi.-.live.bet_stop.-.od:match.198314.-");
+        int acked = transport.acked.size();
+        int facts = this.facts.facts.size();
+
+        handle(dispatcher, xml, "hi.-.live.bet_stop.-.od:match.198315.-");
+
+        assertThat(listener.messages).as("typed callbacks").isEmpty();
+        assertThat(listener.unparsable).as("unparsable callbacks").isEmpty();
+        assertThat(dispatcher.sdkFailures()).as("failures").isZero();
+        assertThat(dispatcher.unparsable()).as("unparsable counter").isZero();
+        assertThat(this.facts.facts).as("facts").hasSize(facts);
+        assertThat(transport.acked).as("acknowledged as the matching one was").hasSize(acked + 1);
     }
+
+    // ---- helpers
 
     private SessionDispatcher dispatcher(MessageInterest interest) {
         return dispatcher(interest, false);
@@ -652,24 +700,9 @@ class SessionDispatcherBreakerTest {
         dispatcher.handle(delivery(xml.getBytes(StandardCharsets.UTF_8), routingKey));
     }
 
-    /** One delivery received by the split clock's reading now. */
-    private void deliver(SessionDispatcher dispatcher, SplitClock split, String xml) {
-        var received = Instant.ofEpochMilli(split.clock().wallMillis());
-        dispatcher.handle(new RawDelivery(
-                xml.getBytes(StandardCharsets.UTF_8),
-                xml.length(),
-                FakeFeed.routingKey(xml),
-                ++tag,
-                0,
-                received,
-                split.clock().monoMillis(),
-                received.minusMillis(500)));
-    }
-
     private RawDelivery delivery(byte[] body, String routingKey) {
         // received now: the live state takes a feed write as the feed's for the match status age from then
         Instant receivedAt = Instant.now();
-        lastReceived = receivedAt;
         return new RawDelivery(
                 body,
                 body.length,
@@ -690,10 +723,6 @@ class SessionDispatcherBreakerTest {
                 Fixtures.read(WITH_STATUS).replace("status=\"4\"", "status=\"" + status + "\""), timestamp);
     }
 
-    private static String withoutStatusAttribute(long timestamp) {
-        return FeedMessages.stampedAt(Fixtures.read(WITH_STATUS).replace(" status=\"4\"", ""), timestamp);
-    }
-
     private static @Nullable EventStatus status(EventMessage<?> message) {
         MatchStatus status = ((Match) message.getEvent()).getStatus();
         return status == null ? null : status.getStatus();
@@ -702,18 +731,14 @@ class SessionDispatcherBreakerTest {
     /** One callback, with what it got. */
     private record Received(String callback, OddsFeedSession session, Message message) {}
 
-    /** Records the session's callbacks; can be told to read or throw in some of them. */
+    /** Records the session's callbacks. */
     private final class Listener implements OddsFeedListener {
         final List<Received> messages = new CopyOnWriteArrayList<>();
         final BlockingQueue<UnparsableMessage<?>> unparsable = new LinkedBlockingQueue<>();
-        final List<@Nullable Object> read = new ArrayList<>();
-        volatile Consumer<OddsChange<?>> onOdds = message -> {};
-        volatile Consumer<FixtureChange<?>> onFixture = message -> {};
 
         @Override
         public void onOddsChange(OddsFeedSession session, OddsChange<SportEvent> message) {
             heard("onOddsChange", session, message);
-            onOdds.accept(message);
         }
 
         @Override
@@ -744,7 +769,6 @@ class SessionDispatcherBreakerTest {
         @Override
         public void onFixtureChange(OddsFeedSession session, FixtureChange<SportEvent> message) {
             heard("onFixtureChange", session, message);
-            onFixture.accept(message);
         }
 
         @Override
@@ -762,43 +786,23 @@ class SessionDispatcherBreakerTest {
     private static final class Ext implements OddsFeedExtListener {
         final List<String> calls = new CopyOnWriteArrayList<>();
 
-        final List<Long> created = new CopyOnWriteArrayList<>();
-        /** The raw callback that throws, if one does. */
-        volatile @Nullable String throwing;
-        /** Runs after the last raw callback, before the session's listener is called. */
-        volatile Runnable afterBytes = () -> {};
-        /** Runs after the first raw callback, before the second. */
-        volatile Runnable afterReceived = () -> {};
-
         @Override
         public void onRawFeedMessageReceived(
                 UnparsedMessage message,
                 MessageInterest messageInterest,
                 RoutingKeyInfo routingKey,
                 MessageTimestamp timestamp) {
-            created.add(timestamp.getCreated());
             // a client may change what it is given
             timestamp.setCreated(-1);
             calls.add("onRawFeedMessageReceived " + message.getClass().getSimpleName() + " " + messageInterest + " "
                     + routingKey.getFullRoutingKey());
-            throwIf("onRawFeedMessageReceived");
-            afterReceived.run();
         }
 
         @Override
         public void onRawFeedMessageBytes(
                 byte[] body, MessageInterest messageInterest, RoutingKeyInfo routingKey, MessageTimestamp timestamp) {
-            created.add(timestamp.getCreated());
             String xml = new String(body, StandardCharsets.UTF_8);
             calls.add("onRawFeedMessageBytes " + xml.substring(1, xml.indexOf(' ')) + " " + messageInterest);
-            throwIf("onRawFeedMessageBytes");
-            afterBytes.run();
-        }
-
-        private void throwIf(String callback) {
-            if (callback.equals(throwing)) {
-                throw new IllegalStateException("the client's bug in " + callback);
-            }
         }
 
         @Override
@@ -815,13 +819,10 @@ class SessionDispatcherBreakerTest {
         final List<Long> epochs = new CopyOnWriteArrayList<>();
         /** When each message's handling ended, on the monotonic clock, in the order of the messages. */
         final List<Long> done = new CopyOnWriteArrayList<>();
-        /** Runs as a fact is posted, before it is recorded. */
-        volatile Runnable beforePost = () -> {};
 
         @Override
         public void processed(
                 long producerId, long generatedAt, long markAt, Stamp taken, long epoch, long requestId, long done) {
-            beforePost.run();
             marks.add(markAt);
             epochs.add(epoch);
             this.done.add(done);
@@ -831,7 +832,6 @@ class SessionDispatcherBreakerTest {
 
         @Override
         public void alive(long producerId, long generatedAt, long markAt, Stamp taken, long epoch, boolean subscribed) {
-            beforePost.run();
             marks.add(markAt);
             epochs.add(epoch);
             facts.add("alive " + producerId + " " + generatedAt + " subscribed=" + subscribed);
@@ -840,14 +840,12 @@ class SessionDispatcherBreakerTest {
 
         @Override
         public void snapshotComplete(long producerId, long requestId, long epoch) {
-            beforePost.run();
             epochs.add(epoch);
             facts.add("snapshotComplete " + producerId + " " + requestId);
         }
 
         @Override
         public void recoveryDiscarded(long producerId, long requestId) {
-            beforePost.run();
             facts.add("recoveryDiscarded " + producerId + " " + requestId);
         }
 

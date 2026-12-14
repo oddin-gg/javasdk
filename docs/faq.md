@@ -106,9 +106,9 @@ gzip-encoded body (the SDK decodes those) that is not one whole gzip member, or 
 than the maximum, is reported the same way, with no bytes, but is not counted as oversized. So is a message of an
 event (odds change, bet stop, bet settlement, bet cancel, the two rollbacks, fixture change) whose event id is
 missing or is not the one in its routing key, or whose routing key names no usable event, so that its callback
-and its caches would not be for one event: it reaches no typed callback and writes no cache, and the failed decode
-goes to `onCallbackFailure`. `onUnparsableMessage` hears of it only if the routing key names an event to deliver it
-for. A
+and its caches would not be for one event; unlike those, its `getRawMessage()` holds the bytes of its body. It reaches no
+typed callback and writes no cache, and the failed decode goes to `onCallbackFailure`. `onUnparsableMessage` hears
+of it only if the routing key names an event to deliver it for. A
 message that decoded but that the SDK failed to write to its caches or to build goes to
 `onCallbackFailure`, flagged as the SDK's, and to no session callback.
 
