@@ -3,6 +3,7 @@ package com.oddin.oddsfeedsdk.internal.dispatch;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ch.qos.logback.classic.Level;
 import com.oddin.oddsfeed.fakes.FakeFeed;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
@@ -42,6 +43,7 @@ import com.oddin.oddsfeedsdk.subscribe.OddsFeedExtListener;
 import com.oddin.oddsfeedsdk.subscribe.OddsFeedListener;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -118,11 +120,12 @@ class SessionDispatcherBreakerTest {
     }
 
     private static Stream<Arguments> familiesWithEveryId() {
-        var ids = List.of("", " ", "\t", "\n", "od:match:", "od:match:198314 ", " od:match:198314", "od:match:1983 14");
+        // a tab and a line feed as character references: written as themselves they are normalised to a space
+        var ids = List.of(
+                "", " ", "&#9;", "&#10;", "od:match:", "od:match:198314 ", " od:match:198314", "od:match:1983 14");
         return families()
-                .flatMap(family -> ids.stream()
-                        .map(id -> Arguments.of(
-                                family.get()[0] + " [" + id.replace("\n", "\\n") + "]", family.get()[1], id)));
+                .flatMap(family ->
+                        ids.stream().map(id -> Arguments.of(family.get()[0] + " [" + id + "]", family.get()[1], id)));
     }
 
     private static Stream<Arguments> familiesWithABigId() {
@@ -306,6 +309,8 @@ class SessionDispatcherBreakerTest {
         SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
         handle(dispatcher, live(ODDS_CHANGE), route);
         assertThat(listener.messages).isEmpty();
+        // the check turned it away: a build that failed for the same route would count no unparsable message
+        assertThat(dispatcher.unparsable()).as("turned away as unparsable").isEqualTo(1);
         assertThat(transport.acked).hasSize(1);
     }
 
@@ -322,6 +327,8 @@ class SessionDispatcherBreakerTest {
         assertThat(listener.messages)
                 .as("no typed callback for a message that names no event")
                 .isEmpty();
+        // the check turned it away: a cache write that failed on the absent id would count no unparsable message
+        assertThat(dispatcher.unparsable()).as("turned away as unparsable").isEqualTo(1);
     }
 
     // -- order
@@ -364,6 +371,31 @@ class SessionDispatcherBreakerTest {
                 .as("the first valid delivered, the repeat dropped")
                 .hasSize(1);
         assertThat(dispatcher.repeatedFixtureChanges()).isEqualTo(1);
+    }
+
+    /**
+     * The check runs before the clock-offset mark: a mismatching message stamped far ahead is rejected, so it logs no
+     * clock warning and takes none of the producer's once-a-minute warnings; a matching one after it still logs it.
+     */
+    @Test
+    void aMismatchingMessageStampedFarAheadLogsNoClockWarningAndTakesNoneOfTheProducersWarnings() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String ahead = FeedMessages.stampedAt(
+                live(BET_STOP), System.currentTimeMillis() + Duration.ofHours(1).toMillis());
+        try (var log = LogCapture.of(ClockOffsets.class)) {
+            handle(dispatcher, ahead, "hi.-.live.bet_stop.-.od:match.198315.-");
+            assertThat(listener.unparsable).as("rejected").hasSize(1);
+            assertThat(log.lines())
+                    .as("no clock warning for a rejected message")
+                    .isEmpty();
+
+            handle(dispatcher, ahead);
+            assertThat(listener.messages).extracting(Received::callback).containsExactly("onBetStop");
+            assertThat(log.lines())
+                    .as("the warning slot was still free for the next one")
+                    .hasSize(1)
+                    .allSatisfy(line -> assertThat(line).contains("ahead of its clock"));
+        }
     }
 
     // -- the raw listener
@@ -621,6 +653,30 @@ class SessionDispatcherBreakerTest {
         String evil = "x\nERROR forged line " + "y".repeat(300);
         assertABoundedPreview(
                 Fixtures.read(BET_STOP), evil, "the routing key names no usable event: x?ERROR forged line ");
+    }
+
+    /** A routing key that names no event is not delivered: the line that says so quotes it as bounded as the failure. */
+    @Test
+    void theLogLineOfAMessageWhoseRoutingKeyNamesNoEventQuotesOnlyABoundedPreviewOfIt() {
+        SessionDispatcher dispatcher = dispatcher(MessageInterest.ALL);
+        String evil = "x\nERROR forged line " + "y".repeat(300);
+        try (var log = LogCapture.of(SessionDispatcher.class, Level.DEBUG)) {
+            handle(dispatcher, Fixtures.read(BET_STOP), evil);
+
+            var named = log.lines().stream()
+                    .filter(line -> line.contains("names no event, so it is not delivered"))
+                    .toList();
+            assertThat(named).as("the line was logged").hasSize(1);
+            assertThat(named.getFirst())
+                    .as("a preview, in one line")
+                    .contains("x?ERROR forged line ")
+                    .doesNotContain("\n")
+                    .doesNotContain("y".repeat(150))
+                    .contains("... names no event");
+            assertThat(String.join("\n", log.stacks()))
+                    .as("the exception that repeats the key is not logged")
+                    .doesNotContain("y".repeat(150));
+        }
     }
 
     private void assertABoundedPreview(String xml, String route, String expectedStart) throws InterruptedException {
