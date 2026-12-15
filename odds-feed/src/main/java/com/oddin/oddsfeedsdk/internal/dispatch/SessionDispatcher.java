@@ -566,7 +566,8 @@ public final class SessionDispatcher implements AutoCloseable {
             try {
                 id = URN.parse(change.getEventId());
             } catch (RuntimeException e) {
-                // checked before it is remembered: an id that is no URN keeps nothing for an hour
+                // checked before it is remembered: an id that is no URN keeps nothing for an hour. Not reached
+                // since the id check in process() parsed this id, and kept as a guard
                 sdkFailed("cache write", e);
                 return;
             }
@@ -706,10 +707,10 @@ public final class SessionDispatcher implements AutoCloseable {
             message = pipeline.messages().unparsable(route, body, timestamp(0, delivery));
         } catch (RuntimeException noEvent) {
             // as in 0.0.x: without an event to name there is nothing to deliver
+            // the key once, bounded: the exception repeats it whole
             LOG.debug(
                     "An unparsable message on {} names no event, so it is not delivered",
-                    route.getFullRoutingKey(),
-                    noEvent);
+                    shown(route.getFullRoutingKey()));
             return;
         }
         client("onUnparsableMessage", () -> listener.onUnparsableMessage(session, message));
