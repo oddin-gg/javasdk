@@ -533,14 +533,20 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   queue exists yet for its messages"). The Go SDK refuses too, with an error saying the manager is
   not open, which a caller may retry. After `open()` a request is refused, null at once, while
   the connection is down, with 128 of the producer's event recoveries in flight, or when no session
-  can receive the event: every session that receives the producer is of specified matches only and
-  none was given the event, so nothing would deliver its messages. An event recovery waits only for
-  the sessions that can receive the event, so a session that was given other events neither holds
-  it back nor fails it. While a
+  can receive the event: no session receives the producer, or every one that does is of specified
+  matches only and none was given the event, so nothing would deliver its messages. An event
+  recovery waits only for the sessions that can receive the event, so a session that was given other
+  events neither holds it back nor fails it. A priority-only session always counts as a receiver
+  and takes the `snapshot_complete`, which has no priority, though an odds event recovery replays
+  high-priority messages and a stateful one low-priority ones: `COMPLETED` does not say that each
+  session held messages of the event. While a
   session's channel is lost or being reset it is held, and sent only if the channel is back before
   the caller's wait, the HTTP timeout and a second, ends; otherwise the caller gets null and it is
   not sent. A request already on its way to the API when that wait ends can still be accepted:
-  the caller has null, and `onEventRecoveryCompleted` later names an id it never got.
+  the caller has null, and `onEventRecoveryCompleted` later names an id it never got. When the last
+  session that could receive the event closes while the request waits for a channel, it is refused
+  at once and nothing is sent; before the API has answered, the caller hears null and the status
+  reads `FAILED`; after it, the status reads `FAILED` too.
 - **Why:** A request id the client keeps for a recovery whose messages can never arrive is a
   recovery it waits for in vain.
 - **Pinned by:** `BeforeOpenScenarioIT.anEventRecoveryAskedForBeforeOpenIsNotSent`
@@ -684,9 +690,10 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   scopes has had one. So the producer can go up while another session is still receiving its
   snapshot.
 - **1.0:** A producer is up again when every session that receives it and takes snapshot
-  completions has seen its `snapshot_complete`; a low-priority session next to a high-priority
-  one takes none, and a recovery no session takes completions for completes once the API has
-  accepted it (NEXT.md section 4, Recovery and producers).
+  completions has seen its `snapshot_complete`; every session takes them but a
+  specified-matches one without events (a low-priority session beside a high-priority one does
+  too), and a recovery no session takes completions for completes once the API has accepted it
+  (NEXT.md section 4, Recovery and producers).
 - **Why:** A producer reported up while one of its sessions is still behind tells that session's
   client a state it does not have yet. On 1.0 the producer comes up later, once all are done.
 - **Pinned by:** none in the system tests: `MultiSessionScenarioIT` runs two sessions, but each

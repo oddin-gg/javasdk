@@ -187,7 +187,8 @@ or that times out is asked for again with backoff, three times in a row, then af
 ten minutes or when an alive arrives after a gap. Only the API's answer that the start lies outside its
 range (a 404 that says "Supported is only 3 day range") moves the start of the next request to the edge
 of the range; any other failure, a 400 from a proxy or for a malformed request included, is asked for
-again from the same start. An event recovery is asked for with
+again and adds no floor to the start: the next request uses the normal recovery window and clock bounds, as
+after a 5xx. An event recovery is asked for with
 `RecoveryManager`, and its status is `getEventRecoveryStatus(requestId)`: `PENDING`, `COMPLETED`,
 `FAILED` or `TIMED_OUT`, kept five minutes after it ends.
 
@@ -196,9 +197,35 @@ again from the same start. An event recovery is asked for with
 The request was not accepted: the feed is not open yet (no queue exists for its messages), the
 connection is down, 128 of that producer's event recoveries are in flight, 1024 completions of event
 recoveries are waiting to be heard (a global listener that is stuck or slow has not taken them), a
-session's channel did not come back in time, no session can receive the event (every session of that
-producer is of specified matches only, and none was given this event: nothing is sent, and the log
-says so, at most once in a thousand), or the feed is closed or a replay feed.
+session's channel did not come back in time, no session can receive the event, the last session that
+could receive it closed before the API answered, or the feed is closed or a replay feed.
+
+No session can receive the event when no session receives its producer at all (a prematch event on a
+feed that is live only, say), or when every one that does is of specified matches only and was not given
+the event. Nothing is sent, and the log says so, at most once in a thousand. The event is matched as the
+recovery API resolves it, by its type and number: the prefix is ignored and a `competitor` id is read as a
+`tournament` id, in the events you gave a session and in the one you ask for alike. A session's queue is bound
+to the events as you gave them, though, and the replay is published under the canonical key (`od:match:123`):
+give a session its events spelled so, or it takes the request's `snapshot_complete` and none of the replay.
+
+A session closing ends the request in one of three ways. Once the last session that could receive the event
+has closed:
+
+- while the request still waits for a session's channel: it is refused at once, with null, and nothing is sent;
+- before the API has answered: the caller hears null, and the status reads `FAILED`;
+- after the API has accepted it: the status reads `FAILED`, since no snapshot complete can arrive any more,
+  unless a session had taken it before it closed, which completes it.
+
+### An event recovery completed, but a session got none of its messages.
+
+A session of any interest but specified matches counts as a receiver of every event of the producers it
+receives, a high-priority-only or a low-priority-only one included, and a recovery waits for its
+`snapshot_complete`. But the API replays an odds event recovery as high-priority messages, a stateful one as
+low-priority messages, and the `snapshot_complete` has no priority: every session takes it. A session of the
+other priority takes the marker and none of the replay, so `COMPLETED` does not say that each session held
+messages of the event. With only a low-priority session open, an odds event recovery can complete with nothing
+delivered. A lost queue of such a session fails a request whose replay went only to the other session's queue.
+A session of specified matches is narrowed per event, since its events are known up front.
 
 ### `setProducerRecoveryFromTimestamp` throws `IllegalArgumentException`.
 
