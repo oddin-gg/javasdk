@@ -30,15 +30,19 @@ public record EventRecoveryStatus(
         PENDING,
         /**
          * Every session that awaits its snapshot has seen it complete, and there was one to see it. Only the sessions
-         * that can receive the event are awaited: one of specified matches only, given other events, is not.
+         * that can receive the event are awaited: one of specified matches only, given other events, is not. That
+         * does not say each session held messages of the event: a session of a priority interest awaits the
+         * snapshot complete, which has no priority, and an odds event recovery replays high-priority messages, a
+         * stateful one low-priority ones, so a session of the other priority takes the marker and none of the
+         * replay. With only a low-priority session open, an odds event recovery can complete with nothing delivered.
          */
         COMPLETED,
         /**
          * The API did not accept it, its snapshot went with a lost queue, was discarded while the producer was
-         * disabled, no session awaited its snapshot complete - none receives the producer's snapshot completes,
-         * or the last one that did closed first - every session that could receive the event closed, or the feed
-         * closed first.
-         * A producer going down for another reason fails none, since the snapshot can still come.
+         * disabled, no session awaited its snapshot complete (none receives the producer's snapshot completes, or
+         * the last one that did closed first), every session that could receive the event closed, or the feed
+         * closed first. A lost queue fails it also when the session that lost it is of the priority the replay
+         * did not go to. A producer going down for another reason fails none, since the snapshot can still come.
          */
         FAILED,
         /**
