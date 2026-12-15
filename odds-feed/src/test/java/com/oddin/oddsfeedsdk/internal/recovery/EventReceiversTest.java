@@ -21,6 +21,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * An event recovery waits only for the sessions that can receive the event: a session of specified matches only
@@ -170,6 +172,31 @@ class EventReceiversTest {
     }
 
     @Test
+    void theRefusalForNoReceiverComesBeforeTheLimitOfTheOnesInFlight() {
+        var events = new HashSet<URN>();
+        for (int i = 1; i <= 128; i++) {
+            events.add(URN.parse("od:match:" + (1000 + i)));
+        }
+        feed.open(new SessionInfo(MATCH_SESSION, MessageInterest.SPECIFIED_MATCHES_ONLY, true, events));
+        feed.start();
+        feed.bothUp(MATCH_SESSION);
+        for (int i = 1; i <= 128; i++) {
+            assertThat(feed.recoverEvent(PRE, URN.parse("od:match:" + (1000 + i))))
+                    .as("request " + i)
+                    .isNotDone();
+        }
+
+        try (var log = LogCapture.of(RecoveryMachine.class, Level.WARN)) {
+            assertThat(feed.recoverEvent(PRE, URN.parse("od:match:5000"))).isCompletedWithValue(null);
+
+            // at the limit the operator still hears which event nobody receives, not only that 128 are in flight
+            assertThat(log.lines()).hasSize(1);
+            assertThat(log.lines().getFirst()).contains("od:match:5000", "no session can receive");
+        }
+        assertThat(feed.counters.eventRefused()).isEqualTo(1);
+    }
+
+    @Test
     void aSessionGivenTheEventReceivesIt() {
         feed.open(specified(MATCH_SESSION, MATCH));
         feed.start();
@@ -212,6 +239,57 @@ class EventReceiversTest {
                     .as(interest.toString())
                     .isTrue();
         }
+    }
+
+    @Test
+    void theEventIsMatchedByItsTypeAndNumberAsTheApiResolvesItAndTheSessionsEventsAreKeyedTheSameWay() {
+        var tournament =
+                new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("od:tournament:7")));
+        for (var form : List.of("od:tournament:7", "OD:tournament:7", "xx:tournament:07", "od:competitor:7")) {
+            assertThat(tournament.receives(URN.parse(form))).as(form).isTrue();
+        }
+        // the type is compared as written, a number is another event, a match is no tournament
+        for (var form : List.of("od:match:7", "od:tournament:8", "od:TOURNAMENT:7", "od:sport_event:7")) {
+            assertThat(tournament.receives(URN.parse(form))).as(form).isFalse();
+        }
+        // a session given the competitor receives the tournament of that number, as the API publishes the replay
+        var competitor =
+                new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("OD:competitor:7")));
+        assertThat(competitor.receives(URN.parse("od:tournament:7"))).isTrue();
+        assertThat(competitor.receives(URN.parse("od:competitor:7"))).isTrue();
+        assertThat(competitor.receives(URN.parse("od:match:7"))).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"OD:tournament:7", "od:competitor:7", "xx:competitor:07"})
+    void aCallForAnotherSpellingOfAGivenEventIsAskedForAndAwaitsTheSessionOfIt(String spelling) {
+        var tournament = URN.parse("od:tournament:7");
+        feed.open(ALL_SESSION, MessageInterest.ALL);
+        feed.open(specified(MATCH_SESSION, tournament));
+        feed.start();
+        feed.bothUp(ALL_SESSION, MATCH_SESSION);
+
+        assertThat(feed.recoverEvent(PRE, URN.parse(spelling))).isNotDone();
+
+        var call = lastEvent();
+        feed.accept(call);
+        feed.machine.snapshotComplete(ALL_SESSION, PRE, call.requestId());
+        assertThat(status(call).state())
+                .as("the session that was given the event is counted")
+                .isEqualTo(PENDING);
+        feed.machine.snapshotComplete(MATCH_SESSION, PRE, call.requestId());
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    @Test
+    void aSessionGivenOnlyThatEventIsNotRefusedForAnotherSpellingOfIt() {
+        feed.open(specified(MATCH_SESSION, URN.parse("od:tournament:7")));
+        feed.start();
+        feed.bothUp(MATCH_SESSION);
+
+        assertThat(feed.recoverEvent(PRE, URN.parse("od:competitor:7"))).isNotDone();
+        assertThat(eventCalls()).isEqualTo(1);
+        assertThat(feed.counters.eventRefused()).isZero();
     }
 
     // ---- the sessions it waits for
@@ -329,8 +407,29 @@ class EventReceiversTest {
         assertThat(status(call).state()).isEqualTo(COMPLETED);
     }
 
+    /** The plan's low-priority session takes snapshot completes: its marker is waited for, beside a high-priority one. */
     @Test
-    void aLowPrioritySessionNextToAHighOneIsNeverAwaited() {
+    void aLowPrioritySessionNextToAHighOneIsAwaitedAsThePlanBuildsIt() {
+        feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, true));
+        feed.start();
+        feed.bothUp(1, 2);
+
+        ask(PRE);
+        var call = lastEvent();
+        feed.accept(call);
+        feed.machine.snapshotComplete(1, PRE, call.requestId());
+        assertThat(status(call).state())
+                .as("the low-priority session has not seen its marker")
+                .isEqualTo(PENDING);
+        feed.machine.snapshotComplete(2, PRE, call.requestId());
+
+        assertThat(status(call).state()).isEqualTo(COMPLETED);
+    }
+
+    /** What the machine does with a receiver the plan marked as taking no completes; the plan makes none for events. */
+    @Test
+    void aReceiverThatTheInfoSaysTakesNoCompletesIsNotAwaited() {
         feed.open(1, MessageInterest.HI_PRIORITY_ONLY);
         feed.open(new SessionInfo(2, MessageInterest.LOW_PRIORITY_ONLY, false));
         feed.start();
@@ -344,6 +443,7 @@ class EventReceiversTest {
         assertThat(status(call).state()).isEqualTo(COMPLETED);
     }
 
+    /** The machine's own rule for a receiver the info says takes no completes; the plan builds none for events. */
     @Test
     void oneThatReceivesItButNoneAwaitsEndsAsItDidOnceTheApiAcceptedIt() {
         feed.open(new SessionInfo(1, MessageInterest.LOW_PRIORITY_ONLY, false));
@@ -371,6 +471,7 @@ class EventReceiversTest {
 
         assertThat(status(call).state()).isEqualTo(FAILED);
         assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.RECEIVERS_GONE);
+        assertThat(feed.counters.eventAbandoned()).as("counted as abandoned").isEqualTo(1);
         assertThat(feed.events).as("no completion").isEmpty();
         assertReleased(call);
     }
@@ -386,6 +487,7 @@ class EventReceiversTest {
         assertThat(status(call).state()).isEqualTo(FAILED);
         assertThat(status(call).reason()).isEqualTo(EventRecoveryStatuses.RECEIVERS_GONE);
         assertThat(reply).isCompletedWithValue(null);
+        assertThat(feed.counters.eventAbandoned()).as("counted as abandoned").isEqualTo(1);
         feed.accept(call);
         assertThat(status(call).state()).as("a late answer changes nothing").isEqualTo(FAILED);
         assertThat(feed.events).isEmpty();
