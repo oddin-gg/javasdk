@@ -19,7 +19,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Checks what the plan tells the recovery about the events of a session: that {@code receives} agrees with what
- * the session's queue is bound to, whatever form the event is given in, and that what the session was told stays fixed.
+ * the session's queue is bound to for an event spelled as the session was given it, that it matches the others as the
+ * recovery API resolves them, and that what the session was told stays fixed.
  */
 class SessionReceiversTest {
 
@@ -36,7 +37,7 @@ class SessionReceiversTest {
     }
 
     @Test
-    void receivesAgreesWithTheBindingForEveryFormOfTheEvent() {
+    void receivesAgreesWithTheBindingForEveryFormOfTheEventThatIsSpelledAsTheSessionWasGiven() {
         var given = new LinkedHashSet<>(List.of(URN.parse("od:match:1"), URN.parse("od:tournament:7")));
         var plan = Sessions.plan(List.of(spec(1, SPECIFIED_MATCHES_ONLY, given)), PRODUCERS, null);
         var session = plan.sessions().getFirst();
@@ -44,16 +45,35 @@ class SessionReceiversTest {
         for (var form : List.of(
                 "od:match:1",
                 "od:match:01",
-                "OD:match:1",
                 "od:MATCH:1",
                 "od:tournament:1",
                 "od:match:7",
                 "od:tournament:7",
                 "od:sport_event:1",
-                "xx:match:1",
                 "od:match:2")) {
             var event = URN.parse(form);
             assertThat(session.info().receives(event)).as(form).isEqualTo(bound(session.routingKeys(), event));
+        }
+    }
+
+    /**
+     * The recovery API resolves an event by its type and number, so the match ignores the prefix and reads a competitor
+     * as a tournament. The binding does not: the session's queue is bound to the event as it was given, so under such a
+     * spelling it takes the snapshot complete of the request and none of the replay, which is published under the
+     * canonical key.
+     */
+    @Test
+    void receivesMatchesAsTheApiResolvesTheEventWhereTheBindingIsOnlyAsTheSessionWasGiven() {
+        var given = new LinkedHashSet<>(List.of(URN.parse("od:tournament:7")));
+        var plan = Sessions.plan(List.of(spec(1, SPECIFIED_MATCHES_ONLY, given)), PRODUCERS, null);
+        var session = plan.sessions().getFirst();
+
+        for (var form : List.of("OD:tournament:7", "xx:tournament:7", "od:competitor:7", "OD:competitor:07")) {
+            var event = URN.parse(form);
+            assertThat(session.info().receives(event)).as(form).isTrue();
+            assertThat(bound(session.routingKeys(), event))
+                    .as(form + " is bound")
+                    .isFalse();
         }
     }
 
