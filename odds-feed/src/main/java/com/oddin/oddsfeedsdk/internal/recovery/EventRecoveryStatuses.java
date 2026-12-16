@@ -54,8 +54,8 @@ final class EventRecoveryStatuses {
     static final String NOT_AWAITED = "no session awaits its snapshot complete, so nothing says it arrived";
 
     /**
-     * Why an event recovery failed when the last session that could receive the event closed before any took its
-     * snapshot complete.
+     * Why an event recovery failed when the last session that could receive the event closed before an awaited
+     * session took its snapshot complete without discarding its replay.
      */
     static final String RECEIVERS_GONE = "every session that could receive the event closed before it was done";
 

@@ -573,13 +573,17 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
     /**
      * Asks for one event's odds, or with {@code stateful} its stateful messages, again. The result
-     * is the request id once the API has accepted the request, or null when it did not, the
-     * connection is down, too many are in flight, no session can receive the event - none receives the
-     * producer, or every one that does is of specified matches only, none with this event: nothing is
-     * sent - the last session that could receive it closed before the API answered - or while it waited for a
-     * session's channel, when nothing is sent either - or the actor is closed; it fails for a producer the list
-     * does not have. It completes on a thread of its own, so whoever waits for it waits on theirs, with a
-     * deadline, and what they chain to it never runs on the actor.
+     * is the request id once the API has accepted the request, or earlier when a session that can
+     * receive the event sees its snapshot complete, or null when the API did not accept it, the
+     * connection is down, too many are in flight, no session can receive the event - none receives
+     * the producer, or every one that does is of specified matches only, none with this event:
+     * nothing is sent - the last session that could receive it closed before the API answered and
+     * no session's marker had already returned the request id - or while it waited for a session's
+     * channel, when nothing is sent either - or the actor is closed; it fails for a producer the
+     * list does not have. When the last session that could receive it closes, the request still
+     * completes if an awaited session took its marker without discarding its replay. It completes
+     * on a thread of its own, so whoever waits for it waits on theirs, with a deadline, and what
+     * they chain to it never runs on the actor.
      */
     public CompletableFuture<@Nullable Long> recoverEvent(long producerId, URN eventId, boolean stateful) {
         var reply = new CompletableFuture<@Nullable Long>();
@@ -643,8 +647,10 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
     /**
      * Stops the actor. The essential facts already queued are handled first, so the resume points
-     * are published as they stand; whoever waits for an event recovery hears it was not accepted;
-     * facts posted from now on are dropped.
+     * are published as they stand; a caller still waiting for an event recovery's API answer or a
+     * session's channel hears null, while an HTTP success handled during shutdown can still return
+     * its request id; an event recovery still pending at the end ends failed; facts posted from now
+     * on are dropped.
      *
      * <p>Never started, the machine is closed here, and no start runs it later. Started, its thread
      * closes it as it ends, and this waits for that - unless the close came between the start and

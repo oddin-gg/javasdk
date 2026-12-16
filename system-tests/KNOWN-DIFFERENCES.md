@@ -545,8 +545,11 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   not sent. A request already on its way to the API when that wait ends can still be accepted:
   the caller has null, and `onEventRecoveryCompleted` later names an id it never got. When the last
   session that could receive the event closes while the request waits for a channel, it is refused
-  at once and nothing is sent; before the API has answered, the caller hears null and the status
-  reads `FAILED`; after it, the status reads `FAILED` too.
+  at once and nothing is sent; before the API has answered, the caller hears null unless a session's
+  marker had already returned the request id, and the status reads `FAILED` unless an awaited session
+  took its marker without discarding its replay, which completes it; after the API has answered, the
+  status reads `FAILED` too unless an awaited session took its marker without discarding its replay
+  before it closed, which completes it.
 - **Why:** A request id the client keeps for a recovery whose messages can never arrive is a
   recovery it waits for in vain.
 - **Pinned by:** `BeforeOpenScenarioIT.anEventRecoveryAskedForBeforeOpenIsNotSent`

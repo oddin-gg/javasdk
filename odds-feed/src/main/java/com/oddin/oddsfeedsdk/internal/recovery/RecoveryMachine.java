@@ -645,9 +645,10 @@ final class RecoveryMachine {
     }
 
     /**
-     * The feed is closing: whoever waits for an event recovery hears it was not accepted, and the
-     * event recoveries still in flight have failed. The calls of every request still in flight are
-     * cancelled, a producer's recovery too: the client may stay open after the machine.
+     * The feed is closing: a caller still waiting for an event recovery's API answer or a session's
+     * channel hears null, an HTTP success handled during shutdown can still have returned its request
+     * id, and the event recoveries still in flight have failed. The calls of every request still in
+     * flight are cancelled, a producer's recovery too: the client may stay open after the machine.
      */
     void close() {
         for (Track track : tracks.values()) {
@@ -3550,8 +3551,9 @@ final class RecoveryMachine {
     }
 
     /**
-     * The last session that could receive the event has closed with no snapshot complete of it taken: it ends as
-     * failed. The caller hears null if the API has not answered, as for a lost queue.
+     * The last session that could receive the event has closed with no awaited session's snapshot complete taken
+     * without a discard: it ends as failed. The caller hears null if the API has not answered and no session's
+     * marker had already returned the request id, as for a lost queue.
      */
     private void receiversGone(EventRecovery recovery) {
         eventRecoveries.remove(recovery.requestId);
