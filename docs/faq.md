@@ -202,11 +202,10 @@ could receive it closed before the API answered, or the feed is closed or a repl
 
 No session can receive the event when no session receives its producer at all (a prematch event on a
 feed that is live only, say), or when every one that does is of specified matches only and was not given
-the event. Nothing is sent, and the log says so, at most once in a thousand. The event is matched as the
-recovery API resolves it, by its type and number: the prefix is ignored and a `competitor` id is read as a
-`tournament` id, in the events you gave a session and in the one you ask for alike. A session's queue is bound
-to the events as you gave them, though, and the replay is published under the canonical key (`od:match:123`):
-give a session its events spelled so, or it takes the request's `snapshot_complete` and none of the replay.
+the event. Nothing is sent, and the log says so, at most once in a thousand. A specified-matches session
+receives the event only if one of its events, as you gave it, equals the canonical replay key of the
+requested event: prefix `od`, a `competitor` type read as `tournament`, same number. So give a session its
+events spelled so (for example `od:tournament:123`), or a recovery of them is refused.
 
 A session closing ends the request in one of three ways. Once the last session that could receive the event
 has closed:
