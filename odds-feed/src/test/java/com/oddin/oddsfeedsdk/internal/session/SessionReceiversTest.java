@@ -57,10 +57,10 @@ class SessionReceiversTest {
     }
 
     /**
-     * The recovery API resolves an event by its type and number, so the match ignores the prefix and reads a competitor
-     * as a tournament. The binding does not: the session's queue is bound to the event as it was given, so under such a
-     * spelling it takes the snapshot complete of the request and none of the replay, which is published under the
-     * canonical key.
+     * The recovery API resolves a requested event to its canonical replay key (prefix {@code od}, a competitor read as
+     * a tournament), while the session's queue is bound to the event as it was given. A session given the canonical
+     * event receives the recovery whatever the request's spelling, and its queue is bound to the key the replay is
+     * published under.
      */
     @Test
     void receivesMatchesAsTheApiResolvesTheEventWhereTheBindingIsOnlyAsTheSessionWasGiven() {
@@ -75,6 +75,9 @@ class SessionReceiversTest {
                     .as(form + " is bound")
                     .isFalse();
         }
+        assertThat(bound(session.routingKeys(), URN.parse("od:tournament:7")))
+                .as("the canonical replay key is bound")
+                .isTrue();
     }
 
     @Test

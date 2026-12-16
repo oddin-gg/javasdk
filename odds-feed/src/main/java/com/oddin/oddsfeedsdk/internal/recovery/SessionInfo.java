@@ -13,20 +13,31 @@ import java.util.Set;
 public final class SessionInfo {
 
     /**
-     * An event as the recovery API resolves it: by its type and number. It ignores the prefix, and reads a competitor
-     * id as a tournament id, publishing the replay under the canonical key of the event it resolved. So the spellings
-     * of one event have one key.
+     * An event as a routing key names it: its prefix, type and number, compared as written. A session's queue is
+     * bound literally to its events, so the session's events are held as {@link #literal}; the recovery API resolves
+     * a requested event and publishes its replay under the canonical key, {@link #canonical}: prefix {@code od}, a
+     * {@code competitor} type read as {@code tournament}, same number.
      *
-     * @param type the URN's type, with {@code competitor} as {@code tournament}; compared as written otherwise
+     * @param prefix the URN's prefix; {@code od} for a canonical key, as written for a literal one
+     * @param type the URN's type; {@code tournament} for a competitor in a canonical key, as written for a literal one
      */
-    record EventKey(String type, long id) {
+    record EventKey(String prefix, String type, long id) {
+
+        /** The prefix the API publishes a replay under. */
+        private static final String CANONICAL_PREFIX = "od";
 
         /** The type the API resolves as a tournament. */
         private static final String COMPETITOR = "competitor";
 
-        static EventKey of(URN event) {
+        /** The key of an event as the recovery API resolves it and publishes its replay under. */
+        static EventKey canonical(URN event) {
             var type = COMPETITOR.equals(event.getType()) ? URN.TypeTournament : event.getType();
-            return new EventKey(type, event.getId());
+            return new EventKey(CANONICAL_PREFIX, type, event.getId());
+        }
+
+        /** The key of an event as a session's queue is bound to it: prefix, type and number as written. */
+        static EventKey literal(URN event) {
+            return new EventKey(event.getPrefix(), event.getType(), event.getId());
         }
     }
 
@@ -34,7 +45,7 @@ public final class SessionInfo {
     private final MessageInterest interest;
     private final boolean takesSnapshotComplete;
     private final Set<URN> events;
-    /** The keys of {@link #events}, built once: the session's events and a requested one go through {@link EventKey}. */
+    /** The literal keys of {@link #events}, built once: what the session's queue is bound to. */
     private final Set<EventKey> keys;
 
     /**
@@ -51,7 +62,7 @@ public final class SessionInfo {
         this.events = Set.copyOf(events);
         var keys = new HashSet<EventKey>();
         for (URN event : this.events) {
-            keys.add(EventKey.of(event));
+            keys.add(EventKey.literal(event));
         }
         this.keys = Set.copyOf(keys);
     }
@@ -81,14 +92,14 @@ public final class SessionInfo {
     /**
      * Whether the messages of one event can reach the session, given that it receives the producer: a
      * specified-matches session binds only the events it was given, any other interest binds the
-     * producer's messages whole. The event is matched as the recovery API resolves it, by type and number: the
-     * prefix is ignored and a competitor is read as a tournament, in the session's events and in the one asked for
-     * alike. A session given an event under another spelling than the canonical one binds a key the replay is not
-     * published under, so it counts as a receiver of the event, and its snapshot complete arrives, though none of
-     * the replay does.
+     * producer's messages whole. A specified-matches session receives the event iff one of its events, taken
+     * literally (prefix, type and number as given), equals the canonical replay key of the requested event: prefix
+     * {@code od}, a {@code competitor} type read as {@code tournament}, same number. So a session given an event
+     * under another spelling than the canonical one is not a receiver of it: its queue is bound to a key the replay
+     * is not published under.
      */
     public boolean receives(URN eventId) {
-        return interest != MessageInterest.SPECIFIED_MATCHES_ONLY || keys.contains(EventKey.of(eventId));
+        return interest != MessageInterest.SPECIFIED_MATCHES_ONLY || keys.contains(EventKey.canonical(eventId));
     }
 
     @Override

@@ -242,9 +242,10 @@ class EventReceiversTest {
     }
 
     @Test
-    void theEventIsMatchedByItsTypeAndNumberAsTheApiResolvesItAndTheSessionsEventsAreKeyedTheSameWay() {
+    void theEventIsMatchedByItsCanonicalReplayKeyAndTheSessionsEventsLiterally() {
         var tournament =
                 new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("od:tournament:7")));
+        // the request is resolved to the canonical replay key: prefix od, competitor read as tournament
         for (var form : List.of("od:tournament:7", "OD:tournament:7", "xx:tournament:07", "od:competitor:7")) {
             assertThat(tournament.receives(URN.parse(form))).as(form).isTrue();
         }
@@ -252,12 +253,44 @@ class EventReceiversTest {
         for (var form : List.of("od:match:7", "od:tournament:8", "od:TOURNAMENT:7", "od:sport_event:7")) {
             assertThat(tournament.receives(URN.parse(form))).as(form).isFalse();
         }
-        // a session given the competitor receives the tournament of that number, as the API publishes the replay
+        // a session given the competitor binds a key the replay is not published under
         var competitor =
                 new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("OD:competitor:7")));
-        assertThat(competitor.receives(URN.parse("od:tournament:7"))).isTrue();
-        assertThat(competitor.receives(URN.parse("od:competitor:7"))).isTrue();
+        assertThat(competitor.receives(URN.parse("od:tournament:7"))).isFalse();
+        assertThat(competitor.receives(URN.parse("od:competitor:7"))).isFalse();
         assertThat(competitor.receives(URN.parse("od:match:7"))).isFalse();
+    }
+
+    @Test
+    void aSessionGivenAnAliasOnlyDoesNotReceiveTheEventUnderAnyRequestSpelling() {
+        var alias =
+                new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("xx:competitor:7")));
+        assertThat(alias.receives(URN.parse("od:tournament:7"))).isFalse();
+        assertThat(alias.receives(URN.parse("xx:competitor:7"))).isFalse();
+        assertThat(alias.receives(URN.parse("od:competitor:7"))).isFalse();
+    }
+
+    @Test
+    void aSessionGivenAnotherPrefixDoesNotReceiveTheCanonicalEvent() {
+        var otherPrefix =
+                new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("xx:tournament:7")));
+        assertThat(otherPrefix.receives(URN.parse("od:tournament:7"))).isFalse();
+        assertThat(otherPrefix.receives(URN.parse("xx:tournament:7"))).isFalse();
+    }
+
+    @Test
+    void aSessionGivenTheCanonicalEventReceivesEveryRequestSpellingOfIt() {
+        var tournament =
+                new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("od:tournament:7")));
+        for (var form : List.of("xx:competitor:7", "od:competitor:7", "xx:tournament:7", "od:tournament:7")) {
+            assertThat(tournament.receives(URN.parse(form))).as(form).isTrue();
+        }
+    }
+
+    @Test
+    void aMatchReceivesItself() {
+        var match = new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("od:match:5")));
+        assertThat(match.receives(URN.parse("od:match:5"))).isTrue();
     }
 
     @ParameterizedTest
