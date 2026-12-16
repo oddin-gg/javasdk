@@ -13,13 +13,14 @@ import java.util.Set;
 public final class SessionInfo {
 
     /**
-     * An event as a routing key names it: its prefix, type and number, compared as written. A session's queue is
-     * bound literally to its events, so the session's events are held as {@link #literal}; the recovery API resolves
-     * a requested event and publishes its replay under the canonical key, {@link #canonical}: prefix {@code od}, a
-     * {@code competitor} type read as {@code tournament}, same number.
+     * An event as a routing key names it: its prefix and type compared as written, its number parsed. A session's
+     * queue is bound literally to its events, so the session's events are held as {@link #literal}; the recovery API
+     * resolves a requested event and publishes its replay under the canonical key, {@link #canonical}: prefix
+     * {@code od}, a {@code competitor} type read as {@code tournament}, same number.
      *
      * @param prefix the URN's prefix; {@code od} for a canonical key, as written for a literal one
      * @param type the URN's type; {@code tournament} for a competitor in a canonical key, as written for a literal one
+     * @param id the URN's number, parsed, so {@code od:match:01} and {@code od:match:1} are the same
      */
     record EventKey(String prefix, String type, long id) {
 
@@ -35,7 +36,7 @@ public final class SessionInfo {
             return new EventKey(CANONICAL_PREFIX, type, event.getId());
         }
 
-        /** The key of an event as a session's queue is bound to it: prefix, type and number as written. */
+        /** The key of an event as a session's queue is bound to it: prefix and type as written, number parsed. */
         static EventKey literal(URN event) {
             return new EventKey(event.getPrefix(), event.getType(), event.getId());
         }
@@ -93,10 +94,10 @@ public final class SessionInfo {
      * Whether the messages of one event can reach the session, given that it receives the producer: a
      * specified-matches session binds only the events it was given, any other interest binds the
      * producer's messages whole. A specified-matches session receives the event iff one of its events, taken
-     * literally (prefix, type and number as given), equals the canonical replay key of the requested event: prefix
-     * {@code od}, a {@code competitor} type read as {@code tournament}, same number. So a session given an event
-     * under another spelling than the canonical one is not a receiver of it: its queue is bound to a key the replay
-     * is not published under.
+     * literally (prefix and type as given, number parsed), equals the canonical replay key of the requested event:
+     * prefix {@code od}, a {@code competitor} type read as {@code tournament}, same number. So a session given an
+     * event with another prefix or type than the canonical one is not a receiver of it: its queue is bound to a key
+     * the replay is not published under.
      */
     public boolean receives(URN eventId) {
         return interest != MessageInterest.SPECIFIED_MATCHES_ONLY || keys.contains(EventKey.canonical(eventId));

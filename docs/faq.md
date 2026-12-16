@@ -198,28 +198,36 @@ The request was not accepted: the feed is not open yet (no queue exists for its 
 connection is down, 128 of that producer's event recoveries are in flight, 1024 completions of event
 recoveries are waiting to be heard (a global listener that is stuck or slow has not taken them), a
 session's channel did not come back in time, no session can receive the event, the last session that
-could receive it closed before the API answered, or the feed is closed or a replay feed.
+could receive it closed before the API answered with no session's marker having returned the request id,
+or the feed is closed or a replay feed.
 
 No session can receive the event when no session receives its producer at all (a prematch event on a
 feed that is live only, say), or when every one that does is of specified matches only and was not given
 the event. Nothing is sent, and the log says so, at most once in a thousand. A specified-matches session
-receives the event only if one of its events, as you gave it, equals the canonical replay key of the
-requested event: prefix `od`, a `competitor` type read as `tournament`, same number. So give a session its
-events spelled so (for example `od:tournament:123`), or a recovery of them is refused.
+receives the event only if one of its events matches the canonical replay key of the requested event:
+prefix `od`, a `competitor` type read as `tournament`, same number. The session's key is its event's prefix
+and type as configured, with the number parsed, so `od:match:01` binds the same key as `od:match:1`. So
+give a session its events with the canonical prefix and type (for example `od:tournament:123`), or a
+recovery of them is refused when no other session can receive it.
 
 A session closing while the feed runs ends the request in one of three ways. Once the last session that could
 receive the event has closed:
 
 - while the request still waits for a session's channel: it is refused at once, with null, and nothing is sent;
-- before the API has answered: the caller hears null, and the status reads `FAILED`;
+- before the API has answered: the caller hears null unless a session's marker had already returned the
+  request id; the status reads `FAILED` unless an awaited session took its marker without discarding its
+  replay, which completes it;
 - after the API has accepted it: the status reads `FAILED`, since no snapshot complete can arrive any more,
-  unless a session had taken it before it closed, which completes it.
+  unless an awaited session had taken its marker without discarding its replay before it closed, which
+  completes it.
 
 When the feed itself closes (`OddsFeed.close`), a session closing completes or fails no request: every event
-recovery still pending ends `FAILED` with the reason `the feed closed`, even one whose snapshot complete some
-session already saw, and a snapshot complete that arrives once the close has begun is ignored. A recovery that
-had already completed keeps `COMPLETED`. A caller still waiting for the API's answer, or for a session's
-channel, hears null.
+recovery still pending at the final actor close ends `FAILED` with the reason `the feed closed`, even one
+whose snapshot complete some session already saw, and a snapshot complete that arrives once the close has
+begun is ignored. A recovery that had already completed keeps `COMPLETED`. A caller still waiting for the
+API's answer at the final actor close, or for a session's channel, hears null. An HTTP success handled during
+shutdown can still return a request id, though an event recovery still pending at the final actor close ends
+`FAILED`.
 
 ### An event recovery completed, but a session got none of its messages.
 
