@@ -262,6 +262,14 @@ class EventReceiversTest {
     }
 
     @Test
+    void aSessionGivenTheCompetitorTypeOnlyDoesNotReceiveTheEventUnderAnyRequestSpelling() {
+        var competitor =
+                new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("od:competitor:7")));
+        assertThat(competitor.receives(URN.parse("od:tournament:7"))).isFalse();
+        assertThat(competitor.receives(URN.parse("od:competitor:7"))).isFalse();
+    }
+
+    @Test
     void aSessionGivenAnAliasOnlyDoesNotReceiveTheEventUnderAnyRequestSpelling() {
         var alias =
                 new SessionInfo(1, MessageInterest.SPECIFIED_MATCHES_ONLY, true, Set.of(URN.parse("xx:competitor:7")));

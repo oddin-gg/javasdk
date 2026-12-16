@@ -111,6 +111,19 @@ class EventReceiversEdgeTest {
     }
 
     @Test
+    void aSessionGivenOnlyTheCompetitorTypeIsNoReceiverAndTheRequestIsRefused() {
+        feed.open(specified(OTHER_SESSION, URN.parse("od:competitor:7")));
+        feed.start();
+        var calls = feed.calls.size();
+
+        assertThat(feed.recoverEvent(PRE, URN.parse("od:tournament:7"))).isCompletedWithValue(null);
+        assertThat(feed.recoverEvent(PRE, URN.parse("od:competitor:7"))).isCompletedWithValue(null);
+        assertThat(feed.calls).hasSize(calls);
+        assertThat(feed.counters.eventRefused()).isEqualTo(2);
+        assertNothingTracked();
+    }
+
+    @Test
     void theSameUrnWrittenWithALeadingZeroIsTheSameEvent() {
         feed.open(specified(OTHER_SESSION, URN.parse("od:match:01")));
         feed.start();

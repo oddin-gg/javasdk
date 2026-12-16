@@ -30,11 +30,15 @@ public interface BaseOddsFeedListener<T extends SportEvent> {
     /**
      * A message the SDK could not decode, one over the maximum message size, which is not decoded, or one that
      * decoded but names no single event: the event id of its body is missing, is no URN or is not the event of its
-     * routing key. Such a message is handled no further, so no cache is written for it and no other callback is
-     * called. One whose routing key names no usable event is not delivered here either, as there is no event to
-     * name; it is counted and logged. Does nothing unless overridden, as in 0.0.x. A message that decoded and names
-     * one event, but that the SDK failed to write to its caches or to build, is reported to the global listener's
-     * {@code onCallbackFailure} instead, where 0.0.x called this.
+     * routing key. Such a message is handled no further: no typed event callback runs and no event cache is written
+     * for it. A message that decoded still reaches the extended listener's raw callbacks, before this one, as
+     * every decoded message does; one that did not decode does not. One whose routing key names no usable event is
+     * not delivered here either, as there is no event to name; it is counted and logged. A decode failure, and a
+     * message that decoded but names no single event, is also reported to the global listener's {@code
+     * onCallbackFailure} with the callback {@code decode} and {@code clientCode} false. Does nothing unless
+     * overridden, as in 0.0.x. A message that decoded and names one event, but that the SDK failed to write to its
+     * caches or to build, is reported to the global listener's {@code onCallbackFailure} instead, where 0.0.x
+     * called this.
      */
     default void onUnparsableMessage(OddsFeedSession session, UnparsableMessage<T> message) {}
 }

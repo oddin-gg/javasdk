@@ -207,13 +207,19 @@ receives the event only if one of its events, as you gave it, equals the canonic
 requested event: prefix `od`, a `competitor` type read as `tournament`, same number. So give a session its
 events spelled so (for example `od:tournament:123`), or a recovery of them is refused.
 
-A session closing ends the request in one of three ways. Once the last session that could receive the event
-has closed:
+A session closing while the feed runs ends the request in one of three ways. Once the last session that could
+receive the event has closed:
 
 - while the request still waits for a session's channel: it is refused at once, with null, and nothing is sent;
 - before the API has answered: the caller hears null, and the status reads `FAILED`;
 - after the API has accepted it: the status reads `FAILED`, since no snapshot complete can arrive any more,
   unless a session had taken it before it closed, which completes it.
+
+When the feed itself closes (`OddsFeed.close`), a session closing completes or fails no request: every event
+recovery still pending ends `FAILED` with the reason `the feed closed`, even one whose snapshot complete some
+session already saw, and a snapshot complete that arrives once the close has begun is ignored. A recovery that
+had already completed keeps `COMPLETED`. A caller still waiting for the API's answer, or for a session's
+channel, hears null.
 
 ### An event recovery completed, but a session got none of its messages.
 
