@@ -961,8 +961,9 @@ and REST workers post facts to it; it decides and posts work out.
   closed completes when the last one awaited closes. An event recovery waits only for
   the sessions that can receive the event: those that receive its producer and are not
   of specified matches only, or are and were given the event (the events count for that
-  interest alone), matched as the recovery API resolves it, by type and number, with the
-  prefix ignored and a competitor read as a tournament. A snapshot complete, a lost
+  interest alone): the requested event is resolved to its canonical replay key (prefix
+  `od`, a competitor as a tournament, same number) and compared with the session's events
+  as it was given them, since its queue is bound to them literally. A snapshot complete, a lost
   queue or a reset of any other session neither completes, fails, defers nor delays it.
   With no such session the request is refused before the API is asked (null, counted as
   refused, a throttled warning in the log), and when the last of them closes before one
