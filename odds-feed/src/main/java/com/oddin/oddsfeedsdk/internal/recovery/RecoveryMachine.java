@@ -3551,9 +3551,9 @@ final class RecoveryMachine {
     }
 
     /**
-     * The last session that could receive the event has closed with no awaited session's snapshot complete taken
-     * without a discard: it ends as failed. The caller hears null if the API has not answered and no session's
-     * marker had already returned the request id, as for a lost queue.
+     * While the feed runs, the last session that could receive the event has closed with no awaited session's
+     * snapshot complete taken without a discard: it ends as failed. The caller hears null if the API has not
+     * answered and no session's marker had already claimed the reply, as for a lost queue.
      */
     private void receiversGone(EventRecovery recovery) {
         eventRecoveries.remove(recovery.requestId);
