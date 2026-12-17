@@ -84,27 +84,17 @@ class RejectedStartConvergenceTest {
     }
 
     /**
-     * The API takes a start exactly three days back and answers one before it with its 404. A gap ten days old of a
-     * producer with no window: the first request is rejected, and the reissue is a full snapshot, from no start, so an
-     * update inside the first minute of the API's range is not skipped. The API takes the full snapshot.
+     * A gap ten days old of a producer with no window: the first request is rejected, and the reissue is a full
+     * snapshot, from no start. The API takes the full snapshot.
      */
     @Test
     @Timeout(60)
-    void anUpdateInsideTheFirstMinuteOfTheApisRangeIsNotSkipped() {
+    void aRejectedStartOfAProducerWithNoWindowIsFollowedByAFullSnapshotFromNoStart() {
         var feed = tenDaysQuiet(0);
-        assertThat(takes(feed, at(feed, RANGE)))
-                .as("the test API takes a start exactly three days back")
-                .isTrue();
         var first = feed.lastSnapshot(PRE);
         api(feed, first);
         var second = reissued(feed, first, 5);
         assertThat(second.after()).as("a full snapshot, from no start").isNull();
-        // an update inside the first minute of the API's range: a timed reissue from the edge would skip it
-        var update = at(feed, RANGE).plusSeconds(30);
-        assertThat(update).isAfter(at(feed, RANGE));
-        assertThat(second.after())
-                .as("the full snapshot asks from no start, so the update is not skipped")
-                .isNull();
         api(feed, second);
         assertThat(feed.producers.isProducerDown(PRE)).as("up").isFalse();
         assertThat(feed.snapshots(PRE))

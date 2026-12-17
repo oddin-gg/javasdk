@@ -4,8 +4,21 @@ import static com.oddin.oddsfeedsdk.internal.recovery.Harness.LIVE;
 import static com.oddin.oddsfeedsdk.internal.recovery.Harness.PRE;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.oddin.oddsfeedsdk.OddsFeedSession;
+import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent;
+import com.oddin.oddsfeedsdk.internal.session.SessionRegistry;
+import com.oddin.oddsfeedsdk.internal.session.Sessions;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
+import com.oddin.oddsfeedsdk.mq.entities.BetCancel;
+import com.oddin.oddsfeedsdk.mq.entities.BetSettlement;
+import com.oddin.oddsfeedsdk.mq.entities.BetStop;
+import com.oddin.oddsfeedsdk.mq.entities.FixtureChange;
+import com.oddin.oddsfeedsdk.mq.entities.OddsChange;
+import com.oddin.oddsfeedsdk.mq.entities.RollbackBetCancel;
+import com.oddin.oddsfeedsdk.mq.entities.RollbackBetSettlement;
+import com.oddin.oddsfeedsdk.subscribe.OddsFeedListener;
 import java.time.Duration;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -607,5 +620,296 @@ class FullSnapshotRetryPathsTest {
                 .isNull();
         feed.complete(third, 1);
         assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+    }
+
+    // ---- the same retry paths with sessions built by the public planner
+
+    /** Sessions of a supported configuration, built and planned by the public planner, in the order given. */
+    private static List<Sessions.Planned> planned(Harness feed, MessageInterest... interests) {
+        var registry = new SessionRegistry(null);
+        for (var interest : interests) {
+            registry.builder()
+                    .setListener(new Silent())
+                    .setMessageInterest(interest)
+                    .build();
+        }
+        return Sessions.plan(registry.open(), feed.producers.getAvailableProducers(), Harness.NODE)
+                .sessions();
+    }
+
+    private static void open(Harness feed, List<Sessions.Planned> sessions) {
+        for (var session : sessions) {
+            feed.open(session.info());
+        }
+    }
+
+    private Outbox.Call.Snapshot nextAfter(Outbox.Call.Snapshot previous) {
+        var next = feed.lastSnapshot(PRE);
+        return next.requestId() == previous.requestId() ? askedNext(previous) : next;
+    }
+
+    /**
+     * Two planned sessions of a supported configuration - a high and a low priority one, both taking snapshot
+     * completes and receiving both producers - the ladder of a rejected start to its full snapshot, the snapshot
+     * accepted, and session 2 discarding it: its gap asks for a full snapshot again while session 1 still waits for
+     * the snapshot complete.
+     */
+    private Outbox.Call.Snapshot plannedFullSnapshotDiscardedBySecondSession() {
+        feed = new Harness(Harness.settings(), false, 0);
+        open(feed, planned(feed, MessageInterest.HI_PRIORITY_ONLY, MessageInterest.LOW_PRIORITY_ONLY));
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(60));
+        feed.advance(Duration.ofDays(10));
+        feed.alive(PRE);
+        var first = feed.lastSnapshot(PRE);
+        assertThat(first.after()).as("a start, ten days back").isNotNull();
+        feed.refuse(first, 404);
+        var full = reissuedAfter(first);
+        assertThat(full.after())
+                .as("the first rejection of a producer with no window: a full snapshot")
+                .isNull();
+        feed.accept(full);
+        feed.machine.recoveryDiscarded(2, PRE, full.requestId());
+        return full;
+    }
+
+    /**
+     * A full snapshot discarded by a second planned session is asked for again as one once the first session's
+     * snapshot complete completes it: the rejection steps are cleared, and the gap asks for a full snapshot.
+     */
+    @Test
+    void aFullSnapshotDiscardedByASecondPlannedSessionIsAskedForAgainAfterTheFirstCompletes() {
+        var full = plannedFullSnapshotDiscardedBySecondSession();
+        feed.machine.snapshotComplete(1, PRE, full.requestId());
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("a full snapshot is owed: a restart asks for one")
+                .isNull();
+        var again = nextAfter(full);
+        assertThat(again.after()).as("a full snapshot").isNull();
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("still a full snapshot while it is in flight")
+                .isNull();
+    }
+
+    /** A planned session owing a full snapshot loses its queue: the gap asks for a full snapshot again. */
+    @Test
+    void aLostQueueOfASecondPlannedSessionOwingAFullSnapshotAsksForAFullSnapshot() {
+        var full = plannedFullSnapshotDiscardedBySecondSession();
+        feed.machine.snapshotComplete(1, PRE, full.requestId());
+        var before = feed.lastSnapshot(PRE);
+        feed.machine.channelLost(2);
+        feed.machine.channelReopened(2);
+        var next = nextAfter(before);
+        assertThat(next.after()).as("a full snapshot again").isNull();
+    }
+
+    /** The producer is disabled and enabled while a planned session owes a full snapshot: the gap still asks for one. */
+    @Test
+    void aDisableAndEnableOfAProducerWhosePlannedSessionDiscardsAFullSnapshotAsksForAFullSnapshot() {
+        var full = plannedFullSnapshotDiscardedBySecondSession();
+        feed.producers.setProducerState(PRE, false);
+        feed.producers.setProducerState(PRE, true);
+        feed.machine.snapshotComplete(1, PRE, full.requestId());
+        var next = nextAfter(full);
+        assertThat(next.after()).as("a full snapshot again").isNull();
+    }
+
+    /** The planned session's full gap survives its lane turning late and on time again. */
+    @Test
+    void aFullGapOfAPlannedSessionSurvivesALaneThatTurnsLateAndOnTimeAgain() {
+        var full = plannedFullSnapshotDiscardedBySecondSession();
+        for (int second = 1; second <= 60; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            if (tenth()) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+                feed.sessionAlive(1, PRE);
+                feed.sessionAlive(2, PRE);
+            }
+            feed.live(2, PRE, second <= 40 ? LATE_BY : Duration.ofSeconds(1));
+        }
+        feed.machine.snapshotComplete(1, PRE, full.requestId());
+        var next = nextAfter(full);
+        assertThat(next.after()).as("still a full snapshot").isNull();
+    }
+
+    /** The planned session's full gap survives a late spell that began before the discard. */
+    @Test
+    void aFullGapOfAPlannedSessionSurvivesALateSpellThatBeganBeforeTheDiscard() {
+        feed = new Harness(Harness.settings(), false, 0);
+        open(feed, planned(feed, MessageInterest.HI_PRIORITY_ONLY, MessageInterest.LOW_PRIORITY_ONLY));
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(60));
+        feed.advance(Duration.ofDays(10));
+        feed.alive(PRE);
+        var first = feed.lastSnapshot(PRE);
+        feed.refuse(first, 404);
+        var full = reissuedAfter(first);
+        assertThat(full.after()).as("a full snapshot").isNull();
+        feed.accept(full);
+        for (int second = 1; second <= 40; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            if (tenth()) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+                feed.sessionAlive(1, PRE);
+                feed.sessionAlive(2, PRE);
+            }
+            feed.live(2, PRE, LATE_BY);
+        }
+        assertThat(feed.machine.lateFrom(2, PRE)).as("a late start").isNotNull();
+        feed.machine.recoveryDiscarded(2, PRE, full.requestId());
+        for (int second = 1; second <= 30; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            if (tenth()) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+                feed.sessionAlive(1, PRE);
+                feed.sessionAlive(2, PRE);
+            }
+            feed.live(2, PRE, Duration.ofSeconds(1));
+        }
+        feed.machine.snapshotComplete(1, PRE, full.requestId());
+        var next = nextAfter(full);
+        assertThat(next.after()).as("still a full snapshot").isNull();
+    }
+
+    /** The planned session's full gap stays a full snapshot through the cap and the cool-down. */
+    @Test
+    void aFullGapOfAPlannedSessionStaysAFullSnapshotThroughTheCapAndTheCoolDown() {
+        var full = plannedFullSnapshotDiscardedBySecondSession();
+        feed.machine.snapshotComplete(1, PRE, full.requestId());
+        var request = nextAfter(full);
+        for (int i = 0; i < 4; i++) {
+            assertThat(request.after()).as("a full snapshot, request " + i).isNull();
+            feed.refuse(request, 503);
+            if (i < 3) {
+                request = reissuedAfter(request);
+            }
+        }
+        var spent = feed.snapshots(PRE).size();
+        for (int i = 0; i < 100 && feed.snapshots(PRE).size() == spent; i++) {
+            feed.advance(Duration.ofSeconds(10));
+            feed.alive(PRE);
+        }
+        assertThat(feed.snapshots(PRE)).as("asked again after the cool-down").hasSizeGreaterThan(spent);
+        assertThat(feed.lastSnapshot(PRE).after()).as("still a full snapshot").isNull();
+    }
+
+    /** A closed planned session's full gap leaves no trace on the next unrelated gap. */
+    @Test
+    void aClosedPlannedSessionsFullGapLeavesNoTraceOnTheNextUnrelatedGap() {
+        var full = plannedFullSnapshotDiscardedBySecondSession();
+        feed.machine.snapshotComplete(1, PRE, full.requestId());
+        feed.close(2);
+        feed.advance(Duration.ofSeconds(1));
+        feed.alive(PRE);
+        for (int second = 1; second <= 900; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            if (tenth()) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+                feed.sessionAlive(1, PRE);
+                feed.sessionAlive(1, LIVE);
+            }
+            feed.live(1, PRE, Duration.ZERO);
+            feed.machine.tick();
+        }
+        var before = feed.snapshots(PRE).size();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        for (int i = 0; i < 40 && feed.snapshots(PRE).size() == before; i++) {
+            feed.advance(Duration.ofSeconds(5));
+            feed.alive(PRE);
+        }
+        assertThat(feed.snapshots(PRE)).hasSizeGreaterThan(before);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("a start, as for a producer that never had a rejection")
+                .isNotNull();
+    }
+
+    /** The producer gap renumbered by an unsubscribed alive before the acceptance still asks for a full snapshot. */
+    @Test
+    void aProducerGapRenumberedByAnUnsubscribedAliveBeforeTheAcceptanceStillAsksForAFullSnapshotWithPlannedSessions() {
+        feed = new Harness(Harness.settings(), false, 0);
+        open(feed, planned(feed, MessageInterest.ALL));
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(60));
+        feed.advance(Duration.ofDays(10));
+        feed.alive(PRE);
+        var first = feed.lastSnapshot(PRE);
+        assertThat(first.after()).as("a start, ten days back").isNotNull();
+        feed.refuse(first, 404);
+        var second = reissuedAfter(first);
+        feed.refuse(second, 404);
+        var full = reissuedAfter(second);
+        assertThat(full.after()).as("a full snapshot").isNull();
+        feed.unsubscribed(PRE);
+        feed.complete(full, 1);
+        var next = feed.lastSnapshot(PRE);
+        for (int i = 0; i < 24 && next.requestId() == full.requestId(); i++) {
+            feed.advance(Duration.ofSeconds(5));
+            feed.alive(PRE);
+            next = feed.lastSnapshot(PRE);
+        }
+        assertThat(next.requestId()).as("asked for again").isNotEqualTo(full.requestId());
+        assertThat(next.after())
+                .as("the producer's gap carries the full snapshot's 0: asked for as one")
+                .isNull();
+    }
+
+    /** An event recovery answered with a 404 during the ladder counts no step, for a producer with a window. */
+    @Test
+    void anEventRecoveryAnsweredWithA404DuringTheLadderCountsNoStepWithPlannedSessions() {
+        feed = new Harness(Harness.settings(), false, 1);
+        open(feed, planned(feed, MessageInterest.ALL));
+        feed.start();
+        feed.bothUp(1);
+        feed.advance(Duration.ofDays(10));
+        feed.alive(PRE);
+        var first = feed.lastSnapshot(PRE);
+        assertThat(first.after()).as("a start").isNotNull();
+        feed.refuse(first, 404);
+        var event = feed.recoverEvent(PRE);
+        var call = feed.calls.getLast();
+        assertThat(call).isInstanceOf(Outbox.Call.Event.class);
+        feed.refuse(call, 404);
+        assertThat(event).isDone();
+        var second = reissuedAfter(first);
+        assertThat(second.after())
+                .as("one rejection of a start only: still a start")
+                .isNotNull();
+        feed.refuse(second, 404);
+        var third = reissuedAfter(second);
+        assertThat(third.after()).as("the second rejection: a full snapshot").isNull();
+        feed.complete(third, 1);
+        assertThat(feed.producers.isProducerDown(PRE)).isFalse();
+    }
+
+    /** A listener for sessions the planner builds; the recovery tests hand the machine their facts directly. */
+    private static final class Silent implements OddsFeedListener {
+        @Override
+        public void onOddsChange(OddsFeedSession session, OddsChange<SportEvent> message) {}
+
+        @Override
+        public void onBetStop(OddsFeedSession session, BetStop<SportEvent> message) {}
+
+        @Override
+        public void onBetSettlement(OddsFeedSession session, BetSettlement<SportEvent> message) {}
+
+        @Override
+        public void onRollbackBetSettlement(OddsFeedSession session, RollbackBetSettlement<SportEvent> message) {}
+
+        @Override
+        public void onRollbackBetCancel(OddsFeedSession session, RollbackBetCancel<SportEvent> message) {}
+
+        @Override
+        public void onBetCancel(OddsFeedSession session, BetCancel<SportEvent> message) {}
+
+        @Override
+        public void onFixtureChange(OddsFeedSession session, FixtureChange<SportEvent> message) {}
     }
 }

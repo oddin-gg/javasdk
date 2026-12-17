@@ -240,9 +240,12 @@ A session of specified matches is narrowed per event, since its events are known
 
 ### `setProducerRecoveryFromTimestamp` throws `IllegalArgumentException`.
 
-The timestamp is older than the producer's stateful recovery window. Once it has refused a point as too old,
-the producer's first recovery is a full snapshot, whether you then pass 0 or nothing, with an initial snapshot
-interval or not. Pass 0 for a full recovery.
+The timestamp is older than the producer's stateful recovery window. For a producer with a stateful recovery
+window, once it has refused a point as too old, the producer's first recovery is a full snapshot, whether you
+then pass 0 or nothing, with an initial snapshot interval or not. A producer whose list gives no window is not
+clamped: any past timestamp is refused, and with an initial snapshot interval a refused point followed by 0 still
+starts a timed recovery, until the API rejects the first start and the next request is a full snapshot. Pass 0
+for a full recovery.
 See [Resuming after a restart](integration-guide.md#resuming-after-a-restart).
 
 ### I set the recovery timestamp and it was ignored.
