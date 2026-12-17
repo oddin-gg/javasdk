@@ -96,6 +96,7 @@ public final class Producers implements ProducerManager {
                             0,
                             ProducerState.NO_RESUME_POINT,
                             0,
+                            false,
                             null)));
         }
         this.producers = Collections.unmodifiableMap(byId);
@@ -363,7 +364,8 @@ public final class Producers implements ProducerManager {
      *
      * @throws IllegalArgumentException when it is further back than the producer's stateful recovery
      *     window, with 0.0.x's message; so is any negative one, also near {@link Long#MIN_VALUE}, where
-     *     0.0.x's subtraction overflowed and let it through
+     *     0.0.x's subtraction overflowed and let it through. A refused positive start of a producer with a
+     *     window records that its first recovery must be a full snapshot ({@link #fullSnapshotAtStart}).
      */
     @Override
     public void setProducerRecoveryFromTimestamp(long producerId, long timestamp) {
@@ -381,6 +383,11 @@ public final class Producers implements ProducerManager {
                 if (timestamp < 0
                         || clock.millis() - timestamp
                                 > Duration.ofMinutes(window).toMillis()) {
+                    if (!opened && timestamp > 0 && window > 0) {
+                        // refused as too old for a producer with a window: its first recovery must be a full
+                        // snapshot, whether the client then passes 0 or nothing
+                        state.updateAndGet(s -> s.withFullSnapshotAtStart(true));
+                    }
                     throw new IllegalArgumentException(String.format(
                             "Last received message timestamp can not be more than '%s' minutes ago, producerId:%s"
                                     + " timestamp:%s (max recovery = '%s' minutes ago)",
@@ -389,7 +396,7 @@ public final class Producers implements ProducerManager {
             }
             ignored = opened;
             if (!ignored) {
-                state.updateAndGet(s -> s.withRecoveryFrom(timestamp));
+                state.updateAndGet(s -> s.withRecoveryFrom(timestamp, timestamp == 0 && s.fullSnapshotAtStart()));
             }
         } finally {
             recoveryStarts.unlock();
@@ -426,6 +433,20 @@ public final class Producers implements ProducerManager {
     public long recoveryFrom(long id) {
         AtomicReference<ProducerState> state = producers.get(id);
         return state == null ? 0 : state.get().recoveryFrom();
+    }
+
+    /**
+     * Whether the client's recovery start was refused as too old for the producer's stateful recovery window, so
+     * its first recovery must be a full snapshot; false for a producer the list does not have.
+     */
+    public boolean fullSnapshotAtStart(long id) {
+        AtomicReference<ProducerState> state = producers.get(id);
+        return state != null && state.get().fullSnapshotAtStart();
+    }
+
+    /** The producer's first recovery delivered the full snapshot it owed at start. */
+    public void clearFullSnapshotAtStart(long id) {
+        update(id, state -> state.withFullSnapshotAtStart(false));
     }
 
     @Override

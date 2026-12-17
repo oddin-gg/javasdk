@@ -174,6 +174,27 @@ final class RecoveryMachine {
     static final Duration WINDOW_EDGE_MARGIN = Duration.ofMinutes(1);
 
     /**
+     * How far back the API takes a recovery's start: its 404 says "Supported is only 3 day range", with no value the
+     * SDK could read. A producer with no stateful window of its own counts it as its window once the API has rejected
+     * a start ({@link #window}), for the safety net and the clocks; its next request asks for a full snapshot
+     * ({@link #asksFullSnapshot}).
+     */
+    private static final Duration API_RANGE = Duration.ofDays(3);
+
+    /**
+     * The rejections in a row of a request that asks from a start ({@link Track#rejections}) after which a producer
+     * with a stateful window asks for a full snapshot: a start further on would be rejected again as often as not, as
+     * the API's range is not known.
+     */
+    private static final int REJECTIONS_BEFORE_FULL_SNAPSHOT = 2;
+
+    /**
+     * The rejections in a row after which a producer with no stateful window asks for a full snapshot: the first, as
+     * it has no window to count back from and the API's range is not known.
+     */
+    private static final int REJECTIONS_BEFORE_FULL_SNAPSHOT_WITHOUT_WINDOW = 1;
+
+    /**
      * How long an alive's offset counts for the stateful recovery window's start, by the monotonic clock:
      * the minute the alive dispatcher keeps the offsets for its marks.
      */
@@ -596,7 +617,9 @@ final class RecoveryMachine {
      * there is or that alive; a reset done opened its lanes' gaps from where its loss starts already as it
      * was made, and its session took no completion since; the rest move nothing back. So the point is never
      * ahead of what a fact left could have needed; and it only goes back, as every point does once the feed
-     * is closing.
+     * is closing. A producer that owes a full snapshot ({@link #owesFullSnapshot}) goes back to the
+     * point {@link #owedPoint} gives: 0, a full snapshot, or, with an initial snapshot interval, the
+     * point itself.
      */
     void unhandledAtClose(Map<Long, Long> backTo) {
         for (Track track : tracks.values()) {
@@ -606,6 +629,9 @@ final class RecoveryMachine {
             Long back = backTo.get(track.id);
             if (back != null) {
                 floor = Math.min(floor, back);
+            }
+            if (floor != NO_POINT && owesFullSnapshot(track)) {
+                floor = owedPoint(floor);
             }
             if (floor != track.published) {
                 LOG.warn(
@@ -1939,7 +1965,8 @@ final class RecoveryMachine {
      * needs nothing here: the gaps of one that ended without completing are still open, and a completed one the
      * machine no longer remembers began no earlier than where a lane may still hold what it sent ({@link
      * #heldFrom}), which the published point has not passed; a session still open gets its gap from there in
-     * {@link #recoveryDiscarded}.
+     * {@link #recoveryDiscarded}. A discarded full snapshot publishes the point {@link #owedPoint} gives:
+     * 0, a full snapshot, or, with an initial snapshot interval, the timed start of its messages.
      */
     void discardedAtClose(long producerId, long requestId) {
         Track track = tracks.get(producerId);
@@ -1951,11 +1978,23 @@ final class RecoveryMachine {
     private void discardedAtClose(Track track, long requestId) {
         Active active = track.active;
         Finished finished = finished(track, requestId);
+        boolean full;
+        if (active != null && active.requestId == requestId) {
+            full = active.after == 0;
+        } else {
+            full = finished != null && finished.asked() == 0;
+        }
         long from = active != null && active.requestId == requestId
                 ? recoveryStart(track, active)
                 : finished != null ? finished.from() : NO_POINT;
         // NO_POINT is below any point: one never published stays so
-        if (!started || from == NO_POINT || from >= track.published) {
+        if (!started || from == NO_POINT) {
+            return;
+        }
+        if (full) {
+            from = owedPoint(from);
+        }
+        if (from >= track.published) {
             return;
         }
         LOG.info(
@@ -2005,7 +2044,9 @@ final class RecoveryMachine {
      * started, which a recovery that was asked for with a window's clamp may have moved on. The gap is merged with
      * the lane's, so the earlier start is kept, and it has a new number, later than anything the recovery covers,
      * so it stays open when the recovery ends. A mark of a reset not made yet is cleared: the gap stands for a
-     * recovery that is missing now.
+     * recovery that is missing now. A recovery that was a full snapshot asks for one again ({@link Gap#asked}): the
+     * gap keeps the start of what is outstanding, which the resume point published for it counts from, and the
+     * request asks for a full snapshot whatever that start is.
      */
     private void retryWhatWasDropped(Track track, SessionState session, long from, Starts asked) {
         Lane lane = requireNonNull(session.lanes.get(track.id));
@@ -2274,6 +2315,10 @@ final class RecoveryMachine {
                     if (rejected) {
                         // the API said no to this start: no request of the producer asks from it or from an earlier one
                         track.rejectedUpTo = Math.max(track.rejectedUpTo, active.after);
+                        if (active.after > 0) {
+                            // a full snapshot is asked from no start, so the API cannot have rejected one
+                            track.rejections++;
+                        }
                     }
                     failed(track, active, mono, "the API did not accept it: " + failure.getMessage());
                 }
@@ -2453,6 +2498,12 @@ final class RecoveryMachine {
                 continue;
             }
             track.disabledNoticed = false;
+            if (track.active == null) {
+                // the gaps went away, with a session that closed or a reset given up, while the producer waited out a
+                // backoff, so no answer says so: a gap that opens now, the silence below included, is no step of a
+                // ladder that began with the last
+                clearRejectionsIfNothingMissing(track);
+            }
             downWhileResetting(track);
             downWhileDropped(track);
             Active active = track.active;
@@ -2748,7 +2799,10 @@ final class RecoveryMachine {
         long gapStart = oldestGap(track);
         long after = after(track, gapStart);
         // where the machine counts its messages from: the start without the window edge's margin
-        long netAfter = Math.min(after, after(track, gapStart, 0, windowNow(track)));
+        // a full snapshot has no start, but what is outstanding began at the gap's: that is where its messages are
+        // counted from, so that the resume point and a retry of it keep the start of the gap, not 0, a cold start
+        long netAfter =
+                after == 0 ? capped(track, gapStart) : Math.min(after, after(track, gapStart, 0, windowNow(track)));
         long requestId = ids.next(this::inFlight);
         var active = new Active(
                 requestId,
@@ -2800,7 +2854,7 @@ final class RecoveryMachine {
             requestId,
             track.id,
             Instant.ofEpochMilli(gapStart),
-            track.producer.getStatefulRecoveryWindowInMinutes(),
+            Duration.ofMillis(window(track)).toMinutes(),
             Instant.ofEpochMilli(after),
             Duration.ofMillis(after - gapStart)
         };
@@ -2854,16 +2908,25 @@ final class RecoveryMachine {
      * <p>A start the API rejected ({@link Track#rejectedUpTo}), and any before it, is treated as one before the window:
      * whatever holds it, the gap's own start included, the request asks from the edge instead, or from the earliest
      * start inside the window past the rejected one, or from a millisecond past the rejected start where that lies
-     * later still; so does the request of a producer with no stateful window. After a step back of the producer's clock
-     * the mark can lie past the producer's now: no request then asks from the mark but from the producer's now, as the
-     * cap wins over the floor and a start past now asks for nothing ({@link #rejectedFloor}).
+     * later still; so does the request of a producer with no stateful window, until the API has rejected a start of it:
+     * the producer then asks for a full snapshot ({@link #asksFullSnapshot}), as its window is not known. After a step
+     * back of the producer's clock the mark can lie past the producer's now: no request then asks from the mark but
+     * from the producer's now, as the cap wins over the floor and a start past now asks for nothing
+     * ({@link #rejectedFloor}).
+     *
+     * <p>A producer whose starts the API rejected twice in a row ({@link Track#rejections}) asks for a full snapshot,
+     * and so does a producer with no stateful window after the first rejection: which loses nothing and asks from no
+     * start the API can reject, as a start a millisecond past the last may be refused as often as not, and the API
+     * tells no start it takes. A full snapshot the API rejects too is asked again as any failed request is, at the
+     * pace of the reissues and the cool-down.
      */
     private long after(Track track, long oldestGap) {
         long after = oldestGap;
         long window = window(track);
         long rejected = rejectedFloor(track);
-        if (after == 0) {
-            return capped(track, after);
+        if (after == 0 || asksFullSnapshot(track)) {
+            // no start but the one a full snapshot is without
+            return 0;
         }
         if (window <= 0) {
             // no window to count from, but a start the API rejected is no start to ask from either
@@ -2882,6 +2945,51 @@ final class RecoveryMachine {
         // a start of the floor or later stays there: the cap is the producer's now, and the floor of a rejected start
         // lies no later than that
         return Math.max(capped(track, after), Math.min(after, edge));
+    }
+
+    /**
+     * Whether the next recovery of the producer is a full snapshot: the API rejected the starts asked from in a row
+     * ({@link Track#rejections}), the client's start was refused as too old for the producer's stateful recovery
+     * window ({@link Producers#fullSnapshotAtStart}), or a gap of the producer's or of a lane's asks again for a
+     * recovery that was one ({@link Gap#asked}); the producer's own gap takes the starts of a recovery that an
+     * unsubscribed alive renumbers it under ({@link #askedAgainFrom}), and keeps them when that recovery completes.
+     */
+    private boolean asksFullSnapshot(Track track) {
+        int rejections = track.producer.getStatefulRecoveryWindowInMinutes() <= 0
+                ? REJECTIONS_BEFORE_FULL_SNAPSHOT_WITHOUT_WINDOW
+                : REJECTIONS_BEFORE_FULL_SNAPSHOT;
+        if (track.rejections >= rejections
+                || producers.fullSnapshotAtStart(track.id)
+                || (track.gap != null && track.gap.asked.fullSnapshot())) {
+            return true;
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && lane.gap != null && lane.gap.asked.fullSnapshot()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a restart from the published resume point must ask for a full snapshot, wider than what the next
+     * request of the producer asks ({@link #asksFullSnapshot} stays the request rule): also while a session's lane
+     * for the producer may still hold messages of a completed full snapshot ({@link Lane#owed}), a genuine late start
+     * kept a full snapshot ({@link Lane#lateAsked}), or a disabled producer's lane kept one ({@link
+     * Lane#disabledAsked}).
+     */
+    private boolean owesFullSnapshot(Track track) {
+        if (asksFullSnapshot(track)) {
+            return true;
+        }
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && (laneAsked(lane).fullSnapshot() || lane.disabledAsked.fullSnapshot())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2926,6 +3034,10 @@ final class RecoveryMachine {
     private long after(Track track, long oldestGap, long margin, long now) {
         long after = oldestGap;
         long window = window(track);
+        if (asksFullSnapshot(track)) {
+            // a full snapshot covers any checkpoint: nothing lies before the start of one
+            return 0;
+        }
         if (after == 0 || window <= 0) {
             return capped(track, after);
         }
@@ -2941,10 +3053,15 @@ final class RecoveryMachine {
         return Math.max(capped(track, Math.max(after, windowStart)), windowStart);
     }
 
-    /** The producer's stateful recovery window, in millis; 0 or less for none. */
+    /**
+     * The producer's stateful recovery window, in millis; 0 or less for none, until the API rejects a start the
+     * producer asked from: then the API's own range ({@link #API_RANGE}), counted by the safety net's check and the
+     * clocks of the window alike; the next request asks for a full snapshot ({@link #asksFullSnapshot}).
+     */
     private static long window(Track track) {
-        return Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
+        long window = Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
                 .toMillis();
+        return window <= 0 && track.rejections > 0 ? API_RANGE.toMillis() : window;
     }
 
     /**
@@ -3179,12 +3296,17 @@ final class RecoveryMachine {
         // the API took the request, and a snapshot complete came: that says nothing against the next one
         track.failures = 0;
         track.refused = false;
+        track.rejections = 0;
         track.retryAt = 0;
         track.capSpentAt = 0;
         boolean delivered = !active.tookOut || active.seen.stream().anyMatch(sessions::containsKey);
         if (delivered) {
             counters.completed.incrementAndGet();
             track.everRecovered = true;
+            if (active.after == 0 && producers.fullSnapshotAtStart(track.id)) {
+                // only a full snapshot pays what a refused start owed
+                producers.clearFullSnapshotAtStart(track.id);
+            }
             LOG.info(
                     "Recovery {} of producer {} completed in {} ms, for {}",
                     active.requestId,
@@ -3225,6 +3347,7 @@ final class RecoveryMachine {
             // nothing is missing, so nothing is asked for again, and nothing failed in a row
             track.failures = 0;
             track.refused = false;
+            clearRejectionsIfNothingMissing(track);
             upIfNothingMissing(track);
             return;
         }
@@ -3397,6 +3520,10 @@ final class RecoveryMachine {
         return null;
     }
 
+    /**
+     * Gives the producer's recovery a new run of reissues. {@link Track#rejections} stays: a producer that is silent
+     * or in its cool-down has not been told by the API that the start it asks from is one it takes.
+     */
     private void rearm(Track track) {
         track.failures = 0;
         track.refused = false;
@@ -3580,10 +3707,30 @@ final class RecoveryMachine {
      * part of the interval. So the point is the start a cold start asks from at the feed's start, that interval
      * counted back from it ({@link Track#coldStart}), or the point itself where that is earlier; the lag of the
      * producer's clock that this can cover is the interval and the time from the start to the disable.
+     *
+     * <p>While the producer owes a full snapshot ({@link #owesFullSnapshot}), the point is what a restart must ask
+     * for to get it: 0, a full snapshot, or, with an initial snapshot interval, the timed point itself, since 0
+     * would be read as a cold start by a restart ({@link #owedPoint}). The point may move on again once the
+     * obligation is gone.
      */
     private long publishedPoint(Track track) {
         long point = heldPoint(track);
-        return point == NO_POINT || track.disabledClock == null ? point : Math.min(point, track.coldStart);
+        if (point == NO_POINT) {
+            return point;
+        }
+        if (owesFullSnapshot(track)) {
+            point = owedPoint(point);
+        }
+        return track.disabledClock == null ? point : Math.min(point, track.coldStart);
+    }
+
+    /**
+     * The point a published resume point takes while the producer owes a full snapshot ({@link #owesFullSnapshot}):
+     * 0, a full snapshot, with no initial snapshot interval; with an initial snapshot interval, {@code point}
+     * itself, the timed point it would be without the rule, since 0 would be read as a cold start by a restart.
+     */
+    private long owedPoint(long point) {
+        return settings.initialSnapshotInterval() == null ? 0 : point;
     }
 
     /** {@link #resumePoint} of the sessions and the producer's gap alone. */
@@ -3606,8 +3753,11 @@ final class RecoveryMachine {
      * Producer#getTimestampForRecovery()}: the actor calls it after every fact. Nothing before the
      * start, when the client's own start stands; a producer no session receives keeps what it had;
      * once the feed is {@link #closing}, only a point that goes back - and a gap of the producer's
-     * opened after its last session closed still takes it back. Each is capped at the producer's
-     * now, so a client that persists it never resumes from the producer's future.
+     * opened after its last session closed still takes it back. A producer that owes a full snapshot
+     * ({@link #owesFullSnapshot}) publishes what {@link #owedPoint} gives: 0, a full snapshot, or, with
+     * an initial snapshot interval, the timed point it would otherwise publish; and so does the closing
+     * fallback of a producer's own gap. Each is capped at the producer's now, so a client that persists
+     * it never resumes from the producer's future.
      */
     void publishResumePoints() {
         if (!started) {
@@ -3621,6 +3771,9 @@ final class RecoveryMachine {
                 // missed: the point the client keeps goes back to its start all the same; one
                 // never published stays so, since NO_POINT is below any point
                 point = Math.min(track.published, gap.from);
+                if (point != NO_POINT && owesFullSnapshot(track)) {
+                    point = owedPoint(point);
+                }
             }
             point = capped(track, point);
             if (point != NO_POINT
@@ -3695,6 +3848,34 @@ final class RecoveryMachine {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether a lane keeps a late start that a recovery is yet to ask for: one that is genuine, which the lane asks for
+     * once it is on time ({@link #lateAgain}). A gap that went back into the late start ({@link #lateFound}, a reset
+     * not made, {@link #giveBackLateStart}) is no less missing for that.
+     */
+    private boolean hasGenuineLateStart(Track track) {
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && lane.lateSet && lane.genuine) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Ends the steps of a rejected start ({@link Track#rejections}) when nothing is missing of the producer any more:
+     * no gap, no lane's late start that is yet to be asked for, and no recovery in flight. Every place that says so
+     * asks here, so that a gap held in a late start is as missing as one open. The gap of a reset not made yet, which
+     * {@link #hasDownGaps} leaves out, needs no check of its own: it lives while the recoveries the reset waits for
+     * are in flight, and every end of one cancels the reset and closes it.
+     */
+    private void clearRejectionsIfNothingMissing(Track track) {
+        if (track.rejections > 0 && track.active == null && !hasDownGaps(track) && !hasGenuineLateStart(track)) {
+            track.rejections = 0;
+        }
     }
 
     /**
@@ -3850,9 +4031,9 @@ final class RecoveryMachine {
             // from where the lane may have lost messages while it was late, when it was
             long from = lane.lateSet ? Math.min(lane.checkpoint, lane.lateFrom) : lane.checkpoint;
             lane.gap = openGap(lane.gap, from, true);
-            if (lane.lateSet) {
-                lane.gap.asked = lane.gap.asked.with(lane.lateAsked);
-            }
+            // what the lane holds of full snapshots too, as beyondWindow counts it: the preflight asks for what the
+            // reset will ask for again
+            lane.gap.asked = lane.gap.asked.with(laneAsked(lane));
             unaccepted.add(entry.getKey());
         }
         var pending = new PendingReset(unaccepted, track.id, age, ++resetSeq);
@@ -3945,7 +4126,10 @@ final class RecoveryMachine {
         long checkpoint = dropStart(session, lane);
         long window = window(track);
         long margin = Math.clamp(window / 2, 0, WINDOW_MARGIN.toMillis()) + edge(window);
+        // a lane that holds the messages of a full snapshot, or is late from one, takes them into the gap of its reset
+        // (trigger, reset): the recovery after it is a full snapshot, which covers any checkpoint
         return checkpoint != 0
+                && !laneAsked(lane).fullSnapshot()
                 && checkpoint < after(track, Math.min(oldestGap(track), checkpoint), margin, latestNow(track));
     }
 
@@ -3972,7 +4156,7 @@ final class RecoveryMachine {
                 age,
                 stale.id,
                 producer.id,
-                producer.producer.getStatefulRecoveryWindowInMinutes());
+                Duration.ofMillis(window(producer)).toMinutes());
         events.lagging(session.info.id(), true);
     }
 
@@ -4515,6 +4699,7 @@ final class RecoveryMachine {
                 && !hasDownGaps(track)) {
             // nothing is missing: what failed before does not count against what comes next
             rearm(track);
+            clearRejectionsIfNothingMissing(track);
             bringUp(track, StatusCause.RECOVERY_COMPLETED);
         }
     }
@@ -5067,6 +5252,14 @@ final class RecoveryMachine {
          */
         boolean refused;
         /**
+         * How many requests of this streak that asked from a start the API rejected in a row ({@link #rejectedUpTo}):
+         * after the first a producer with no stateful window asks for a full snapshot, after the second a producer
+         * with one does ({@link #after(Track, long)}). A rejected full snapshot does not count, nor does a timeout, a
+         * 5xx or any other failure. A completion, and nothing missing any more, clear it; a re-arm, which is no word
+         * of the API's, does not.
+         */
+        int rejections;
+        /**
          * The monotonic time before which no recovery of what a lane's lateness may have dropped goes out: one at
          * most per {@link #DELAY_RECOVERY_EVERY} maximum inactivities, from when the last went out, whatever became of
          * it. 0 for none.
@@ -5269,7 +5462,10 @@ final class RecoveryMachine {
          * What each recovery whose messages the session discarded, lost, dropped while the producer was disabled, or
          * may have lost to a queue length limit while it was late asked from: the recovery that asks for them again
          * asks from no later than the earliest that lies inside the window, as the window's clamp would move it past
-         * the start of what that recovery sent. See {@link #after(Track, long)}.
+         * the start of what that recovery sent. See {@link #after(Track, long)}. A full snapshot among them, asked from
+         * no start, is asked for again as one, whichever path the gap was opened on: its {@link #from} stays the start
+         * of what is outstanding, as the resume point published counts from it, and a 0 there is read as no resume
+         * point.
          */
         Starts asked = Starts.NONE;
         /**
@@ -5449,10 +5645,10 @@ final class RecoveryMachine {
     /**
      * What recoveries asked from ({@link Active#after}), each on its own, ascending: a recovery that asks for their
      * messages again asks from no later than the earliest still inside the window, and one that has left the window
-     * hides none of the later ones. At most {@link #KEPT}: past them the earliest goes, as it leaves the window first.
-     * Never changed.
+     * hides none of the later ones. At most {@link #KEPT}: past them the earliest goes, as it leaves the window first,
+     * but for a full snapshot, 0, which no start outlasts. Never changed.
      */
-    private static final class Starts {
+    static final class Starts {
         static final Starts NONE = new Starts(new long[0]);
         /** More than a lane's queue holds the recoveries of, or a gap asks again for, but for a flood. */
         private static final int KEPT = 8;
@@ -5477,7 +5673,13 @@ final class RecoveryMachine {
             System.arraycopy(values, 0, all, 0, insert);
             all[insert] = start;
             System.arraycopy(values, insert, all, insert + 1, values.length - insert);
-            return new Starts(all.length <= KEPT ? all : Arrays.copyOfRange(all, all.length - KEPT, all.length));
+            if (all.length <= KEPT) {
+                return new Starts(all);
+            }
+            var kept = Arrays.copyOfRange(all, all.length - KEPT, all.length);
+            // a full snapshot is never forgotten: whatever asks for those recoveries again asks for one
+            kept[0] = all[0] == 0 ? 0 : kept[0];
+            return new Starts(kept);
         }
 
         Starts with(Starts more) {
@@ -5486,6 +5688,11 @@ final class RecoveryMachine {
                 all = all.with(start);
             }
             return all;
+        }
+
+        /** Whether one of them is a full snapshot, 0: values are ascending, and none is before 0. */
+        boolean fullSnapshot() {
+            return values.length > 0 && values[0] == 0;
         }
 
         /** The earliest at or after {@code floor}; {@link Long#MAX_VALUE} for none. */

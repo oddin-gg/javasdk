@@ -46,7 +46,12 @@ public interface Producer {
      * messages stamped later. So right after the feed's first recovery, a full snapshot, it stays null - a full
      * recovery - until every session has processed the snapshot complete, longer while a session lags. A session closed while the feed runs no longer
      * counts. Once the feed begins to close, the point only goes back, whatever order its sessions
-     * close in, and it keeps its last value after, so a client reads it at shutdown. 0.0.x reported
+     * close in, and it keeps its last value after, so a client reads it at shutdown. While a session receives
+     * the producer and it owes a full snapshot - for example after the API rejected a start of a producer with no
+     * stateful recovery window, or two starts in a row of one with a window, or when a
+     * full snapshot is asked for again - it is null, a full recovery, until that snapshot completes; with an initial
+     * snapshot interval it stays the timed point, since 0 would ask only the interval. A producer no session
+     * receives keeps its point. 0.0.x reported
      * the last alive while the producer was up, which can be ahead of what was processed.
      *
      * <p>It can go back while a session is late, that is while it processes the producer's messages
@@ -57,8 +62,9 @@ public interface Producer {
      * than before; a restart from it recovers more, never less.
      *
      * <p>It is not clamped to the producer's stateful recovery window: after a long downtime the
-     * setter throws {@link IllegalArgumentException} for it. Catch that and pass 0, for a full
-     * recovery:
+     * setter throws {@link IllegalArgumentException} for it. Once the setter has refused a point as
+     * too old, the producer's first recovery is a full snapshot, whether the client then passes 0 or
+     * nothing, with an initial snapshot interval or not. Catch it and pass 0, for a full recovery:
      *
      * <pre>{@code
      * try {

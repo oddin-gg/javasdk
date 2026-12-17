@@ -221,12 +221,12 @@ class RejectedStartBreakerTest {
 
     /**
      * Two rejections in a row of a start inside the window: the second asks from a millisecond past the first, which
-     * the API rejects too, and the third from past the second, not again from it. The mark of the producer only moves
-     * on.
+     * the API rejects too, and the third asks for a full snapshot, not from past the second: the API tells no start it
+     * takes, and a millisecond on may be rejected as often as not.
      */
     @Test
     @Timeout(60)
-    void twoRejectionsInARowMoveTheRejectedStartOn() {
+    void twoRejectionsInARowAreFollowedByAFullSnapshot() {
         var shortWindow = lostAfter(5, 1, true);
         var first = shortWindow.lastSnapshot(PRE);
         shortWindow.refuse(first, 404);
@@ -242,9 +242,7 @@ class RejectedStartBreakerTest {
 
         var third = shortWindow.lastSnapshot(PRE);
         assertThat(third.requestId()).as("asked for again").isNotEqualTo(second.requestId());
-        assertThat(third.after())
-                .as("past the second start, which the API rejected too")
-                .isEqualTo(requireStart(second).plusMillis(1));
+        assertThat(third.after()).as("a full snapshot, from no start").isNull();
     }
 
     /**
@@ -300,7 +298,7 @@ class RejectedStartBreakerTest {
 
     /**
      * A producer with no stateful window has no window's start to count from, and no more reason to ask again from a
-     * start the API rejected: the request asks from a millisecond past it.
+     * start the API rejected: the reissue is a full snapshot, from no start.
      */
     @Test
     @Timeout(60)
@@ -314,7 +312,7 @@ class RejectedStartBreakerTest {
 
         var again = noWindow.lastSnapshot(PRE);
         assertThat(again.requestId()).as("asked for again").isNotEqualTo(first.requestId());
-        assertThat(again.after()).isEqualTo(requireStart(first).plusMillis(1));
+        assertThat(again.after()).as("a full snapshot, from no start").isNull();
     }
 
     /**
