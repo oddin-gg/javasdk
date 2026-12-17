@@ -254,7 +254,7 @@ window, once it has refused a point as too old, the producer's first recovery is
 then pass 0 or nothing, with an initial snapshot interval or not. A producer whose list gives no window is not
 clamped: any past timestamp is refused, and with an initial snapshot interval a refused point followed by 0 still
 starts a timed recovery, until the API rejects the first start and the next request is a full snapshot. Pass 0
-for a full recovery.
+to clear the point; for a producer with no window, a full snapshot needs the initial snapshot interval unset.
 See [Resuming after a restart](integration-guide.md#resuming-after-a-restart).
 
 ### I set the recovery timestamp and it was ignored.

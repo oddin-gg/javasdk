@@ -67,7 +67,8 @@ public interface Producer {
      * snapshot, whether the client then passes 0 or nothing, with an initial snapshot interval or not.
      * A producer whose list gives no window is not clamped: with an initial snapshot interval, a
      * refused point followed by 0 still starts a timed recovery, until the API rejects that start and
-     * the next request is a full snapshot. Catch it and pass 0, for a full recovery:
+     * the next request is a full snapshot. Catch it and pass 0 to clear the point (for a producer with
+     * no window, a full snapshot needs the initial snapshot interval unset):
      *
      * <pre>{@code
      * try {
