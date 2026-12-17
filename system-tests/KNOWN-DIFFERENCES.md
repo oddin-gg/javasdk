@@ -543,13 +543,16 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   session's channel is lost or being reset it is held, and sent only if the channel is back before
   the caller's wait, the HTTP timeout and a second, ends; otherwise the caller gets null and it is
   not sent. A request already on its way to the API when that wait ends can still be accepted:
-  the caller has null, and `onEventRecoveryCompleted` later names an id it never got. When the last
-  session that could receive the event closes while the request waits for a channel, it is refused
-  at once and nothing is sent; before the API has answered, the caller hears null unless a session's
-  marker had already returned the request id, and the status reads `FAILED` unless an awaited session
-  took its marker without discarding its replay, which completes it; after the API has answered, the
-  status reads `FAILED` too unless an awaited session took its marker without discarding its replay
-  before it closed, which completes it.
+  the caller has null, and `onEventRecoveryCompleted` later names an id it never got. While the feed is
+  running, when the last session that could receive the event closes while the request waits for a
+  channel, it is refused at once and nothing is sent; before the API has answered, the caller hears
+  null unless a session's marker had already claimed the reply, and the status reads `FAILED` unless
+  an awaited session took its marker without discarding its replay, which completes it; after the API
+  has answered, the status reads `FAILED` too unless an awaited session took its marker without
+  discarding its replay before it closed, which completes it. When the feed closes, a request still
+  queued for the actor gets null, as does a caller still waiting for the API's answer or a session's
+  channel, and every event recovery still pending at the final actor close ends `FAILED` with the
+  reason `the feed closed`, even one whose snapshot complete some session already saw.
 - **Why:** A request id the client keeps for a recovery whose messages can never arrive is a
   recovery it waits for in vain.
 - **Pinned by:** `BeforeOpenScenarioIT.anEventRecoveryAskedForBeforeOpenIsNotSent`

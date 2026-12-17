@@ -198,7 +198,7 @@ The request was not accepted: the feed is not open yet (no queue exists for its 
 connection is down, 128 of that producer's event recoveries are in flight, 1024 completions of event
 recoveries are waiting to be heard (a global listener that is stuck or slow has not taken them), a
 session's channel did not come back in time, no session can receive the event, the last session that
-could receive it closed before the API answered with no session's marker having returned the request id,
+could receive it closed before the API answered with no session's marker having claimed the reply,
 or the feed is closed or a replay feed.
 
 No session can receive the event when no session receives its producer at all (a prematch event on a
@@ -214,8 +214,9 @@ A session closing while the feed runs ends the request in one of three ways. Onc
 receive the event has closed:
 
 - while the request still waits for a session's channel: it is refused at once, with null, and nothing is sent;
-- before the API has answered: the caller hears null unless a session's marker had already returned the
-  request id; the status reads `FAILED` unless an awaited session took its marker without discarding its
+- before the API has answered: the caller hears null unless a session's marker had already claimed the
+  reply, in which case the actor returns the request id, and the reply thread may deliver it after the last
+  session closes; the status reads `FAILED` unless an awaited session took its marker without discarding its
   replay, which completes it;
 - after the API has accepted it: the status reads `FAILED`, since no snapshot complete can arrive any more,
   unless an awaited session had taken its marker without discarding its replay before it closed, which
@@ -224,10 +225,10 @@ receive the event has closed:
 When the feed itself closes (`OddsFeed.close`), a session closing completes or fails no request: every event
 recovery still pending at the final actor close ends `FAILED` with the reason `the feed closed`, even one
 whose snapshot complete some session already saw, and a snapshot complete that arrives once the close has
-begun is ignored. A recovery that had already completed keeps `COMPLETED`. A caller still waiting for the
-API's answer at the final actor close, or for a session's channel, hears null. An HTTP success handled during
-shutdown can still return a request id, though an event recovery still pending at the final actor close ends
-`FAILED`.
+begun is ignored. A recovery that had already completed keeps `COMPLETED`. A request still queued for the
+actor at the final close gets null, as does a caller still waiting for the API's answer or for a session's
+channel. An HTTP success handled during shutdown can still return a request id, though an event recovery
+still pending at the final actor close ends `FAILED`.
 
 ### An event recovery completed, but a session got none of its messages.
 

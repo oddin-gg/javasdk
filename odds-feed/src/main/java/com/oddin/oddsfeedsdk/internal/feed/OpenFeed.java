@@ -382,7 +382,8 @@ public final class OpenFeed {
      * for the HTTP timeout and a margin at most, as 0.0.x waited for its call.
      *
      * @return the request id, or null when the request was not accepted, was not answered in time,
-     *     names a producer the list does not have, or the feed is a replay feed or closed
+     *     names a producer the list does not have, or the feed is a replay feed or closes before the
+     *     request is answered
      */
     public @Nullable Long recoverEvent(long producerId, URN eventId, boolean stateful) {
         if (actor == null) {

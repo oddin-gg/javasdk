@@ -248,7 +248,11 @@ types in packages whose name contains `internal`.
 - Once `close()` has begun, no message reaches a session's listener, as in 0.0.x: a
   message a session's thread takes from then on is dropped unacknowledged, with nothing
   told to the recovery, and the resume point covers it. The sessions closing at shutdown
-  complete no recovery and bring no producer up.
+  complete no recovery and bring no producer up; every event recovery still pending at the
+  final actor close ends `FAILED` with the reason `the feed closed`, even one whose snapshot
+  complete some session already saw. A request still queued for the actor gets null, as does a
+  caller still waiting for an event recovery's API answer or a session's channel, while an
+  HTTP success handled during shutdown can still return its request id.
 - From `open()` to `close()` the feed keeps one non-daemon thread, `oddsfeed-keep-alive`,
   as 0.0.x's executors were non-daemon: every other thread of the SDK is a daemon or a
   virtual thread, so without it a client whose `main` returned after `open()` would exit
@@ -957,8 +961,8 @@ and REST workers post facts to it; it decides and posts work out.
   it - is still asked for, and its caller still hears its request id once the API
   accepts it, as in 0.0.x, but it ends as `FAILED`, with no completion reported, and
   counts as abandoned. The plan makes no session that receives an event and takes no
-  completions, so the first case does not arise from it. One a session saw before it
-  closed completes when the last one awaited closes. An event recovery waits only for
+  completions, so the first case does not arise from it. While the feed runs, one a session
+  saw before it closed completes when the last one awaited closes. An event recovery waits only for
   the sessions that can receive the event: those that receive its producer and are not
   of specified matches only, or are and were given the event (the events count for that
   interest alone): the requested event is resolved to its canonical replay key (prefix
@@ -966,9 +970,9 @@ and REST workers post facts to it; it decides and posts work out.
   as it was given them, since its queue is bound to them literally. A snapshot complete, a lost
   queue or a reset of any other session neither completes, fails, defers nor delays it.
   With no such session the request is refused before the API is asked (null, counted as
-  refused, a throttled warning in the log), and when the last of them closes before one
-  took its snapshot complete it ends as `FAILED`: for a request still waiting for a
-  channel, at once as a refusal with nothing sent. A priority-only session counts as a
+  refused, a throttled warning in the log), and, while the feed runs, when the last of them
+  closes before one took its snapshot complete it ends as `FAILED`: for a request still
+  waiting for a channel, at once as a refusal with nothing sent. A priority-only session counts as a
   receiver of every event of its producers, and its snapshot complete, which has no
   priority, is awaited, though an odds event recovery replays high-priority messages
   and a stateful one low-priority ones: one request can complete with a session
