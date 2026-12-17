@@ -168,10 +168,13 @@ snapshot, save each producer's resume point and pass it back on the next start.
 - `ProducerManager.setProducerRecoveryFromTimestamp(producerId, epochMillis)` takes it back.
   **Call it before `open()`.** Once `open()` has begun the call is ignored and a warning is logged.
 - It throws `IllegalArgumentException` when the point is older than the producer's stateful
-  recovery window (`Producer.getStatefulRecoveryWindowInMinutes()`): you were down too long. Once
-  it has refused a point as too old, the producer's first recovery is a full snapshot, whether you
-  then pass 0 or nothing, with an initial snapshot interval or not. Catch it and pass 0, which means
-  no resume point.
+  recovery window (`Producer.getStatefulRecoveryWindowInMinutes()`): you were down too long. For a
+  producer with a stateful recovery window, once it has refused a point as too old, the producer's
+  first recovery is a full snapshot, whether you then pass 0 or nothing, with an initial snapshot
+  interval or not. A producer whose list gives no window is not clamped: any past point is refused,
+  and with an initial snapshot interval a refused point followed by 0 still starts a timed recovery,
+  until the API rejects that start and the next request is a full snapshot. Catch it and pass 0,
+  which means no resume point.
 
 ```java
 var producers = oddsFeed.getProducerManager();   // this starts the feed: it needs the API
@@ -207,10 +210,12 @@ Things to know:
   moves forward: save what you read last, not the largest value you have seen.
 - Setting 0 asks for a full recovery. If you also set `setInitialSnapshotRecoveryInterval`, 0 means
   that interval instead: how far back a start with no resume point asks for, unless the setter
-  refused a point as too old, in which case the first recovery is a full snapshot regardless. A start is also
-  clamped to the producer's stateful recovery window. A producer whose list gives no window is not
-  clamped until the API rejects a start of it: after the first rejection it asks for a full snapshot,
-  as a producer with a window does after the second in a row.
+  refused a point as too old for a producer with a stateful recovery window, in which case the
+  first recovery is a full snapshot regardless. A start is also clamped to the producer's stateful
+  recovery window. A producer whose list gives no window is not clamped until the API rejects a
+  start of it: after the first rejection it asks for a full snapshot, as a producer with a window
+  does after the second in a row; with an initial snapshot interval, a refused point followed by 0
+  still starts a timed recovery until that first rejection.
 - Every producer starts down after `open()` and comes up when its first recovery completes
   (`onProducerStatusChange`, reason `FIRST_RECOVERY_COMPLETED`).
 - 0.0.x accepted the timestamp until a producer's first up, so setting it just after `open()` worked

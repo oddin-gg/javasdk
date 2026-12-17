@@ -62,9 +62,12 @@ public interface Producer {
      * than before; a restart from it recovers more, never less.
      *
      * <p>It is not clamped to the producer's stateful recovery window: after a long downtime the
-     * setter throws {@link IllegalArgumentException} for it. Once the setter has refused a point as
-     * too old, the producer's first recovery is a full snapshot, whether the client then passes 0 or
-     * nothing, with an initial snapshot interval or not. Catch it and pass 0, for a full recovery:
+     * setter throws {@link IllegalArgumentException} for it. For a producer with a stateful recovery
+     * window, once the setter has refused a point as too old, the producer's first recovery is a full
+     * snapshot, whether the client then passes 0 or nothing, with an initial snapshot interval or not.
+     * A producer whose list gives no window is not clamped: with an initial snapshot interval, a
+     * refused point followed by 0 still starts a timed recovery, until the API rejects that start and
+     * the next request is a full snapshot. Catch it and pass 0, for a full recovery:
      *
      * <pre>{@code
      * try {

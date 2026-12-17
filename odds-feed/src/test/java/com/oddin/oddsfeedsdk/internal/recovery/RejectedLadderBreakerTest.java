@@ -78,7 +78,8 @@ class RejectedLadderBreakerTest {
         assertThat(feed.producers.isProducerDown(PRE)).isFalse();
     }
 
-    /** 503, 404, 503, 404, then the full snapshot, the cap not yet spent (reissues = 3 + the first). */
+    /** No window: 503, 404 (the first rejection makes the next request a full snapshot), 404 of that full snapshot,
+     * then the full snapshot again, the cap not yet spent (reissues = 3 + the first). */
     @Test
     @Timeout(60)
     void fiveHundredsAroundRejections() {

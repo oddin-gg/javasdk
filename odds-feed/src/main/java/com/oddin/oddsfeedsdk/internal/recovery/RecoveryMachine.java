@@ -174,14 +174,6 @@ final class RecoveryMachine {
     static final Duration WINDOW_EDGE_MARGIN = Duration.ofMinutes(1);
 
     /**
-     * How far back the API takes a recovery's start: its 404 says "Supported is only 3 day range", with no value the
-     * SDK could read. A producer with no stateful window of its own counts it as its window once the API has rejected
-     * a start ({@link #window}), for the safety net and the clocks; its next request asks for a full snapshot
-     * ({@link #asksFullSnapshot}).
-     */
-    private static final Duration API_RANGE = Duration.ofDays(3);
-
-    /**
      * The rejections in a row of a request that asks from a start ({@link Track#rejections}) after which a producer
      * with a stateful window asks for a full snapshot: a start further on would be rejected again as often as not, as
      * the API's range is not known.
@@ -3054,15 +3046,10 @@ final class RecoveryMachine {
         return Math.max(capped(track, Math.max(after, windowStart)), windowStart);
     }
 
-    /**
-     * The producer's stateful recovery window, in millis; 0 or less for none, until the API rejects a start the
-     * producer asked from: then the API's own range ({@link #API_RANGE}), counted by the safety net's check and the
-     * clocks of the window alike; the next request asks for a full snapshot ({@link #asksFullSnapshot}).
-     */
+    /** The producer's stateful recovery window, in millis; 0 or less for none. */
     private static long window(Track track) {
-        long window = Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
+        return Duration.ofMinutes(track.producer.getStatefulRecoveryWindowInMinutes())
                 .toMillis();
-        return window <= 0 && track.rejections > 0 ? API_RANGE.toMillis() : window;
     }
 
     /**
