@@ -20,6 +20,8 @@ import org.jspecify.annotations.Nullable;
  *     millis by the producer's clock, 0 for a full snapshot, {@link #NO_RESUME_POINT} until the
  *     recovery actor has one
  * @param recoveryFrom the client's recovery start, epoch millis, 0 for none
+ * @param fullSnapshotAtStart whether the client's start was refused as too old for the producer's stateful
+ *     recovery window, so its first recovery must be a full snapshot
  */
 record ProducerState(
         long id,
@@ -38,6 +40,7 @@ record ProducerState(
         long lastProcessedMessageGenTimestamp,
         long resumePoint,
         long recoveryFrom,
+        boolean fullSnapshotAtStart,
         @Nullable RecoveryInfo recoveryInfo) {
 
     /** The resume point before the recovery actor has published one. */
@@ -65,6 +68,7 @@ record ProducerState(
                 lastProcessedMessageGenTimestamp,
                 resumePoint,
                 recoveryFrom,
+                fullSnapshotAtStart,
                 recoveryInfo);
     }
 
@@ -86,6 +90,7 @@ record ProducerState(
                 lastProcessedMessageGenTimestamp,
                 resumePoint,
                 recoveryFrom,
+                fullSnapshotAtStart,
                 recoveryInfo);
     }
 
@@ -107,6 +112,7 @@ record ProducerState(
                 lastProcessedMessageGenTimestamp,
                 resumePoint,
                 recoveryFrom,
+                fullSnapshotAtStart,
                 recoveryInfo);
     }
 
@@ -128,6 +134,7 @@ record ProducerState(
                 value,
                 resumePoint,
                 recoveryFrom,
+                fullSnapshotAtStart,
                 recoveryInfo);
     }
 
@@ -149,10 +156,11 @@ record ProducerState(
                 lastProcessedMessageGenTimestamp,
                 value,
                 recoveryFrom,
+                fullSnapshotAtStart,
                 recoveryInfo);
     }
 
-    ProducerState withRecoveryFrom(long value) {
+    ProducerState withRecoveryFrom(long value, boolean fullSnapshotAtStart) {
         return new ProducerState(
                 id,
                 name,
@@ -169,6 +177,29 @@ record ProducerState(
                 lastMessageTimestamp,
                 lastProcessedMessageGenTimestamp,
                 resumePoint,
+                value,
+                fullSnapshotAtStart,
+                recoveryInfo);
+    }
+
+    ProducerState withFullSnapshotAtStart(boolean value) {
+        return new ProducerState(
+                id,
+                name,
+                description,
+                available,
+                apiUrl,
+                scopes,
+                statefulRecoveryWindowInMinutes,
+                enabled,
+                enableEpoch,
+                previousEnableEpoch,
+                earlierEnableEpoch,
+                down,
+                lastMessageTimestamp,
+                lastProcessedMessageGenTimestamp,
+                resumePoint,
+                recoveryFrom,
                 value,
                 recoveryInfo);
     }
@@ -191,6 +222,7 @@ record ProducerState(
                 lastProcessedMessageGenTimestamp,
                 resumePoint,
                 recoveryFrom,
+                fullSnapshotAtStart,
                 value);
     }
 }

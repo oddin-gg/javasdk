@@ -175,7 +175,12 @@ completes. A producer disabled for longer than its stateful recovery window is r
 start. `getTimestampForRecovery()` does not move past where the sessions had got to while the producer is
 disabled, so a restart from it recovers the disabled time too. Disabled before its first alive, the producer's
 clock is not known yet, and `getTimestampForRecovery()` is null, a full snapshot, until that alive, whatever start
-of yours. A session that had taken nothing of the producer
+of yours. It is also null, a full snapshot, while a session receives the producer and it owes a full snapshot,
+for example after the API rejected a start of a producer with no stateful recovery window, or two starts in a row
+of one with a window, or when a full snapshot is asked for again, until that
+snapshot completes (with an initial snapshot interval it stays the timed point, since 0 would ask only the
+interval); a producer no
+session receives keeps its point. A session that had taken nothing of the producer
 when you disabled it is recovered from the start it began with (yours, the initial snapshot interval's, or a full
 snapshot); a later `setProducerRecoveryFromTimestamp` is ignored after `open()`, so more is repeated than needed,
 and nothing is lost.
@@ -185,10 +190,11 @@ and nothing is lost.
 A producer's recovery waits 5 minutes at most for its `snapshot_complete`; a request the API refuses
 or that times out is asked for again with backoff, three times in a row, then after a cool-down of
 ten minutes or when an alive arrives after a gap. Only the API's answer that the start lies outside its
-range (a 404 that says "Supported is only 3 day range") moves the start of the next request to the edge
-of the range; any other failure, a 400 from a proxy or for a malformed request included, is asked for
-again and adds no floor to the start: the next request uses the normal recovery window and clock bounds, as
-after a 5xx. An event recovery is asked for with
+range (a 404 that says "Supported is only 3 day range") counts as a rejection of the start, and it is not
+asked for again from that start: after the first rejection a producer whose list gives no stateful recovery
+window asks for a full snapshot, and a producer with a window asks for one after a second rejection in a row,
+which loses nothing. Any other failure, a timeout, a 5xx, or a 400 from a proxy or for a malformed request,
+is asked for again from the same start. An event recovery is asked for with
 `RecoveryManager`, and its status is `getEventRecoveryStatus(requestId)`: `PENDING`, `COMPLETED`,
 `FAILED` or `TIMED_OUT`, kept five minutes after it ends.
 
@@ -234,7 +240,9 @@ A session of specified matches is narrowed per event, since its events are known
 
 ### `setProducerRecoveryFromTimestamp` throws `IllegalArgumentException`.
 
-The timestamp is older than the producer's stateful recovery window. Pass 0 for a full recovery.
+The timestamp is older than the producer's stateful recovery window. Once it has refused a point as too old,
+the producer's first recovery is a full snapshot, whether you then pass 0 or nothing, with an initial snapshot
+interval or not. Pass 0 for a full recovery.
 See [Resuming after a restart](integration-guide.md#resuming-after-a-restart).
 
 ### I set the recovery timestamp and it was ignored.

@@ -580,6 +580,65 @@ class ProducersTest {
     }
 
     @Test
+    void aRefusedTooOldStartRecordsAFullSnapshotOwedAtStart() {
+        long tooOld = NOW.minus(Duration.ofDays(4)).toEpochMilli();
+        long accepted = NOW.minus(Duration.ofHours(1)).toEpochMilli();
+
+        Producers producers = producers();
+        assertThat(producers.fullSnapshotAtStart(1L)).as("nothing refused yet").isFalse();
+        assertThatThrownBy(() -> producers.setProducerRecoveryFromTimestamp(1L, tooOld))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(producers.fullSnapshotAtStart(1L))
+                .as("a too-old start of a producer with a window")
+                .isTrue();
+        assertThat(producers.fullSnapshotAtStart(99L))
+                .as("a producer the list does not have")
+                .isFalse();
+
+        producers.setProducerRecoveryFromTimestamp(1L, 0);
+        assertThat(producers.fullSnapshotAtStart(1L)).as("0 keeps the flag").isTrue();
+        producers.setProducerRecoveryFromTimestamp(1L, accepted);
+        assertThat(producers.fullSnapshotAtStart(1L))
+                .as("an accepted point clears it")
+                .isFalse();
+
+        // a negative timestamp is refused, but it is no too-old point of the window
+        assertThatThrownBy(() -> producers.setProducerRecoveryFromTimestamp(1L, -1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(producers.fullSnapshotAtStart(1L))
+                .as("a negative timestamp sets no flag")
+                .isFalse();
+
+        // after open() the call is ignored, and no flag is set
+        Producers opened = producers();
+        opened.opened();
+        assertThatThrownBy(() -> opened.setProducerRecoveryFromTimestamp(1L, tooOld))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(opened.fullSnapshotAtStart(1L))
+                .as("not after the feed began to open")
+                .isFalse();
+
+        // an accepted set after open() is ignored, so it does not clear a flag either
+        Producers flagged = producers();
+        assertThatThrownBy(() -> flagged.setProducerRecoveryFromTimestamp(1L, tooOld))
+                .isInstanceOf(IllegalArgumentException.class);
+        flagged.opened();
+        flagged.setProducerRecoveryFromTimestamp(1L, accepted);
+        assertThat(flagged.fullSnapshotAtStart(1L))
+                .as("an ignored set does not clear it")
+                .isTrue();
+
+        // a producer with no window sets no flag, as before
+        api.respond(PRODUCERS_PATH, 200, fixture().replace("4320", "0"));
+        Producers noWindow = new Producers(client.fetchProducers(), InstantSource.fixed(NOW));
+        assertThatThrownBy(() -> noWindow.setProducerRecoveryFromTimestamp(1L, tooOld))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(noWindow.fullSnapshotAtStart(1L))
+                .as("no flag for a producer with no window")
+                .isFalse();
+    }
+
+    @Test
     void theRecoveryStartMustBeInsideTheStatefulRecoveryWindow() {
         Producers producers = producers();
         long insideTheWindow = NOW.minus(Duration.ofDays(3)).toEpochMilli();

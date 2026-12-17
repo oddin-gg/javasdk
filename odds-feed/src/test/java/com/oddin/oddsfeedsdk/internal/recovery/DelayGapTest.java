@@ -2565,6 +2565,45 @@ class DelayGapTest {
     }
 
     /**
+     * A reset not made for a refused start of the net's recovery, the lane late again: the genuine late start goes back
+     * into the lane and holds the missing work, so the first rejection is not forgotten with the reset. The lane's
+     * recovery once it is on time is the second request, and when the API rejects that too, the third is a full
+     * snapshot: a count cleared with the reset would ask from a start once more.
+     */
+    @Test
+    void aRejectedStartOfTheNetsRecoveryKeepsItsStepWhenTheResetIsNotMadeAndTheLateStartGoesBack() {
+        long from = netTakesInTheLateStart();
+        Outbox.Call.Snapshot preflight = last();
+        assertThat(requireNonNull(preflight.after())).isBeforeOrEqualTo(at(from));
+        feed.clock.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, LATE_BY);
+        feed.refuse(preflight, 404);
+        assertThat(feed.resets).isEmpty();
+        assertThat(feed.machine.genuinelyLate(1, PRE))
+                .as("the late start is the lane's again")
+                .isTrue();
+        // on time again: the lane asks for what it may have missed, from a start
+        Outbox.Call.Snapshot second = onTimeUntilAsked(preflight);
+        assertThat(second.after()).as("one rejection: a start").isNotNull();
+        feed.refuse(second, 404);
+        Outbox.Call.Snapshot third = onTimeUntilAsked(second);
+        assertThat(third.after()).as("two rejections: a full snapshot").isNull();
+    }
+
+    /** The lane takes messages on time and the producer sends alives, until a recovery after {@code previous} is asked. */
+    private Outbox.Call.Snapshot onTimeUntilAsked(Outbox.Call.Snapshot previous) {
+        for (int second = 0; second < 300 && last().requestId() == previous.requestId(); second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            alivesOnTheTenth();
+            feed.live(1, PRE, Duration.ofSeconds(1));
+            feed.live(1, LIVE, Duration.ofSeconds(1));
+            feed.machine.tick();
+        }
+        assertThat(last().requestId()).as("asked for again").isNotEqualTo(previous.requestId());
+        return last();
+    }
+
+    /**
      * The net's recovery that took in a genuine late start, whose snapshot complete the session takes before the reset
      * is made: it cancels the reset, the recovery completes, and it covered the start. Nothing more is asked for it.
      */
