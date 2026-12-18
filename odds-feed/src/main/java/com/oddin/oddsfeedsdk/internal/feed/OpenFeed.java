@@ -383,7 +383,8 @@ public final class OpenFeed {
      *
      * @return the request id, or null when the request was not accepted, was not answered in time,
      *     names a producer the list does not have, or the feed is a replay feed or closes before the
-     *     request is answered
+     *     recovery actor assigned the request its reply; a reply the actor assigned before its
+     *     close can still deliver the request id after it
      */
     public @Nullable Long recoverEvent(long producerId, URN eventId, boolean stateful) {
         if (actor == null) {

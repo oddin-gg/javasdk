@@ -550,8 +550,9 @@ answered an outage with, under either strategy (NEXT.md section 3, Behaviour tha
   an awaited session took its marker without discarding its replay, which completes it; after the API
   has answered, the status reads `FAILED` too unless an awaited session took its marker without
   discarding its replay before it closed, which completes it. When the feed closes, a request still
-  queued for the actor gets null, as does a caller still waiting for the API's answer or a session's
-  channel, and every event recovery still pending at the final actor close ends `FAILED` with the
+  queued for the actor at the final actor close gets null (the actor can still take a queued one
+  after the shutdown began), as does a caller still waiting for the API's answer or a session's
+  channel when the actor has not assigned its reply by then, and every event recovery still pending at the final actor close ends `FAILED` with the
   reason `the feed closed`, even one whose snapshot complete some session already saw.
 - **Why:** A request id the client keeps for a recovery whose messages can never arrive is a
   recovery it waits for in vain.

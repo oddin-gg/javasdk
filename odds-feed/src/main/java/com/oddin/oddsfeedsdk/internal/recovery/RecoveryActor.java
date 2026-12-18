@@ -650,10 +650,12 @@ public final class RecoveryActor implements AliveFacts, ConnectionEvents, AutoCl
 
     /**
      * Stops the actor. The essential facts already queued are handled first, so the resume points
-     * are published as they stand; an event request still queued for the actor gets null, as does a
-     * caller still waiting for an event recovery's API answer or a session's channel, while an HTTP
-     * success handled during shutdown can still return its request id; an event recovery still
-     * pending at the end ends failed; facts posted from now on are dropped.
+     * are published as they stand; an event request still queued for the actor at its final close
+     * gets null (the actor can still take a queued one after the shutdown began), as does a caller
+     * still waiting for an event recovery's API answer or a session's channel whose reply the actor
+     * has not assigned by then, while a reply it assigned, an HTTP success handled during shutdown
+     * among them, can still return its request id, even after the actor closed; an event recovery
+     * still pending at the end ends failed; facts posted from now on are dropped.
      *
      * <p>Never started, the machine is closed here, and no start runs it later. Started, its thread
      * closes it as it ends, and this waits for that - unless the close came between the start and
