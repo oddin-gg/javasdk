@@ -250,9 +250,11 @@ types in packages whose name contains `internal`.
   told to the recovery, and the resume point covers it. The sessions closing at shutdown
   complete no recovery and bring no producer up; every event recovery still pending at the
   final actor close ends `FAILED` with the reason `the feed closed`, even one whose snapshot
-  complete some session already saw. A request still queued for the actor gets null, as does a
-  caller still waiting for an event recovery's API answer or a session's channel, while an
-  HTTP success handled during shutdown can still return its request id.
+  complete some session already saw. A request still queued for the actor at the final
+  actor close gets null (the actor can still take a queued one after the shutdown began), as
+  does a caller still waiting for an event recovery's API answer or a session's channel whose
+  reply the actor has not assigned by then, while a reply it assigned, an HTTP success handled
+  during shutdown among them, can still return its request id, even after the actor closed.
 - From `open()` to `close()` the feed keeps one non-daemon thread, `oddsfeed-keep-alive`,
   as 0.0.x's executors were non-daemon: every other thread of the SDK is a daemon or a
   virtual thread, so without it a client whose `main` returned after `open()` would exit
