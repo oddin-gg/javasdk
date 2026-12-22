@@ -100,6 +100,7 @@ Differences that stop compilation or change a type, from [`odds-feed/src/test/re
 | --- | --- |
 | `MarketMessage.getMarkets()` is `List<? extends Market>` | Where you assign it to `List<Market>`, add one cast, or use `List<? extends Market>`. |
 | Kotlin `copy()`, `componentN()`, named arguments | Do not use them on the SDK's classes; pass arguments by position. |
+| A Kotlin class of yours that implements an SDK interface, such as a test double, with `override val heroes` | Override the getter: `override fun getHeroes()`. The interfaces are Java now, and Kotlin cannot override a Java getter with a property. Reading `manager.heroes` still compiles. |
 | `*Impl` classes, caches, `ApiClient`, `di` and the other internal types | Stop importing them. Use the public interfaces. |
 | `javax.xml.bind` annotations on the XML classes are `jakarta.xml.bind` | A `JAXBContext` of your own over the `OF*` or `RA*` classes must use Jakarta. |
 | Some `OF*` and `RA*` getters are gone or reshaped | See the release notes' list; they are things the feed or API never sends, or types the schema merged. |
