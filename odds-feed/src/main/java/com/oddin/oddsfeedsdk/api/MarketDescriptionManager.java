@@ -1,6 +1,5 @@
 package com.oddin.oddsfeedsdk.api;
 
-import com.oddin.oddsfeedsdk.api.factories.Hero;
 import com.oddin.oddsfeedsdk.api.factories.MarketDescription;
 import com.oddin.oddsfeedsdk.api.factories.MarketVoidReason;
 import java.util.List;
@@ -32,23 +31,6 @@ public interface MarketDescriptionManager {
      * #getMarketVoidReasons()} does. A new list each time. New in 1.0, as the Go SDK has it.
      */
     default @Nullable List<MarketVoidReason> reloadMarketVoidReasons() {
-        return null;
-    }
-
-    /**
-     * Every Dota 2 hero, by id: one list in no locale, held and refreshed hourly, and served as it
-     * was for as long as a refresh fails. A new list each time. New in 1.0.
-     */
-    default @Nullable List<Hero> getHeroes() {
-        return null;
-    }
-
-    /**
-     * The Dota 2 hero a market's specifier names by {@code key}, such as {@code pudge}; null for a
-     * key the list held does not have. A hero new upstream is found when the list is refreshed, within
-     * about an hour, as the API serves the same list for that long. New in 1.0.
-     */
-    default @Nullable Hero getHero(String key) {
         return null;
     }
 }

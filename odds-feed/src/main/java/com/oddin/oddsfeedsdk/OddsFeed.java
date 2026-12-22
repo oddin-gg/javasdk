@@ -3,6 +3,7 @@ package com.oddin.oddsfeedsdk;
 import static java.util.Objects.requireNonNull;
 
 import com.oddin.oddsfeedsdk.api.BookmakerDetail;
+import com.oddin.oddsfeedsdk.api.HeroDescriptionManager;
 import com.oddin.oddsfeedsdk.api.MarketDescriptionManager;
 import com.oddin.oddsfeedsdk.api.SportsInfoManager;
 import com.oddin.oddsfeedsdk.api.entities.EventRecoveryStatus;
@@ -250,6 +251,10 @@ public final class OddsFeed {
 
     public MarketDescriptionManager getMarketDescriptionManager() {
         return core().descriptions();
+    }
+
+    public HeroDescriptionManager getHeroDescriptionManager() {
+        return core().heroDescriptions();
     }
 
     public SportsInfoManager getSportsInfoManager() {

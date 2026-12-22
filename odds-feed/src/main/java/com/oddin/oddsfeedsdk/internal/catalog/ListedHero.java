@@ -1,6 +1,6 @@
 package com.oddin.oddsfeedsdk.internal.catalog;
 
-import com.oddin.oddsfeedsdk.api.factories.Hero;
+import com.oddin.oddsfeedsdk.api.entities.Hero;
 import org.jspecify.annotations.Nullable;
 
 /**

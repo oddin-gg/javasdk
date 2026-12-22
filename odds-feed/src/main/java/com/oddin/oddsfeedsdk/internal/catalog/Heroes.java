@@ -57,6 +57,11 @@ public final class Heroes {
         return list.get(Whole.LIST).byKey().get(key);
     }
 
+    /** Drops the list. */
+    public void clear() {
+        list.clear();
+    }
+
     public CatalogHealth health() {
         return list.health();
     }

@@ -17,7 +17,7 @@ Each is one short class with a `main`:
 | `ResumeAfterRestart` | saving each producer's `getTimestampForRecovery()` and passing it back with `setProducerRecoveryFromTimestamp`, 0 when it is too old |
 | `EventRecovery` | `initiateEventOddsMessagesRecovery`, `onEventRecoveryCompleted` and `getEventRecoveryStatus` |
 | `Replay` | a replay session: `buildReplay()`, a list of events, `play(...)` |
-| `Heroes` | the Dota 2 heroes: `getHeroes()` and `getHero(key)`, by the key a market's specifier names a hero by |
+| `Heroes` | the Dota 2 heroes from `getHeroDescriptionManager()`: `getHeroes()` and `getHero(key)`, by the key a market's specifier names a hero by |
 
 `LoggingGlobalListener` (the feed's events, with the health events, the connection state, the
 fatal error and, at DEBUG, every API call) and `LoggingListener` (a session's messages) are shared by the examples that need them; `ExampleConfig`

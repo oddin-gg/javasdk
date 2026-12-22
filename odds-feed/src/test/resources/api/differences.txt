@@ -173,11 +173,10 @@ added | ProducerManager.getProducerStatus (J)Lcom/oddin/oddsfeedsdk/mq/entities/
 added | ReplayManager.getReplayStatus ()Ljava/lang/String; | the replay player's status, as the API names it
 added | api/MarketDescriptionManager.reloadMarketVoidReasons ()Ljava/util/List; | the void reasons fetched now, whatever is held
 
-# The Dota 2 heroes, one list in no locale: default methods, so an implementation written for 0.0.x
-# compiles as it is, and a new interface for a hero.
-added | api/MarketDescriptionManager.getHeroes ()Ljava/util/List; | every Dota 2 hero, held and refreshed hourly
-added | api/MarketDescriptionManager.getHero (Ljava/lang/String;)Lcom/oddin/oddsfeedsdk/api/factories/Hero; | the hero a market's specifier names by its key, or null
-added | api/factories/Hero | a Dota 2 hero: id, name, key and the full URL of its icon
+# The Dota 2 heroes, as 0.0.62 has them: the manager on OddsFeed and the hero entity.
+added | api/HeroDescriptionManager | the Dota 2 heroes: the list, one by key, and clearing them
+added | api/entities/Hero | a Dota 2 hero: id, name, key and the full URL of its icon
+added | OddsFeed.getHeroDescriptionManager ()Lcom/oddin/oddsfeedsdk/api/HeroDescriptionManager; | the Dota 2 heroes, as 0.0.62 has them
 
 # ---- feed XML classes, generated from the vendored schema
 # The schema describes what the producers send. What it dropped as legacy, the classes do not have.

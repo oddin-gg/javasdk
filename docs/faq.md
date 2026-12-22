@@ -132,15 +132,16 @@ sport whose tournaments cannot load fails the call under `THROW`, and is left ou
 
 ### How do I read the Dota 2 heroes?
 
-`MarketDescriptionManager.getHeroes()` is the list of heroes, one list in no locale, and
+`HeroDescriptionManager.getHeroes()` is the list of heroes, one list in no locale, and
 `getHero(key)` finds one by its key. A market's specifier names a hero only by its key, such as
 `hero=pudge`. A hero has an id, a name, a key and the full URL of its icon, which is null for a hero
 without one. The list is fetched on the first read, held, and refreshed in the background when it is
 an hour old; an empty answer or a failed fetch keeps the list that was held. A key the list does not
 have gives null, never an exception, and asks the API for nothing: the API serves the same list for
 up to an hour, so a hero that is new upstream is found within about an hour, when the list is
-refreshed. As with the void reasons, a list that cannot be loaded at all fails the call under `THROW`
-and gives null under `CATCH`.
+refreshed. `clearHeroes()` drops the list, so the next read fetches it again. As with the void
+reasons, a list that cannot be loaded at all fails the call under `THROW` and gives null under
+`CATCH`.
 
 ## Producers and recovery
 
