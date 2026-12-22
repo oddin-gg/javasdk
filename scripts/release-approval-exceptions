@@ -11,3 +11,19 @@
 # This file is a release control. Adding a line takes a pull request, checked like any other and
 # approved by a release manager who wrote none of it, who by approving it vouches for the commit
 # after reading it (git show <sha>): the reason says what the commit is and why it is safe to release.
+
+# Commits of https://github.com/oddin-gg/javasdk/pull/286, rebase-merged into main on 2026-12-08 as a5755f3f..85a3af83.
+# GitHub lists that pull request for none of them; only the last one is found, as its merge commit.
+a5755f3f70a88f7e401013a1adf85f8536dd3cbf from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+225743249bdc92cfe3baeca1c0baf665fffdc2d0 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+aa023ab142a9d07488fae09b80f85e9920837e18 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+f5492246dd25fa5cc5596a3b1a0e7b4ae4fe06c3 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+f1b93a1a1d9a99cd9f3bb7ea6845640d76a2045b from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+e102278bf21177e4a974f76acf1471ab4c98d74b from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+8d3b8b9d5e58a8dce7d2790d2ca8a740eea4ec43 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+271bb53dac17e099f1652eaf6adcda27180f5719 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+210819bf9e5183ed9e4263d7b7c1f25a209fff03 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+d88d3bd92a0ed00639422f2e41fedb46fc83495b from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+0bb6fde6197b36679184e14eafac55bc9e57496d from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+8c90f510154f93c012c4152552e8fca08d9fa2b0 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
+7943ff09c936ed799862ae4f20f63c126a976b28 from pull request 286, approved by stetinatomas-oddin on its final commit e433cd4e; the same patch as there, and main at 85a3af83 has the tree of e433cd4e
