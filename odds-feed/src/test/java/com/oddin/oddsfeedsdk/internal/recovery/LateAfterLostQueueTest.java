@@ -583,4 +583,181 @@ class LateAfterLostQueueTest {
                 .as("the joined jump keeps the earlier start")
                 .isEqualTo(first);
     }
+
+    /** The producer unsubscribes its session: its own gap opens, and the recovery from there is in flight. */
+    private Outbox.Call.Snapshot producersGap() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        lostAt = requireNonNull(recovery.after()).toEpochMilli();
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        assertThat(feed.machine.checkpoint(1, PRE)).isGreaterThan(lostAt);
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        return recovery;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aProducersOwnGapIsCarriedToo(boolean handledAfter) {
+        Outbox.Call.Snapshot recovery = producersGap();
+        Stamp taken = feed.feedClock.stamp();
+        if (!handledAfter) {
+            lateDelivery(taken);
+            assertThat(requireNonNull(feed.machine.lateFrom(1, PRE))).isGreaterThan(lostAt);
+        }
+        feed.complete(recovery, 1);
+        if (handledAfter) {
+            lateDelivery(taken);
+        }
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(nextRequest(recovery).after()).isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void aSessionOnTimeAgainBeforeTheProducersGapClosesAsksFromItsStartOnce() {
+        Outbox.Call.Snapshot recovery = producersGap();
+        lateDelivery(feed.feedClock.stamp());
+        for (int second = 0; second < 60 && feed.machine.lateFrom(1, PRE) != null; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.machine.delayGapOnly(1, PRE))
+                .as("on time again, with the gap only lateness opened")
+                .isTrue();
+        assertThat(feed.lastSnapshot(PRE)).as("the recovery is still in flight").isEqualTo(recovery);
+
+        feed.complete(recovery, 1);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        if (next.requestId() == recovery.requestId()) {
+            next = nextRequest(recovery);
+        }
+        assertThat(next.after()).as("from the producer's gap").isEqualTo(at(lostAt));
+
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        lateDelivery(feed.feedClock.stamp());
+        feed.complete(next, 1);
+        assertThat(nextRequest(next).after()).as("once").isAfter(at(lostAt));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aFullSnapshotThatStoodInForATimedStartCarriesNothing(boolean handledAfter) {
+        lostQueue();
+        // lost once more: a request the API has not answered yet, from the same start
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isEqualTo(at(lostAt));
+        // the API rejects the starts until the producer is asked for a full snapshot
+        for (int refused = 0; refused < 10 && recovery.after() != null; refused++) {
+            feed.refuse(recovery, 404, true);
+            int before = feed.snapshots(PRE).size();
+            for (int second = 0; second < 300 && feed.snapshots(PRE).size() == before; second++) {
+                feed.advance(Duration.ofSeconds(1));
+                feed.alive(PRE);
+                feed.live(1, PRE, Duration.ZERO);
+            }
+            recovery = feed.lastSnapshot(PRE);
+        }
+        assertThat(recovery.after()).as("a full snapshot now").isNull();
+        feed.accept(recovery);
+        long own = feed.machine.checkpoint(1, PRE);
+        Stamp taken = feed.feedClock.stamp();
+        if (!handledAfter) {
+            lateDelivery(taken);
+        }
+        feed.complete(recovery, 1);
+        if (handledAfter) {
+            lateDelivery(taken);
+        }
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
+    }
+
+    @Test
+    void aSessionThatTakesNoSnapshotCompleteGoesBackToWhereItsQueueWasLost() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.open(new SessionInfo(2, MessageInterest.ALL, false));
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.live(2, PRE, Duration.ZERO);
+        long lost = feed.machine.checkpoint(2, PRE);
+        feed.machine.channelLost(2);
+        feed.machine.channelReopened(2);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(requireNonNull(recovery.after())).isBeforeOrEqualTo(at(lost));
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(2, PRE, Duration.ZERO);
+        Stamp taken = feed.feedClock.stamp();
+        long generated = taken.wall() - LATE_BY.toMillis();
+        feed.machine.processed(2, PRE, generated, generated, taken, 0);
+        assertThat(requireNonNull(feed.machine.lateFrom(2, PRE))).isGreaterThan(lost);
+
+        feed.complete(recovery, 1);
+        assertThat(requireNonNull(feed.machine.lateFrom(2, PRE))).isLessThanOrEqualTo(lost);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aSessionWhoseFirstDeliveryIsLateDoesNotRepeatTheFullSnapshot(boolean handledAfter) {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(PRE);
+        Outbox.Call.Snapshot first = feed.lastSnapshot(PRE);
+        assertThat(first.after()).isNull();
+        feed.accept(first);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        Stamp taken = feed.feedClock.stamp();
+        if (!handledAfter) {
+            lateDelivery(taken);
+        }
+        feed.complete(first, 1);
+        if (handledAfter) {
+            lateDelivery(taken);
+        }
+        assertThat(nextRequest(first).after()).as("a timed start").isNotNull();
+    }
+
+    @Test
+    void aQueueLostAfterItsSessionSawTheRecoveryCompleteKeepsItsOwnStart() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.machine.snapshotComplete(1, PRE, recovery.requestId());
+        long own = feed.machine.checkpoint(1, PRE);
+        assertThat(at(own)).isAfter(recovery.after());
+
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.machine.snapshotComplete(2, PRE, recovery.requestId());
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.lastSnapshot(PRE).requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(at(own));
+    }
 }
