@@ -536,7 +536,7 @@ final class RecoveryMachine {
                 && requestId == 0
                 && generatedAt > 0
                 && current(session, queueEpoch)) {
-            long from = startAt(lane, taken.mono());
+            long from = lateStartAt(lane, taken.mono());
             Starts asked = heldAsked(lane);
             if (offsetFresh(track, mono())) {
                 judge(
@@ -569,7 +569,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(producerId);
             if (lane != null && bound(session) && lane.lastAt != 0 && mono - silentFrom(track, lane) > limit) {
-                backTo.merge(producerId, startAt(lane, lane.lastAt), Math::min);
+                backTo.merge(producerId, lateStartAt(lane, lane.lastAt), Math::min);
             }
         }
     }
@@ -1029,7 +1029,7 @@ final class RecoveryMachine {
      * Where the lane's queue held from when it took a delivery at {@code taken}, on the monotonic clock: the
      * checkpoint it had then ({@link #checkpointAt}), or earlier where the completed recoveries began that it may
      * still hold, while it may ({@link #heldFrom}): what a queue length limit drops of a late lane may be their
-     * messages too. Where a late lane is late from.
+     * messages too.
      */
     private static long startAt(Lane lane, long taken) {
         long from = checkpointAt(lane, taken);
@@ -1053,17 +1053,34 @@ final class RecoveryMachine {
     }
 
     /**
-     * A completion at {@code at}, on the monotonic clock, moves the lane's checkpoint on from where it is now: a
-     * delivery taken before it and handled after it started from there. Beyond {@link #MAX_JUMPS} the two oldest
-     * are joined, the earlier checkpoint with the later time: a delivery taken between them starts further back,
-     * which repeats what it had finished, and never skips what it had not.
+     * Where a lane found late by a delivery it took at {@code taken} is late from: {@link #startAt}, or earlier where
+     * the recoveries that completed since the take began ({@link Jump#lost}), since the backlog that made it late may
+     * have cost it what they sent. A lost queue does not start there: a lane on time took what they sent.
      */
-    private static void jump(Lane lane, long at) {
+    private static long lateStartAt(Lane lane, long taken) {
+        long from = startAt(lane, taken);
+        for (Jump jump : lane.jumps) {
+            if (taken <= jump.at()) {
+                from = Math.min(from, jump.lost());
+            }
+        }
+        return from;
+    }
+
+    /**
+     * A completion at {@code at}, on the monotonic clock, moves the lane's checkpoint on from where it is now: a
+     * delivery taken before it and handled after it started from there. {@code lost} is where the gap it closed began,
+     * -1 for none to carry. Beyond {@link #MAX_JUMPS} the two oldest are joined, the earlier checkpoint and the
+     * earlier start with the later time: a delivery taken between them starts further back, which repeats what it had
+     * finished, and never skips what it had not.
+     */
+    private static void jump(Lane lane, long at, long lost) {
         List<Jump> jumps = lane.jumps;
-        jumps.add(new Jump(at, lane.checkpoint));
+        jumps.add(new Jump(at, lane.checkpoint, lost >= 0 ? Math.min(lost, lane.checkpoint) : lane.checkpoint));
         if (jumps.size() > MAX_JUMPS) {
             Jump first = jumps.removeFirst();
-            jumps.set(0, new Jump(jumps.getFirst().at(), first.from()));
+            Jump second = jumps.getFirst();
+            jumps.set(0, new Jump(second.at(), first.from(), Math.min(first.lost(), second.lost())));
         }
     }
 
@@ -1487,7 +1504,7 @@ final class RecoveryMachine {
         if (requestId == 0) {
             // before the checkpoint moves: what the queue may have lost lies after where it held from before this
             // delivery
-            long from = startAt(lane, taken.mono());
+            long from = lateStartAt(lane, taken.mono());
             Starts asked = heldAsked(lane);
             took(lane, generatedAt, markAt, taken);
             if (current) {
@@ -1540,7 +1557,7 @@ final class RecoveryMachine {
         sampled(track, generatedAt, taken);
         heard(track, id, generatedAt, 0);
         // before the checkpoint moves, as for a message
-        long from = startAt(lane, taken.mono());
+        long from = lateStartAt(lane, taken.mono());
         Starts asked = heldAsked(lane);
         if (subscribed) {
             took(lane, generatedAt, markAt, taken);
@@ -3266,13 +3283,22 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             Gap gap = lane == null ? null : lane.gap;
+            // where the gap this completion closes began, of a lost queue or a start: the lane may be late now, or be
+            // found late by a delivery it took before the completion and handles after it, and what the recovery sent
+            // may then have been dropped from its queue. The gap that lateness alone opens next is onlyLate, and its
+            // completion carries nothing: one repeat per gap, however late the lane stays. Never a full snapshot,
+            // which would make a slow lane late again each time.
+            long lost = gap != null && gap.seq <= active.covers && !gap.onlyLate && gap.from > 0 ? gap.from : -1;
+            if (lane != null && lane.lateSet && lost >= 0) {
+                lane.lateFrom = Math.min(lane.lateFrom, lost);
+            }
             // a session the transport is resetting keeps its gap: the reset drops what came since
             if (lane != null && gap != null && gap.seq <= active.covers && session.underway == 0) {
                 lane.gap = null;
             }
             if (lane != null && active.seen.contains(session.info.id())) {
                 // the snapshot is as of the request, and what came after was in the queue before it
-                jump(lane, mono);
+                jump(lane, mono, lost);
                 lane.checkpoint = Math.max(lane.checkpoint, active.pointAt);
                 // and so was everything an earlier recovery sent
                 lane.owed = null;
@@ -4499,7 +4525,7 @@ final class RecoveryMachine {
         long limit = settings.maxInactivity().toMillis();
         long silent = silentFrom(track, lane);
         boolean genuine = mono - silent - session.replayed.within(silent, mono) > limit;
-        lateFound(track, lane, startAt(lane, lane.lastAt), heldAsked(lane), mono, genuine);
+        lateFound(track, lane, lateStartAt(lane, lane.lastAt), heldAsked(lane), mono, genuine);
     }
 
     /**
@@ -5695,8 +5721,11 @@ final class RecoveryMachine {
         }
     }
 
-    /** A checkpoint a completion moved on from, and when, on the monotonic clock: see {@link Lane#jumps}. */
-    private record Jump(long at, long from) {}
+    /**
+     * A checkpoint a completion moved on from, and when, on the monotonic clock: see {@link Lane#jumps}. {@code lost}
+     * is where the gap it closed began, no later than {@code from}: see {@link RecoveryMachine#lateStartAt}.
+     */
+    private record Jump(long at, long from, long lost) {}
 
     /** The offset an alive showed, and when the SDK received it, on the monotonic clock. */
     private record Measured(ClockOffset offset, long mono) {}
