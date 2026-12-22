@@ -514,8 +514,9 @@ class LateAfterLostQueueTest {
                 .isEqualTo(own);
     }
 
-    @Test
-    void theJoinedJumpKeepsTheSmallerStartOfALostQueue() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theSmallerStartOfALaterCompletionCounts(boolean joined) {
         feed = Harness.upWith(MessageInterest.ALL);
         feed.runWithAlives(Duration.ofSeconds(30));
         feed.live(1, PRE, LATE_BY);
@@ -544,7 +545,7 @@ class LateAfterLostQueueTest {
         feed.complete(recovery, 1);
 
         // past MAX_JUMPS completions join the two oldest, keeping the smaller start
-        for (int i = 0; i < RecoveryMachine.MAX_JUMPS - 1; i++) {
+        for (int i = 0; joined && i < RecoveryMachine.MAX_JUMPS - 1; i++) {
             feed.clock.advance(Duration.ofMillis(10));
             feed.unsubscribed(PRE);
             feed.alive(PRE);
@@ -553,7 +554,7 @@ class LateAfterLostQueueTest {
         feed.alive(PRE);
         lateDelivery(between);
         assertThat(feed.machine.lateFrom(1, PRE))
-                .as("the joined jump keeps the smaller start")
+                .as("the smaller start of the two")
                 .isEqualTo(late);
     }
 
@@ -846,5 +847,50 @@ class LateAfterLostQueueTest {
         feed.advance(Duration.ofMillis(10));
         assertThat(feed.lastSnapshot(PRE).requestId()).isNotEqualTo(recovery.requestId());
         assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(recovery.after());
+    }
+
+    @Test
+    void aSessionLateBeforeTheProducersGapRecoversFromThatGapToo() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        long lastAlive = feed.now();
+        feed.advance(Duration.ofSeconds(5));
+        feed.live(1, PRE, Duration.ZERO);
+        lateDelivery(feed.feedClock.stamp());
+        assertThat(requireNonNull(feed.machine.lateFrom(1, PRE))).isGreaterThan(lastAlive);
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isEqualTo(at(lastAlive));
+        feed.accept(recovery);
+        for (int second = 0; second < 60 && feed.machine.lateFrom(1, PRE) != null; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.machine.delayGapOnly(1, PRE)).isTrue();
+        assertThat(feed.lastSnapshot(PRE)).as("the recovery is still in flight").isEqualTo(recovery);
+
+        feed.complete(recovery, 1);
+        assertThat(feed.timestampForRecovery(PRE)).isEqualTo(at(lastAlive));
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        if (next.requestId() == recovery.requestId()) {
+            next = nextRequest(recovery);
+        }
+        assertThat(next.after()).isEqualTo(at(lastAlive));
+    }
+
+    @Test
+    void aSampleTakenAfterTheCompletionAndUnhandledAtTheCloseStartsAtTheSessionsOwnPosition() {
+        lostQueue();
+        feed.complete(lostRecovery(), 1);
+        long own = feed.machine.checkpoint(1, PRE);
+        feed.advance(Duration.ofMillis(1));
+        Stamp taken = feed.feedClock.stamp();
+        feed.machine.closing();
+
+        feed.machine.sampleAtClose(1, PRE, taken.wall() - LATE_BY.toMillis(), taken, RecoveryMachine.NEWEST_QUEUE, 0);
+
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
     }
 }

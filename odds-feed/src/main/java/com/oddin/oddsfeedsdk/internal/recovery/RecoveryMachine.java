@@ -2837,6 +2837,10 @@ final class RecoveryMachine {
                 awaited(track));
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
+            if (lane != null && lane.lateSet) {
+                // late already: from no later than the producer's own gap, as one found late from now on (lateFound)
+                lane.lateFrom = Math.min(lane.lateFrom, lostStart(track.gap, active));
+            }
             if (lane != null && lane.gap != null && lane.gap.fromLate && lane.gap.seq <= active.covers) {
                 // at most one recovery of what lateness may have dropped in the interval from when it goes out,
                 // whatever becomes of it
