@@ -1068,15 +1068,25 @@ final class RecoveryMachine {
     }
 
     /**
+     * Where a gap that the completion of {@code active} closes began, for a late lane to ask from once more; {@link
+     * Long#MAX_VALUE} when there is nothing to carry. The gap that lateness alone opens carries nothing, so there is
+     * one repeat per gap, however late the lane stays. Nor does anything come of a full snapshot, which would make a
+     * slow lane late again each time.
+     */
+    private static long lostStart(@Nullable Gap gap, Active active) {
+        return gap != null && gap.seq <= active.covers && !gap.onlyLate && active.after > 0 ? gap.from : Long.MAX_VALUE;
+    }
+
+    /**
      * A completion at {@code at}, on the monotonic clock, moves the lane's checkpoint on from where it is now: a
-     * delivery taken before it and handled after it started from there. {@code lost} is where the gap it closed began,
-     * -1 for none to carry. Beyond {@link #MAX_JUMPS} the two oldest are joined, the earlier checkpoint and the
+     * delivery taken before it and handled after it started from there. {@code lost} is where the gap it closed began
+     * ({@link #lostStart}). Beyond {@link #MAX_JUMPS} the two oldest are joined, the earlier checkpoint and the
      * earlier start with the later time: a delivery taken between them starts further back, which repeats what it had
      * finished, and never skips what it had not.
      */
     private static void jump(Lane lane, long at, long lost) {
         List<Jump> jumps = lane.jumps;
-        jumps.add(new Jump(at, lane.checkpoint, lost >= 0 ? Math.min(lost, lane.checkpoint) : lane.checkpoint));
+        jumps.add(new Jump(at, lane.checkpoint, Math.min(lost, lane.checkpoint)));
         if (jumps.size() > MAX_JUMPS) {
             Jump first = jumps.removeFirst();
             Jump second = jumps.getFirst();
@@ -3277,19 +3287,25 @@ final class RecoveryMachine {
         if (forgotten != null) {
             forgetDiscards(track, forgotten);
         }
+        // where the producer's own gap this completion closes began, for every session of it: see lostStart
+        long lostByAll = lostStart(track.gap, active);
         if (track.gap != null && track.gap.seq <= active.covers) {
             track.gap = null;
         }
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             Gap gap = lane == null ? null : lane.gap;
-            // where the gap this completion closes began, of a lost queue or a start: the lane may be late now, or be
-            // found late by a delivery it took before the completion and handles after it, and what the recovery sent
-            // may then have been dropped from its queue. The gap that lateness alone opens next is onlyLate, and its
-            // completion carries nothing: one repeat per gap, however late the lane stays. Never a full snapshot,
-            // which would make a slow lane late again each time.
-            long lost = gap != null && gap.seq <= active.covers && !gap.onlyLate && gap.from > 0 ? gap.from : -1;
-            if (lane != null && lane.lateSet && lost >= 0) {
+            // the lane may be late now, or be found late by a delivery it took before the completion and handles after
+            // it, and what the recovery sent may then have been dropped from its queue
+            long lost = lostStart(gap, active);
+            if (gap == null || gap.seq <= active.covers) {
+                lost = Math.min(lost, lostByAll);
+            } else if (gap.onlyLate) {
+                // it was late during the recovery and is on time again: the gap that opened then asks once more. A gap
+                // of a queue lost since holds what that queue held, and the recovery sent nothing to the new one
+                gap.from = Math.min(gap.from, lostByAll);
+            }
+            if (lane != null && lane.lateSet) {
                 lane.lateFrom = Math.min(lane.lateFrom, lost);
             }
             // a session the transport is resetting keeps its gap: the reset drops what came since

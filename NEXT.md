@@ -1170,7 +1170,7 @@ and REST workers post facts to it; it decides and posts work out.
     earliest: where its queue held from before the first late delivery, the checkpoint at that take,
     with the completions handled since undone (up to eight completions' checkpoints are kept while the
     session settles nothing). A completed recovery may have been dropped from the backlog too: when it
-    closed a gap of a lost queue or of a start, the late start goes back to where that gap began, once per
+    closed a gap of a lost queue, of a start or of the producer itself, the late start goes back to where that gap began, once per
     gap, so a session that is late in every recovery still moves on, and never to a full snapshot. A session that takes no `snapshot_complete` starts as far back as a
     completed recovery's replay it may still hold, as its lost-queue start already does, and keeps
     where each such recovery asked from: the late start's recovery asks from no later than the
