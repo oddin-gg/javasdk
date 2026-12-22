@@ -8,6 +8,7 @@ import com.oddin.oddsfeed.fakes.FakeRestServer;
 import com.oddin.oddsfeed.fakes.FakeRestServer.Reply;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.Match;
+import com.oddin.oddsfeedsdk.config.ExceptionHandlingStrategy;
 import com.oddin.oddsfeedsdk.config.OddsFeedConfiguration;
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
@@ -202,6 +203,32 @@ class OddsFeedTest {
                 feed.close();
             }
             awaitNoThreadsBut(before);
+        }
+    }
+
+    /** The heroes manager of a feed has the feed's own strategy, not one of its making. */
+    @Test
+    void theHeroesOfAFeedFollowItsStrategyWhenTheyCannotBeFetched() {
+        try (var api = FakeRestServer.start()) {
+            api.respond("/v1/descriptions/heroes", 400, Fixtures.read("rest/error/not_found.xml"));
+            for (var strategy : ExceptionHandlingStrategy.values()) {
+                var configuration = OddsFeed.getOddsFeedConfigurationBuilder()
+                        .selectEnvironment("mq.invalid", api.apiHost())
+                        .setAccessToken("token")
+                        .setExceptionHandlingStrategy(strategy)
+                        .build();
+                var feed = new OddsFeed(NO_EVENTS, configuration);
+                try {
+                    var heroes = feed.getHeroDescriptionManager();
+                    if (strategy == ExceptionHandlingStrategy.THROW) {
+                        assertThatThrownBy(heroes::getHeroes).isExactlyInstanceOf(ApiException.class);
+                    } else {
+                        assertThat(heroes.getHeroes()).isNull();
+                    }
+                } finally {
+                    feed.close();
+                }
+            }
         }
     }
 
