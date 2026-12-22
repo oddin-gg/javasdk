@@ -9,7 +9,6 @@ import com.oddin.oddsfeed.fakes.FakeRestServer;
 import com.oddin.oddsfeed.fakes.FakeRestServer.Reply;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeedsdk.OddsFeed;
-import com.oddin.oddsfeedsdk.api.factories.Hero;
 import com.oddin.oddsfeedsdk.api.factories.MarketDescription;
 import com.oddin.oddsfeedsdk.api.factories.MarketVoidReason;
 import com.oddin.oddsfeedsdk.api.factories.OutcomeDescription;
@@ -18,10 +17,8 @@ import com.oddin.oddsfeedsdk.api.factories.Specifier;
 import com.oddin.oddsfeedsdk.config.ExceptionHandlingStrategy;
 import com.oddin.oddsfeedsdk.exceptions.ApiException;
 import com.oddin.oddsfeedsdk.exceptions.ItemNotFoundException;
-import com.oddin.oddsfeedsdk.internal.catalog.Heroes;
 import com.oddin.oddsfeedsdk.internal.catalog.MarketDescriptions;
 import com.oddin.oddsfeedsdk.internal.catalog.VoidReasons;
-import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
 import com.oddin.oddsfeedsdk.internal.rest.ApiClient;
 import com.oddin.oddsfeedsdk.internal.rest.ApiEvents;
 import java.time.Duration;
@@ -47,7 +44,6 @@ class DescriptionManagerTest {
     private static final String LIST_DE = "/v1/descriptions/de/markets";
     private static final String VARIANT_EN = "/v1/descriptions/en/markets/768/variants/" + DYNAMIC;
     private static final String VOID_REASONS = "/v1/descriptions/void_reasons";
-    private static final String HEROES = "/v1/descriptions/heroes";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
     private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
@@ -55,7 +51,6 @@ class DescriptionManagerTest {
     private ApiClient client;
     private MarketDescriptions markets;
     private VoidReasons voidReasons;
-    private Heroes heroes;
     private DescriptionManager throwing;
     private DescriptionManager catching;
 
@@ -70,9 +65,8 @@ class DescriptionManagerTest {
         client = new ApiClient(configuration, ApiEvents.NONE);
         markets = new MarketDescriptions(client, TIMEOUT, threads);
         voidReasons = new VoidReasons(client, TIMEOUT, threads);
-        heroes = new Heroes(client, TIMEOUT, threads, threads, FeedClock.system());
-        throwing = new DescriptionManager(markets, voidReasons, heroes, EN, ExceptionHandlingStrategy.THROW, threads);
-        catching = new DescriptionManager(markets, voidReasons, heroes, EN, ExceptionHandlingStrategy.CATCH, threads);
+        throwing = new DescriptionManager(markets, voidReasons, EN, ExceptionHandlingStrategy.THROW, threads);
+        catching = new DescriptionManager(markets, voidReasons, EN, ExceptionHandlingStrategy.CATCH, threads);
     }
 
     @AfterEach
@@ -485,101 +479,15 @@ class DescriptionManagerTest {
         assertThat(api.requests("GET", VOID_REASONS)).hasSize(3);
     }
 
-    @Test
-    void theHeroesReadAsTheApiDescribesThemInANewListEachTime() {
-        // as a client calls it, on the public interface
-        com.oddin.oddsfeedsdk.api.MarketDescriptionManager manager = throwing;
-        List<Hero> all = requireNonNull(manager.getHeroes());
-        assertThat(all)
-                .extracting(Hero::getId, Hero::getName, Hero::getKey, Hero::getIconPath)
-                .containsExactly(
-                        tuple(1L, "Anti-Mage", "npc_dota_hero_antimage", "https://cdn.example.com/heroes/antimage.png"),
-                        tuple(2L, "Axe", "npc_dota_hero_axe", "https://cdn.example.com/heroes/axe.png"),
-                        tuple(3L, "Unknown Hero", "npc_dota_hero_unknown", null));
-        all.clear();
-        assertThat(manager.getHeroes()).hasSize(3);
-        assertThat(api.requests("GET", HEROES)).hasSize(1);
-    }
-
-    @Test
-    void aHeroIsFoundByItsKeyAndAnUnknownKeyIsNullUnderEitherStrategy() {
-        // the key the API sends is the short one, the value a market specifier carries (hero=axe)
-        api.respond(
-                HEROES,
-                200,
-                "<heroes response_code=\"OK\"><hero id=\"1\" name=\"Anti-Mage\" key=\"antimage\"/>"
-                        + "<hero id=\"2\" name=\"Axe\" key=\"axe\" icon_path=\"https://x/axe.png\"/></heroes>");
-        for (DescriptionManager manager : List.of(throwing, catching)) {
-            Hero axe = requireNonNull(manager.getHero("axe"));
-            assertThat(axe.getId()).isEqualTo(2);
-            assertThat(axe.getName()).isEqualTo("Axe");
-            assertThat(manager.getHero("nobody")).isNull();
-            assertThat(manager.getHero("")).isNull();
-        }
-        assertThat(api.requests("GET", HEROES)).as("one list, held").hasSize(1);
-    }
-
-    @Test
-    void theHeroesFollowTheStrategyWhenTheListCannotBeFetched() {
-        api.respond(HEROES, 400, Fixtures.read("rest/error/not_found.xml"));
-        assertThatThrownBy(throwing::getHeroes).isExactlyInstanceOf(ApiException.class);
-        assertThatThrownBy(() -> throwing.getHero("axe")).isExactlyInstanceOf(ApiException.class);
-        assertThat(catching.getHeroes()).isNull();
-        assertThat(catching.getHero("axe")).isNull();
-    }
-
-    /** A list with a refusing code and a hero is no list, held or not: a cold read fails as a failed fetch does. */
+    /** A list with a refusing code is no list, held or not: a cold read fails as a failed fetch does. */
     @Test
     void aListAnsweredWithACodeThatIsNotOkFailsTheColdReadUnderEitherStrategy() {
-        api.respond(
-                HEROES,
-                200,
-                "<heroes response_code=\"SERVICE_UNAVAILABLE\"><hero id=\"1\" name=\"Axe\" key=\"axe\"/></heroes>");
         api.respond(
                 VOID_REASONS,
                 200,
                 "<void_reasons response_code=\"SERVICE_UNAVAILABLE\"><void_reason id=\"1\" name=\"NOT_PLAYED\"/></void_reasons>");
-        assertThatThrownBy(throwing::getHeroes).isExactlyInstanceOf(ApiException.class);
-        assertThatThrownBy(() -> throwing.getHero("axe")).isExactlyInstanceOf(ApiException.class);
-        assertThat(catching.getHeroes()).isNull();
-        assertThat(catching.getHero("axe")).isNull();
         assertThatThrownBy(throwing::getMarketVoidReasons).isExactlyInstanceOf(ApiException.class);
         assertThat(catching.getMarketVoidReasons()).isNull();
-    }
-
-    @Test
-    void aManagerWrittenFor0xCompilesAndAnswersTheHeroesWithNothing() {
-        com.oddin.oddsfeedsdk.api.MarketDescriptionManager written =
-                new com.oddin.oddsfeedsdk.api.MarketDescriptionManager() {
-                    @Override
-                    public List<MarketDescription> getMarketDescriptions() {
-                        return List.of();
-                    }
-
-                    @Override
-                    public List<MarketDescription> getMarketDescriptions(Locale locale) {
-                        return List.of();
-                    }
-
-                    @Override
-                    public @Nullable MarketDescription getMarketDescription(
-                            int marketId, @Nullable String variant, Locale locale) {
-                        return null;
-                    }
-
-                    @Override
-                    public void clearMarketDescription(int marketId, @Nullable String variant) {}
-
-                    @Override
-                    public List<MarketVoidReason> getMarketVoidReasons() {
-                        return List.of();
-                    }
-
-                    @Override
-                    public void clearMarketVoidReasons() {}
-                };
-        assertThat(written.getHeroes()).isNull();
-        assertThat(written.getHero("axe")).isNull();
     }
 
     @SuppressWarnings("deprecation") // the deprecated getters on purpose

@@ -2916,3 +2916,7 @@ clients have pinned a version, and only to a final release that is on Maven Cent
   steadily behind by less than the maximum inactivity is not detected, which a separate ticket covers.
   The randomized test of the invariants runs 16 seeds in four variants in the build and 2000 seeds in the
   stress job; a finding becomes a named test. KD-47 lists how 0.0.x differs. No public API changes.
+- 2026-12-22, the Dota 2 heroes as 0.0.62 has them. `OddsFeed.getHeroDescriptionManager()` returns the new
+  `HeroDescriptionManager` (`getHeroes()`, `getHero(key)`, `clearHeroes()`), and `Hero` moves to
+  `api.entities`; the two methods leave `MarketDescriptionManager`, which 1.0 never released. `clearHeroes()`
+  drops the list so the next read fetches it again, and the API differences list says 0.0.62 has the same API.

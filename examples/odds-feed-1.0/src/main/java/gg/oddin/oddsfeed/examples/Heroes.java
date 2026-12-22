@@ -23,15 +23,15 @@ public final class Heroes {
         var key = args.length > 0 ? args[0] : "pudge";
         var feed = new OddsFeed(new LoggingGlobalListener(), ExampleConfig.fromEnvironment());
         try {
-            var markets = feed.getMarketDescriptionManager();
+            var heroDescriptions = feed.getHeroDescriptionManager();
 
             // null only under the CATCH strategy, when the list cannot be fetched
-            var heroes = markets.getHeroes();
+            var heroes = heroDescriptions.getHeroes();
             LOG.info("{} heroes", heroes == null ? 0 : heroes.size());
 
             // null for a key the list does not have, never an exception. A hero without an icon has
             // a null icon path.
-            var hero = markets.getHero(key);
+            var hero = heroDescriptions.getHero(key);
             if (hero == null) {
                 LOG.info("no hero with the key {}", key);
             } else {

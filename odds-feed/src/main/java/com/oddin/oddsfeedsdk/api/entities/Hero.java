@@ -1,10 +1,10 @@
-package com.oddin.oddsfeedsdk.api.factories;
+package com.oddin.oddsfeedsdk.api.entities;
 
 import org.jspecify.annotations.Nullable;
 
 /**
  * A Dota 2 hero, as the API lists it. A market's specifier names a hero by its key only, such as
- * {@code hero=pudge}. New in 1.0.
+ * {@code hero=pudge}.
  */
 public interface Hero {
     long getId();

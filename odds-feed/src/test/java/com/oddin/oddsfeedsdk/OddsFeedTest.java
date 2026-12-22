@@ -89,10 +89,10 @@ class OddsFeedTest {
                         .isEqualTo("Team Alpha vs Team Beta");
                 assertThat(feed.getMarketDescriptionManager().getMarketDescriptions())
                         .isNotEmpty();
-                assertThat(requireNonNull(feed.getMarketDescriptionManager().getHero("axe"))
+                assertThat(requireNonNull(feed.getHeroDescriptionManager().getHero("axe"))
                                 .getName())
                         .isEqualTo("Axe");
-                assertThat(feed.getMarketDescriptionManager().getHeroes()).hasSize(3);
+                assertThat(feed.getHeroDescriptionManager().getHeroes()).hasSize(3);
                 assertThat(feed.getReplayManager().getReplayList())
                         .as("each id of the replay list a match, named in the default locale")
                         .singleElement()
