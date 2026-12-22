@@ -243,8 +243,11 @@ Before you take the feed to production:
       default drops the oldest ready message of a queue that is over the limit. So the limit is no
       condition on the prefetch, and a limit above the prefetch does not prevent the loss: it decides
       how much backlog a session that falls behind can build before the broker drops its oldest
-      messages. The SDK does not see those messages unless the session falls behind enough to be
-      reported as delayed; a later release recovers them. Each session's queue also takes its own
+      messages. The SDK does not see that loss. When a session falls behind enough to be reported as
+      delayed, the SDK recovers from where it was late from, once the session is on time again; the
+      producer stays down until that recovery completes. A session that is steadily behind by less
+      than the maximum inactivity is not reported as delayed, and what the broker drops from its
+      queue is not recovered. Each session's queue also takes its own
       copy of a recovery's `snapshot_complete` (an event recovery adds one to every bound queue), and
       in a queue at the limit that copy takes a place and evicts the oldest ready message like any
       newer message does. The recovery still completes once the session takes its copy, so
