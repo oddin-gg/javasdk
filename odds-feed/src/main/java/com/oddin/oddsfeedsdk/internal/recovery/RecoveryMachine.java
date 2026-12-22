@@ -3299,11 +3299,8 @@ final class RecoveryMachine {
             // it, and what the recovery sent may then have been dropped from its queue
             long lost = lostStart(gap, active);
             if (gap == null || gap.seq <= active.covers) {
+                // a gap opened since has that start already, had the lane been late: see lateFound
                 lost = Math.min(lost, lostByAll);
-            } else if (gap.onlyLate) {
-                // it was late during the recovery and is on time again: the gap that opened then asks once more. A gap
-                // of a queue lost since holds what that queue held, and the recovery sent nothing to the new one
-                gap.from = Math.min(gap.from, lostByAll);
             }
             if (lane != null && lane.lateSet) {
                 lane.lateFrom = Math.min(lane.lateFrom, lost);
@@ -4586,6 +4583,10 @@ final class RecoveryMachine {
      * {@code asked}, is kept with the start ({@link Lane#lateAsked}): a start that reaches back to them asks for them
      * again from no later than the earliest still inside the window, as a lost queue's. The caller reads it with
      * {@code from}, before a delivery moves the lane's stamp, which ends what the lane may hold.
+     *
+     * <p>Late while a recovery of the producer's own gap is in flight, it starts no later than that gap: what the
+     * recovery sent may have been dropped, whether the lane is on time again or loses its queue before the
+     * completion. Not a lane whose queue was lost since the request: the recovery sent nothing to the new one.
      */
     private static void lateFound(Track track, Lane lane, long from, Starts asked, long at, boolean genuine) {
         Gap gap = lane.gap;
@@ -4594,6 +4595,10 @@ final class RecoveryMachine {
             lane.gap = null;
             genuine = true;
             lane.lateAsked = lane.lateAsked.with(gap.asked);
+        }
+        Active active = track.active;
+        if (active != null && (lane.gap == null || covered(track, lane.gap))) {
+            from = Math.min(from, lostStart(track.gap, active));
         }
         lane.lateFrom = lane.lateSet ? Math.min(lane.lateFrom, from) : from;
         lane.lateAsked = lane.lateAsked.with(asked);

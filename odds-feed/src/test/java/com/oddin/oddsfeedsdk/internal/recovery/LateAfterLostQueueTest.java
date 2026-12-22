@@ -608,7 +608,6 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         if (!handledAfter) {
             lateDelivery(taken);
-            assertThat(requireNonNull(feed.machine.lateFrom(1, PRE))).isGreaterThan(lostAt);
         }
         feed.complete(recovery, 1);
         if (handledAfter) {
@@ -714,7 +713,7 @@ class LateAfterLostQueueTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void aSessionWhoseFirstDeliveryIsLateDoesNotRepeatTheFullSnapshot(boolean handledAfter) {
+    void aSessionWhoseFirstDeliveryIsLateRepeatsTheFullSnapshotOnceAtMost(boolean handledAfter) {
         feed = new Harness();
         feed.open(1, MessageInterest.ALL);
         feed.start();
@@ -722,7 +721,12 @@ class LateAfterLostQueueTest {
         Outbox.Call.Snapshot first = feed.lastSnapshot(PRE);
         assertThat(first.after()).isNull();
         feed.accept(first);
-        feed.runWithAlives(Duration.ofSeconds(30));
+        for (int i = 0; i < 3; i++) {
+            feed.advance(Duration.ofSeconds(10));
+            // the SDK's own channel alone: the session has taken nothing
+            feed.machine.alive(PRE, feed.now(), feed.feedClock.stamp(), true);
+        }
+        assertThat(feed.machine.checkpoint(1, PRE)).isZero();
         Stamp taken = feed.feedClock.stamp();
         if (!handledAfter) {
             lateDelivery(taken);
@@ -731,7 +735,14 @@ class LateAfterLostQueueTest {
         if (handledAfter) {
             lateDelivery(taken);
         }
-        assertThat(nextRequest(first).after()).as("a timed start").isNotNull();
+        // it has finished nothing yet, so it has no start of its own to ask from
+        Outbox.Call.Snapshot second = nextRequest(first);
+        assertThat(second.after()).isNull();
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        lateDelivery(feed.feedClock.stamp());
+        feed.complete(second, 1);
+        assertThat(nextRequest(second).after()).as("a timed start").isNotNull();
     }
 
     @Test
@@ -759,5 +770,81 @@ class LateAfterLostQueueTest {
         feed.advance(Duration.ofMillis(10));
         assertThat(feed.lastSnapshot(PRE).requestId()).isNotEqualTo(recovery.requestId());
         assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(at(own));
+    }
+
+    /** The producer's gap, then a queue lost past it: the recovery in flight covers both, the producer's the earlier. */
+    private Outbox.Call.Snapshot bothGaps() {
+        producersGap();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isEqualTo(at(lostAt));
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        return recovery;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theProducersEarlierGapWinsOverTheSessionsOwn(boolean handledAfter) {
+        Outbox.Call.Snapshot recovery = bothGaps();
+        Stamp taken = feed.feedClock.stamp();
+        if (!handledAfter) {
+            lateDelivery(taken);
+        }
+        feed.complete(recovery, 1);
+        if (handledAfter) {
+            lateDelivery(taken);
+        }
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(nextRequest(recovery).after()).isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void aSessionOnTimeAgainKeepsTheProducersEarlierGapBesideItsOwn() {
+        Outbox.Call.Snapshot recovery = bothGaps();
+        lateDelivery(feed.feedClock.stamp());
+        for (int second = 0; second < 60 && feed.machine.lateFrom(1, PRE) != null; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.lastSnapshot(PRE)).as("the recovery is still in flight").isEqualTo(recovery);
+        feed.complete(recovery, 1);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        assertThat(next.requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(next.after()).isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void aLateQueueLostBetweenTwoCompletesKeepsTheProducersGap() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        lateDelivery(feed.feedClock.stamp());
+        feed.machine.snapshotComplete(1, PRE, recovery.requestId());
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.machine.snapshotComplete(2, PRE, recovery.requestId());
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.lastSnapshot(PRE).requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(recovery.after());
     }
 }
