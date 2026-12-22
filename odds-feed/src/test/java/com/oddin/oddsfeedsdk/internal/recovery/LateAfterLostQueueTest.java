@@ -322,7 +322,8 @@ class LateAfterLostQueueTest {
     void aConnectionThatFlapsAfterTheCompletionStartsAtTheLanesOwnCheckpoint() {
         lostQueue();
         long own = feed.machine.checkpoint(1, PRE);
-        feed.complete(lostRecovery(), 1);
+        Outbox.Call.Snapshot previous = lostRecovery();
+        feed.complete(previous, 1);
         for (int flap = 0; flap < 4; flap++) {
             feed.advance(Duration.ofSeconds(3));
             feed.alive(PRE);
@@ -331,8 +332,10 @@ class LateAfterLostQueueTest {
             feed.alive(PRE);
             feed.advance(Duration.ofMillis(10));
             Outbox.Call.Snapshot again = feed.lastSnapshot(PRE);
+            assertThat(again.requestId()).as("flap %d: a new request", flap).isNotEqualTo(previous.requestId());
             assertThat(again.after()).as("flap %d", flap).isEqualTo(at(own));
             feed.complete(again, 1);
+            previous = again;
         }
     }
 
