@@ -536,7 +536,8 @@ final class RecoveryMachine {
                 && requestId == 0
                 && generatedAt > 0
                 && current(session, queueEpoch)) {
-            long from = lateStartAt(lane, taken.mono());
+            long from = startAt(lane, taken.mono());
+            long repeat = repeatAt(lane, taken.mono());
             Starts asked = heldAsked(lane);
             if (offsetFresh(track, mono())) {
                 judge(
@@ -546,9 +547,10 @@ final class RecoveryMachine {
                         taken.wall() - generatedAt - offsetAt(track, taken),
                         taken.mono(),
                         from,
+                        repeat,
                         asked);
             } else {
-                lateFound(track, lane, from, asked, taken.mono(), false);
+                lateFound(track, lane, from, repeat, asked, taken.mono(), false);
             }
         }
     }
@@ -569,7 +571,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(producerId);
             if (lane != null && bound(session) && lane.lastAt != 0 && mono - silentFrom(track, lane) > limit) {
-                backTo.merge(producerId, lateStartAt(lane, lane.lastAt), Math::min);
+                backTo.merge(producerId, Math.min(startAt(lane, lane.lastAt), repeatAt(lane, lane.lastAt)), Math::min);
             }
         }
     }
@@ -972,6 +974,7 @@ final class RecoveryMachine {
         int id = session.info.id();
         Active active = track.active;
         Gap gap = openGap(track, lane.gap, lostFrom(track, session, lane), false);
+        repeatInto(gap, lane);
         gap.asked = gap.asked.with(lostAsked(track, session, lane));
         if (active != null && active.awaited.contains(id) && !active.seen.contains(id)) {
             // the recovery waits for this session's snapshot complete, which went with its queue: it is given up next
@@ -984,11 +987,12 @@ final class RecoveryMachine {
         if (ended == 0 || lane.evidenceEpoch <= ended) {
             forgetLateness(lane);
         }
-        if (active != null && !active.awaited.contains(id) && gap.from <= recoveryStart(track, active)) {
+        long start = startOf(gap);
+        if (active != null && !active.awaited.contains(id) && start <= recoveryStart(track, active)) {
             active.discarded.add(id);
         }
         for (Finished finished : track.finished) {
-            if (gap.from <= finished.from()) {
+            if (start <= finished.from()) {
                 finished.discarded().add(id);
             }
         }
@@ -998,6 +1002,7 @@ final class RecoveryMachine {
     private static void forgetLateness(Lane lane) {
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.repeat = Long.MAX_VALUE;
         lane.lateAsked = Starts.NONE;
         lane.genuine = false;
         lane.lastAt = 0;
@@ -1053,23 +1058,24 @@ final class RecoveryMachine {
     }
 
     /**
-     * Where a lane found late by a delivery it took at {@code taken} is late from: {@link #startAt}, or earlier where
-     * the recoveries that completed since the take began ({@link Jump#lost}), since the backlog that made it late may
-     * have cost it what they sent. A lost queue does not start there: a lane on time took what they sent.
+     * Where a lane found late by a delivery it took at {@code taken} asks from once more: the earliest start of a
+     * gap that a recovery completed since the take closed ({@link Jump#lost}), since the backlog that made it late
+     * may have cost it what they sent; {@link Long#MAX_VALUE} for none. A lost queue does not start there: a lane on
+     * time took what they sent.
      */
-    private static long lateStartAt(Lane lane, long taken) {
-        long from = startAt(lane, taken);
+    private static long repeatAt(Lane lane, long taken) {
+        long repeat = Long.MAX_VALUE;
         for (Jump jump : lane.jumps) {
             if (taken <= jump.at()) {
-                from = Math.min(from, jump.lost());
+                repeat = Math.min(repeat, jump.lost());
             }
         }
-        return from;
+        return repeat;
     }
 
     /**
      * Where a gap that the completion of {@code active} closes began, for a late lane to ask from once more; {@link
-     * Long#MAX_VALUE} when there is nothing to carry. The gap that lateness alone opens carries nothing, so there is
+     * Long#MAX_VALUE} when there is nothing to repeat. The gap that lateness alone opens repeats nothing, so there is
      * one repeat per gap, however late the lane stays. Nor does anything come of a full snapshot, which would make a
      * slow lane late again each time.
      */
@@ -1080,13 +1086,14 @@ final class RecoveryMachine {
     /**
      * A completion at {@code at}, on the monotonic clock, moves the lane's checkpoint on from where it is now: a
      * delivery taken before it and handled after it started from there. {@code lost} is where the gap it closed began
-     * ({@link #lostStart}). Beyond {@link #MAX_JUMPS} the two oldest are joined, the earlier checkpoint and the
-     * earlier start with the later time: a delivery taken between them starts further back, which repeats what it had
-     * finished, and never skips what it had not.
+     * ({@link #lostStart}), or {@link Long#MAX_VALUE} for none: a lane found late by such a delivery asks from there
+     * once more. Beyond {@link #MAX_JUMPS} the two oldest are joined, the earlier checkpoint and the earlier repeat
+     * with the later time: a delivery taken between them starts further back, which repeats what it had finished, and
+     * never skips what it had not.
      */
     private static void jump(Lane lane, long at, long lost) {
         List<Jump> jumps = lane.jumps;
-        jumps.add(new Jump(at, lane.checkpoint, Math.min(lost, lane.checkpoint)));
+        jumps.add(new Jump(at, lane.checkpoint, lost));
         if (jumps.size() > MAX_JUMPS) {
             Jump first = jumps.removeFirst();
             Jump second = jumps.getFirst();
@@ -1094,9 +1101,20 @@ final class RecoveryMachine {
         }
     }
 
+    /** Where a gap starts for a request: its own start, or the earlier start it asks from once more, its repeat. */
+    private static long startOf(Gap gap) {
+        return Math.min(gap.from, gap.repeat);
+    }
+
+    /** The lane's repeat joins the gap its late start goes into; the lane keeps its own until it is no longer late. */
+    private static void repeatInto(Gap gap, Lane lane) {
+        gap.repeat = Math.min(gap.repeat, lane.repeat);
+    }
+
     /**
      * Where a recovery would have to start for the lane to miss nothing: where its queue may still hold from
      * ({@link #heldFrom}), or the earlier point it was late from and has not been recovered from yet, genuine or not.
+     * The start of a recovery to repeat is not in it: that one is {@link Lane#repeat}.
      */
     private static long laneStart(Lane lane) {
         long start = heldFrom(lane);
@@ -1514,11 +1532,12 @@ final class RecoveryMachine {
         if (requestId == 0) {
             // before the checkpoint moves: what the queue may have lost lies after where it held from before this
             // delivery
-            long from = lateStartAt(lane, taken.mono());
+            long from = startAt(lane, taken.mono());
+            long repeat = repeatAt(lane, taken.mono());
             Starts asked = heldAsked(lane);
             took(lane, generatedAt, markAt, taken);
             if (current) {
-                observeLate(session, lane, track, generatedAt, taken, from, asked);
+                observeLate(session, lane, track, generatedAt, taken, from, repeat, asked);
                 sample(session, lane, track, generatedAt, taken);
             }
         }
@@ -1567,13 +1586,14 @@ final class RecoveryMachine {
         sampled(track, generatedAt, taken);
         heard(track, id, generatedAt, 0);
         // before the checkpoint moves, as for a message
-        long from = lateStartAt(lane, taken.mono());
+        long from = startAt(lane, taken.mono());
+        long repeat = repeatAt(lane, taken.mono());
         Starts asked = heldAsked(lane);
         if (subscribed) {
             took(lane, generatedAt, markAt, taken);
         }
         if (current) {
-            observeLate(session, lane, track, generatedAt, taken, from, asked);
+            observeLate(session, lane, track, generatedAt, taken, from, repeat, asked);
             sample(session, lane, track, generatedAt, taken);
         }
     }
@@ -1949,7 +1969,7 @@ final class RecoveryMachine {
      */
     private void droppedAgain(Track track, SessionState session, long from) {
         Gap gap = requireNonNull(session.lanes.get(track.id)).gap;
-        if (gap != null && gap.from <= from) {
+        if (gap != null && startOf(gap) <= from) {
             gap.dropped = true;
         }
     }
@@ -2254,11 +2274,13 @@ final class RecoveryMachine {
     private void lateIntoEnableGap(Lane lane) {
         Gap gap = requireNonNull(lane.gap);
         gap.from = Math.min(gap.from, gapStart(lane.lateFrom));
+        repeatInto(gap, lane);
         gap.lateFrom = gap.fromLate ? Math.min(gap.lateFrom, lane.lateFrom) : lane.lateFrom;
         gap.fromLate = true;
         gap.asked = gap.asked.with(lane.lateAsked);
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.repeat = Long.MAX_VALUE;
         lane.lateAsked = Starts.NONE;
         lane.genuine = false;
     }
@@ -2838,8 +2860,9 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.lateSet) {
-                // late already: from no later than the producer's own gap, as one found late from now on (lateFound)
-                lane.lateFrom = Math.min(lane.lateFrom, lostStart(track.gap, active));
+                // late already: repeat from no later than the producer's own gap, as one found late from now on
+                // (lateFound)
+                lane.repeat = Math.min(lane.repeat, lostStart(track.gap, active));
             }
             if (lane != null && lane.gap != null && lane.gap.fromLate && lane.gap.seq <= active.covers) {
                 // at most one recovery of what lateness may have dropped in the interval from when it goes out,
@@ -2896,7 +2919,7 @@ final class RecoveryMachine {
         for (SessionState session : sessions.values()) {
             Lane lane = session.lanes.get(track.id);
             if (lane != null && lane.gap != null) {
-                start = Math.min(start, lane.gap.from);
+                start = Math.min(start, startOf(lane.gap));
             }
         }
         return start;
@@ -3046,7 +3069,8 @@ final class RecoveryMachine {
 
     private static long inWindow(Gap gap, long floor, long earliest) {
         long start = gap.from >= floor ? gap.from : Long.MAX_VALUE;
-        return Math.min(earliest, Math.min(start, gap.asked.earliestFrom(floor)));
+        long repeat = gap.repeat >= floor ? gap.repeat : Long.MAX_VALUE;
+        return Math.min(earliest, Math.min(Math.min(start, repeat), gap.asked.earliestFrom(floor)));
     }
 
     /**
@@ -3307,7 +3331,7 @@ final class RecoveryMachine {
                 lost = Math.min(lost, lostByAll);
             }
             if (lane != null && lane.lateSet) {
-                lane.lateFrom = Math.min(lane.lateFrom, lost);
+                lane.repeat = Math.min(lane.repeat, lost);
             }
             // a session the transport is resetting keeps its gap: the reset drops what came since
             if (lane != null && gap != null && gap.seq <= active.covers && session.underway == 0) {
@@ -3773,8 +3797,8 @@ final class RecoveryMachine {
             Lane lane = session.lanes.get(track.id);
             if (lane != null) {
                 any = true;
-                long held = Math.min(laneStart(lane), lane.disabledFrom);
-                point = Math.min(point, lane.gap == null ? held : Math.min(lane.gap.from, held));
+                long held = Math.min(Math.min(laneStart(lane), lane.disabledFrom), lane.repeat);
+                point = Math.min(point, lane.gap == null ? held : Math.min(startOf(lane.gap), held));
             }
         }
         return any ? point : NO_POINT;
@@ -4063,6 +4087,7 @@ final class RecoveryMachine {
             // from where the lane may have lost messages while it was late, when it was
             long from = lane.lateSet ? Math.min(lane.checkpoint, lane.lateFrom) : lane.checkpoint;
             lane.gap = openGap(lane.gap, from, true);
+            repeatInto(lane.gap, lane);
             // what the lane holds of full snapshots too, as beyondWindow counts it: the preflight asks for what the
             // reset will ask for again
             lane.gap.asked = lane.gap.asked.with(laneAsked(lane));
@@ -4356,16 +4381,18 @@ final class RecoveryMachine {
             // the queue with what the recoveries it may hold sent goes too: the recovery after the reset asks for
             // them again from where they asked, as after a loss
             Starts asked = laneAsked(lane);
-            if (lane.evidenceEpoch <= session.queueEpoch) {
-                forgetLateness(lane);
-            }
             if (gap != null) {
                 gap.pendingReset = false;
                 // not renumbered: the recoveries the net asked for still cover it, should the reset not be made
                 gap.from = Math.min(gap.from, gapStart(held));
+                repeatInto(gap, lane);
             } else {
                 gap = openGap(null, held, false);
+                repeatInto(gap, lane);
                 lane.gap = gap;
+            }
+            if (lane.evidenceEpoch <= session.queueEpoch) {
+                forgetLateness(lane);
             }
             gap.asked = gap.asked.with(asked);
             if (!gap.afterReset) {
@@ -4451,7 +4478,7 @@ final class RecoveryMachine {
             return;
         }
         lane.lateAsked = lane.lateAsked.with(gap.asked);
-        lateFound(track, lane, gap.lateFrom, heldAsked(lane), lane.lateAt, true);
+        lateFound(track, lane, gap.lateFrom, gap.repeat, heldAsked(lane), lane.lateAt, true);
     }
 
     // ---- producer status
@@ -4542,69 +4569,91 @@ final class RecoveryMachine {
         long limit = settings.maxInactivity().toMillis();
         long silent = silentFrom(track, lane);
         boolean genuine = mono - silent - session.replayed.within(silent, mono) > limit;
-        lateFound(track, lane, lateStartAt(lane, lane.lastAt), heldAsked(lane), mono, genuine);
+        lateFound(track, lane, startAt(lane, lane.lastAt), repeatAt(lane, lane.lastAt), heldAsked(lane), mono, genuine);
     }
 
     /**
      * A live delivery or an alive the session took on its current queue, older than the maximum inactivity when it
      * was taken, by the producer's clock with its offset fresh, is late ({@link #judge}). Its start, {@code from}, is
      * where the lane's queue held from before the delivery moved the checkpoint ({@link #startAt}): what the session
-     * had finished before it. {@code asked} is what the recoveries it may still hold asked from ({@link #heldAsked}),
-     * read at the same time: the delivery itself may be the one that passes what they owe.
+     * had finished before it. {@code repeat} is where a gap a recovery completed since the take closed began ({@link
+     * #repeatAt}). {@code asked} is what the recoveries it may still hold asked from ({@link #heldAsked}), read at
+     * the same time: the delivery itself may be the one that passes what they owe.
      */
     private void observeLate(
-            SessionState session, Lane lane, Track track, long generatedAt, Stamp taken, long from, Starts asked) {
+            SessionState session,
+            Lane lane,
+            Track track,
+            long generatedAt,
+            Stamp taken,
+            long from,
+            long repeat,
+            Starts asked) {
         if (!offsetFresh(track, mono())) {
             return;
         }
-        judge(session, lane, track, taken.wall() - generatedAt - offsetAt(track, taken), taken.mono(), from, asked);
+        judge(
+                session,
+                lane,
+                track,
+                taken.wall() - generatedAt - offsetAt(track, taken),
+                taken.mono(),
+                from,
+                repeat,
+                asked);
     }
 
     /**
      * What a delivery the session took at {@code at}, on the monotonic clock, {@code age} old, tells of the lane's
      * queue. Late, it is a possible start of what the queue may have dropped, {@code from}: where the lane's queue
-     * held from when it was taken. It is genuine when the wait, less the time the session spent on replayed
-     * messages in it, is still longer than the limit: the queue was behind on its own. Every replayed message
-     * counts, of whichever producer; nothing it is judged by is taken back later. {@code from} and {@code asked} are
-     * what the lane held before the delivery.
+     * held from when it was taken; and {@code repeat}, where a gap a recovery completed since the take closed began.
+     * It is genuine when the wait, less the time the session spent on replayed messages in it, is still longer than
+     * the limit: the queue was behind on its own. Every replayed message counts, of whichever producer; nothing it is
+     * judged by is taken back later. {@code from}, {@code repeat} and {@code asked} are what the lane held before the
+     * delivery.
      */
-    private void judge(SessionState session, Lane lane, Track track, long age, long at, long from, Starts asked) {
+    private void judge(
+            SessionState session, Lane lane, Track track, long age, long at, long from, long repeat, Starts asked) {
         long limit = settings.maxInactivity().toMillis();
         if (age <= limit) {
             return;
         }
         boolean genuine = age - session.replayed.within(at - age, at) > limit;
-        lateFound(track, lane, from, asked, at, genuine);
+        lateFound(track, lane, from, repeat, asked, at, genuine);
     }
 
     /**
      * The lane is late where its queue may have lost messages to a queue length limit: it keeps {@code from}, the
-     * earliest while it stays late, or turns late again before it was used; at {@code at}, on the monotonic clock;
-     * {@code genuine} says the queue was behind on its own ({@link Lane#genuine}), and is never taken back. A lane
-     * with a gap that only its lateness opened, and that no recovery in flight covers, takes it back into the
-     * start: a recovery sent into the renewed backlog could be cut from the queue with it. That gap came of a
-     * genuine spell, and the start stays one. What the recoveries asked from whose messages the queue may hold then,
-     * {@code asked}, is kept with the start ({@link Lane#lateAsked}): a start that reaches back to them asks for them
-     * again from no later than the earliest still inside the window, as a lost queue's. The caller reads it with
-     * {@code from}, before a delivery moves the lane's stamp, which ends what the lane may hold.
+     * earliest own start while it stays late, or turns late again before it was used, and {@code repeat}, where a gap
+     * a completed recovery closed began, to ask from once more; at {@code at}, on the monotonic clock; {@code
+     * genuine} says the queue was behind on its own ({@link Lane#genuine}), and is never taken back. Neither start is
+     * merged into the other. A lane with a gap that only its lateness opened, and that no recovery in flight covers,
+     * takes it back into the late start: a recovery sent into the renewed backlog could be cut from the queue with
+     * it. That gap came of a genuine spell, and the start stays one. What the recoveries asked from whose messages the
+     * queue may hold then, {@code asked}, is kept with the start ({@link Lane#lateAsked}): a start that reaches back
+     * to them asks for them again from no later than the earliest still inside the window, as a lost queue's. The
+     * caller reads it with {@code from}, before a delivery moves the lane's stamp, which ends what the lane may hold.
      *
-     * <p>Late while a recovery of the producer's own gap is in flight, it starts no later than that gap: what the
-     * recovery sent may have been dropped, whether the lane is on time again or loses its queue before the
+     * <p>Late while a recovery of the producer's own gap is in flight, it repeats from no later than that gap: what
+     * the recovery sent may have been dropped, whether the lane is on time again or loses its queue before the
      * completion. Not a lane whose queue was lost since the request: the recovery sent nothing to the new one.
      */
-    private static void lateFound(Track track, Lane lane, long from, Starts asked, long at, boolean genuine) {
+    private static void lateFound(
+            Track track, Lane lane, long from, long repeat, Starts asked, long at, boolean genuine) {
         Gap gap = lane.gap;
         if (gap != null && gap.onlyLate && !covered(track, gap)) {
             from = Math.min(from, gap.from);
+            repeat = Math.min(repeat, gap.repeat);
             lane.gap = null;
             genuine = true;
             lane.lateAsked = lane.lateAsked.with(gap.asked);
         }
         Active active = track.active;
         if (active != null && (lane.gap == null || covered(track, lane.gap))) {
-            from = Math.min(from, lostStart(track.gap, active));
+            repeat = Math.min(repeat, lostStart(track.gap, active));
         }
         lane.lateFrom = lane.lateSet ? Math.min(lane.lateFrom, from) : from;
+        lane.repeat = lane.lateSet ? Math.min(lane.repeat, repeat) : repeat;
         lane.lateAsked = lane.lateAsked.with(asked);
         lane.lateSet = true;
         lane.genuine |= genuine;
@@ -4624,7 +4673,7 @@ final class RecoveryMachine {
         Gap gap = lane.gap;
         if (gap != null && gap.onlyLate && !covered(track, gap)) {
             // taken back, genuine as it was
-            lateFound(track, lane, gap.from, heldAsked(lane), at, false);
+            lateFound(track, lane, gap.from, gap.repeat, heldAsked(lane), at, false);
         }
     }
 
@@ -4663,6 +4712,7 @@ final class RecoveryMachine {
         long lateFrom = open != null && open.fromLate ? Math.min(lane.lateFrom, open.lateFrom) : lane.lateFrom;
         boolean netsOwn = open != null && open.pendingReset && open.from <= lane.lateFrom;
         Gap gap = openGap(track, open, lane.lateFrom, netsOwn);
+        repeatInto(gap, lane);
         gap.fromLate = true;
         gap.lateFrom = lateFrom;
         gap.onlyLate = alone;
@@ -4670,6 +4720,7 @@ final class RecoveryMachine {
         lane.gap = gap;
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.repeat = Long.MAX_VALUE;
         lane.lateAsked = Starts.NONE;
         lane.genuine = false;
         LOG.info(
@@ -4684,6 +4735,7 @@ final class RecoveryMachine {
     private static void dropLateStart(Lane lane) {
         lane.lateSet = false;
         lane.lateFrom = 0;
+        lane.repeat = Long.MAX_VALUE;
         lane.lateAsked = Starts.NONE;
     }
 
@@ -5074,7 +5126,7 @@ final class RecoveryMachine {
     long gapFrom(int id, long producerId) {
         SessionState session = sessions.get(id);
         Lane lane = session == null ? null : session.lanes.get(producerId);
-        return lane == null || lane.gap == null ? -1 : lane.gap.from;
+        return lane == null || lane.gap == null ? -1 : startOf(lane.gap);
     }
 
     /** Whether the session's gap of the producer stands for a recovery it discarded; false for no gap. */
@@ -5085,13 +5137,13 @@ final class RecoveryMachine {
     }
 
     /**
-     * Where the session's lane of the producer was late from, epoch millis, or null when it keeps no late start or
-     * does not receive the producer.
+     * Where the session's lane of the producer was late from, or the start it asks from once more, its repeat,
+     * whichever is earlier, epoch millis; null when it keeps no late start or does not receive the producer.
      */
     @Nullable
     Long lateFrom(int id, long producerId) {
         Lane lane = lane(id, producerId);
-        return lane == null || !lane.lateSet ? null : lane.lateFrom;
+        return lane == null || !lane.lateSet ? null : Math.min(lane.lateFrom, lane.repeat);
     }
 
     /** Whether the session's lane of the producer keeps a late start that is genuine: see {@link Lane#genuine}. */
@@ -5449,7 +5501,14 @@ final class RecoveryMachine {
          */
         boolean lateSet;
 
+        /** Where the lane's queue may have lost messages while it was late: its own start, never a carried one. */
         long lateFrom;
+        /**
+         * Where a gap began whose recovery completed while the lane was late, or, for the producer's own gap, is in
+         * flight, for the next recovery to ask from once more; {@link Long#MAX_VALUE} for none. Kept only while {@link
+         * #lateSet}, and never merged into {@link #lateFrom} or a gap's start, from which it would be repeated again.
+         */
+        long repeat = Long.MAX_VALUE;
         /**
          * What each recovery asked from whose messages the lane's queue may have held while it was late, and a queue
          * length limit may have dropped with the rest: see {@link Gap#asked}. Kept with {@link #lateFrom}, and
@@ -5490,6 +5549,12 @@ final class RecoveryMachine {
     /** What a session misses of a producer, from {@code from}, 0 for everything. */
     private static final class Gap {
         long from;
+        /**
+         * The {@link Lane#repeat} of the lane that opened the gap or joined it; {@link Long#MAX_VALUE} for none. Never
+         * merged into {@link #from} or {@link #lateFrom}: it is read beside them ({@link RecoveryMachine#startOf}), and
+         * goes back to the lane when the gap goes back into its late start.
+         */
+        long repeat = Long.MAX_VALUE;
         /** The gap's number; a recovery covers the gaps numbered up to the last at its start. */
         long seq;
         /** Whether it is the safety net's, for a reset not made yet. */
@@ -5518,8 +5583,9 @@ final class RecoveryMachine {
         long lateFrom;
         /**
          * Whether nothing but a lane that was late and is on time again opened it: a lane that turns late again
-         * before it is asked for takes it back into its late start, since a recovery sent into the renewed backlog
-         * could be cut from the queue with it. A gap joined with any other is not, and is asked for as it is.
+         * before it is asked for takes it back, its start into the late start and its repeat into the lane's, since a
+         * recovery sent into the renewed backlog could be cut from the queue with it. A gap joined with any other is
+         * not, and is asked for as it is.
          */
         boolean onlyLate;
 
@@ -5748,7 +5814,8 @@ final class RecoveryMachine {
 
     /**
      * A checkpoint a completion moved on from, and when, on the monotonic clock: see {@link Lane#jumps}. {@code lost}
-     * is where the gap it closed began, no later than {@code from}: see {@link RecoveryMachine#lateStartAt}.
+     * is where the gap it closed began, to be asked from once more ({@link RecoveryMachine#lostStart}), or {@link
+     * Long#MAX_VALUE} for none.
      */
     private record Jump(long at, long from, long lost) {}
 

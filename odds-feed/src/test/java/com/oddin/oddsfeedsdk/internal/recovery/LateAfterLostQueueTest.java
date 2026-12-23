@@ -9,7 +9,9 @@ import com.oddin.oddsfeedsdk.internal.clock.Stamp;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
@@ -895,5 +897,799 @@ class LateAfterLostQueueTest {
         feed.machine.sampleAtClose(1, PRE, taken.wall() - LATE_BY.toMillis(), taken, RecoveryMachine.NEWEST_QUEUE, 0);
 
         assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
+    }
+
+    // ---- a slow session: each completed recovery repeats its gap's start once, then the starts move on
+
+    private static final Duration RECOVERY_TIME = Duration.ofSeconds(130);
+    private static final Duration MAX_INACTIVITY = Duration.ofSeconds(20);
+    private static final int ROUNDS = 9;
+
+    private enum After {
+        RESET,
+        LOST,
+        DISABLED,
+        ALTERNATE
+    }
+
+    private record SlowRun(List<Long> starts, List<Long> ownStarts) {}
+
+    /**
+     * A session that takes a fifth of what is sent, with every recovery completing 130 s after it was asked for. After
+     * each completion {@code after} says what happens: the safety net resets the session, its queue is lost, the
+     * producer is disabled and enabled, or the last two alternate. Returns the start of each recovery request and the
+     * own start of the gap it closed.
+     */
+    private static SlowRun slowSession(After after) {
+        var slow = new Slow(after);
+        slow.becomeLate();
+        for (int round = 0; round < ROUNDS; round++) {
+            slow.afterCompletion(round);
+            slow.completeRecovery();
+        }
+        return new SlowRun(slow.starts, slow.ownStarts);
+    }
+
+    private static final class Slow {
+        final Harness feed = new Harness();
+        final List<Long> starts = new ArrayList<>();
+        final List<Long> ownStarts = new ArrayList<>();
+        final After after;
+        long position;
+        long checkpoint;
+        long lateStart;
+        long lastProcessedAt;
+        long askedAt;
+        long doneAt;
+        int second;
+        int seen;
+        boolean lateKnown;
+        Outbox.Call.@Nullable Snapshot running;
+
+        Slow(After after) {
+            this.after = after;
+            feed.open(1, MessageInterest.PREMATCH_ONLY);
+            feed.start();
+            feed.alive(PRE);
+            feed.complete(feed.lastSnapshot(PRE), 1);
+            feed.runWithAlives(Duration.ofSeconds(30));
+            position = feed.now();
+            checkpoint = position;
+            seen = feed.snapshots(PRE).size();
+            lastProcessedAt = feed.now();
+        }
+
+        void becomeLate() {
+            for (int step = 0; step < 120 && !lateKnown; step++) {
+                advance();
+            }
+            assertThat(lateKnown).as("the lane is late").isTrue();
+        }
+
+        /** One second of the slow session: an alive every ten seconds, a message every five, and a tick. */
+        void advance() {
+            second++;
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+            }
+            if (second % 5 == 0) {
+                position += 1000;
+                long now = feed.now();
+                long age = now - position;
+                feed.machine.processed(1, PRE, position, position, Stamp.of(now), 0);
+                if (!lateKnown && age > MAX_INACTIVITY.toMillis()) {
+                    // the checkpoint before the first late delivery is the lane's own late start
+                    lateStart = checkpoint;
+                    lateKnown = true;
+                }
+                checkpoint = Math.max(checkpoint, position);
+                lastProcessedAt = now;
+            }
+            feed.machine.tick();
+        }
+
+        Outbox.Call.Snapshot newRequest() {
+            assertThat(feed.snapshots(PRE)).as("a recovery was asked for").hasSizeGreaterThan(seen);
+            seen = feed.snapshots(PRE).size();
+            return feed.lastSnapshot(PRE);
+        }
+
+        void afterCompletion(int round) {
+            boolean lost = after == After.LOST || (after == After.ALTERNATE && round % 2 == 0);
+            boolean disabled = after == After.DISABLED || (after == After.ALTERNATE && round % 2 != 0);
+            if (after == After.RESET) {
+                resetSession();
+            } else if (lost) {
+                ownStarts.add(lateStart);
+                feed.machine.channelLost(1);
+                feed.machine.channelReopened(1);
+                position = feed.now();
+                lateKnown = false;
+                feed.alive(PRE);
+                ask();
+            } else {
+                assertThat(disabled).isTrue();
+                ownStarts.add(lateStart);
+                feed.machine.producerDisabled(PRE);
+                feed.clock.advance(Duration.ofSeconds(1));
+                feed.machine.producerEnabled(PRE);
+                feed.alive(PRE);
+                lateKnown = false;
+                ask();
+            }
+        }
+
+        void resetSession() {
+            int resets = feed.resets.size();
+            for (int waited = 0; waited < 300 && feed.resets.size() == resets; waited++) {
+                advance();
+                if (feed.snapshots(PRE).size() > seen) {
+                    // the recovery the net asks for before it resets, which the API accepts
+                    Outbox.Call.Snapshot asked = newRequest();
+                    feed.accept(asked);
+                }
+            }
+            assertThat(feed.resets).as("the safety net reset the session").hasSize(resets + 1);
+            ownStarts.add(lateStart);
+            feed.resetDone();
+            position = feed.now();
+            lateKnown = false;
+            ask();
+        }
+
+        void ask() {
+            running = newRequest();
+            askedAt = feed.now();
+            starts.add(requireNonNull(running.after()).toEpochMilli());
+            feed.accept(running);
+            doneAt = feed.now() + RECOVERY_TIME.toMillis();
+        }
+
+        void completeRecovery() {
+            while (feed.now() < doneAt) {
+                advance();
+            }
+            feed.complete(requireNonNull(running), 1);
+            checkpoint = Math.max(checkpoint, askedAt);
+            long completedAt = feed.now();
+            // the session takes a message after the completion before the next event
+            while (lastProcessedAt <= completedAt) {
+                advance();
+            }
+        }
+    }
+
+    private static void assertMovesOn(SlowRun run) {
+        List<Long> starts = run.starts();
+        List<Long> ownStarts = run.ownStarts();
+        assertThat(starts).hasSizeGreaterThanOrEqualTo(8);
+        assertThat(ownStarts).hasSameSizeAs(starts);
+        assertThat(starts.get(1)).as("the one repeat").isEqualTo(starts.get(0));
+        for (int n = 2; n < starts.size(); n++) {
+            assertThat(starts.get(n))
+                    .as("start %d is later than the one two before it", n)
+                    .isGreaterThan(starts.get(n - 2));
+            assertThat(starts.get(n)).as("start %d repeats only once", n).isGreaterThan(starts.get(n - 1));
+        }
+        for (int n = 1; n < starts.size(); n++) {
+            assertThat(starts.get(n))
+                    .as("start %d is no later than the own start of the gap before it", n)
+                    .isLessThanOrEqualTo(ownStarts.get(n - 1));
+        }
+    }
+
+    @Test
+    void aSlowSessionResetByTheSafetyNetAfterEachCompletionMovesOn() {
+        assertMovesOn(slowSession(After.RESET));
+    }
+
+    @Test
+    void aSlowSessionWhoseQueueIsLostAfterEachCompletionMovesOn() {
+        assertMovesOn(slowSession(After.LOST));
+    }
+
+    @Test
+    void aSlowSessionWhoseProducerIsDisabledAndEnabledAfterEachCompletionMovesOn() {
+        assertMovesOn(slowSession(After.DISABLED));
+    }
+
+    @Test
+    void aSlowSessionWhoseQueueLossAndDisableAlternateAfterEachCompletionMovesOn() {
+        assertMovesOn(slowSession(After.ALTERNATE));
+    }
+
+    @Test
+    void aCancelledPendingResetKeepsTheRepeatOfALostQueue() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.live(1, PRE, Duration.ZERO);
+        lostAt = feed.machine.checkpoint(1, PRE);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isEqualTo(at(lostAt));
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        feed.complete(recovery, 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+
+        // the safety net asks for recoveries before it resets: the pending gap carries the repeat
+        int before = feed.snapshots(PRE).size();
+        for (int second = 0; second < 180 && feed.snapshots(PRE).size() == before; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                feed.alive(PRE);
+            }
+            long now = feed.now();
+            feed.machine.processed(1, PRE, now - Duration.ofMinutes(3).toMillis(), now, Stamp.of(now), 0);
+            feed.machine.tick();
+        }
+        assertThat(feed.snapshots(PRE)).as("a recovery was asked for").hasSizeGreaterThan(before);
+        Outbox.Call.Snapshot asked = feed.lastSnapshot(PRE);
+        assertThat(asked.after())
+                .as("the net's pending gap repeats the lost queue's start")
+                .isEqualTo(at(lostAt));
+        assertThat(feed.machine.gapFrom(1, PRE))
+                .as("the gap starts at the repeat")
+                .isEqualTo(lostAt);
+
+        // the recovery the net asked for completes before the reset: the reset is cancelled
+        feed.machine.snapshotComplete(1, PRE, asked.requestId());
+        assertThat(feed.resets).as("the reset was cancelled").isEmpty();
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("the repeat survives the cancelled reset")
+                .isEqualTo(lostAt);
+
+        // on time again: the lane asks from the repeat once more
+        int beforeNext = feed.snapshots(PRE).size();
+        for (int second = 0; second < 60 && feed.snapshots(PRE).size() == beforeNext; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.snapshots(PRE)).as("a recovery was asked for").hasSizeGreaterThan(beforeNext);
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        assertThat(next.requestId()).isNotEqualTo(asked.requestId());
+        assertThat(next.after())
+                .as("the next recovery still starts at the lost queue's start")
+                .isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void aGapOnlyLatenessOpenedAndTakenBackKeepsTheRepeat() {
+        lostQueue();
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        feed.complete(lostRecovery(), 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+
+        // a recovery of the producer's own gap is in flight, so the lane's gap waits
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot ownGap = feed.lastSnapshot(PRE);
+        assertThat(ownGap.requestId()).isNotEqualTo(lostRecovery().requestId());
+        // on time again: the lane opens a gap only its lateness opened
+        for (int second = 0; second < 60 && feed.machine.lateFrom(1, PRE) != null; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.machine.delayGapOnly(1, PRE))
+                .as("the gap only lateness opened")
+                .isTrue();
+        // late again before it is asked for: the gap goes back into the late start, with its repeat
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        lateDelivery(feed.feedClock.stamp());
+        assertThat(feed.machine.delayGapOnly(1, PRE))
+                .as("the gap was taken back")
+                .isFalse();
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("its repeat went back into the late start")
+                .isEqualTo(lostAt);
+
+        feed.complete(ownGap, 1);
+        Outbox.Call.Snapshot next = nextRequest(ownGap);
+        assertThat(next.after())
+                .as("the next recovery starts at the lost queue's start")
+                .isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void aRepeatCarriedIntoAGapIsConsumedWhenThatGapCloses() {
+        lostQueue();
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        feed.complete(lostRecovery(), 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+
+        // the queue is lost while the lane is late: the gap carries the repeat, and the lane forgets it
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isEqualTo(at(lostAt));
+        feed.accept(recovery);
+        feed.complete(recovery, 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isNull();
+        feed.advance(Duration.ofSeconds(1));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+
+        // the queue is lost again, the lane on time: the repeat is gone, so the gap starts at its own checkpoint
+        long own = feed.machine.checkpoint(1, PRE);
+        assertThat(own).isGreaterThan(lostAt);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        assertThat(next.after())
+                .as("the repeat was consumed by the gap that closed")
+                .isEqualTo(at(own));
+    }
+
+    @Test
+    void aRepeatInsideTheWindowIsAStartOfItsOwn() {
+        feed = new Harness(Harness.settings(), false, 1);
+        feed.producers.setProducerRecoveryFromTimestamp(PRE, Harness.START.toEpochMilli() - 30_000);
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.start();
+        feed.alive(PRE);
+        Outbox.Call.Snapshot first = feed.lastSnapshot(PRE);
+        assertThat(first.after()).isNotNull();
+        feed.complete(first, 1);
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.alive(PRE);
+        Stamp taken = feed.feedClock.stamp();
+        long generated = taken.wall() - LATE_BY.toMillis();
+        feed.machine.processed(1, PRE, generated, generated, taken, 0);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(Harness.START.toEpochMilli());
+
+        // the producer's own gap from its last subscribed alive at 10 s completes while the lane is late
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot own = feed.lastSnapshot(PRE);
+        long middle = Harness.START.toEpochMilli() + 10_000;
+        assertThat(own.after()).isEqualTo(at(middle));
+        feed.accept(own);
+        feed.complete(own, 1);
+
+        // the window's start at 65 s is at 5 s, and its edge at 20 s
+        for (int second = 0; second < 55; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                feed.alive(PRE);
+            }
+            feed.machine.tick();
+        }
+        feed.live(1, PRE, Duration.ZERO);
+        feed.machine.tick();
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        assertThat(next.requestId()).isNotEqualTo(own.requestId());
+        assertThat(next.after())
+                .as("the repeat inside the window, not the edge past the window's start")
+                .isEqualTo(at(middle));
+    }
+
+    @Test
+    void aResetGivesTheRepeatsOfADisabledProducersLaneToItsGap() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.live(1, PRE, Duration.ZERO);
+        lostAt = feed.machine.checkpoint(1, LIVE);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot liveRecovery = feed.lastSnapshot(LIVE);
+        Outbox.Call.Snapshot preRecovery = feed.lastSnapshot(PRE);
+        assertThat(liveRecovery.after()).isEqualTo(at(lostAt));
+        assertThat(preRecovery.after()).isEqualTo(at(lostAt));
+        feed.accept(liveRecovery);
+        feed.accept(preRecovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        feed.live(1, LIVE, Duration.ZERO);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        Stamp taken = feed.feedClock.stamp();
+        long generated = taken.wall() - LATE_BY.toMillis();
+        feed.machine.processed(1, LIVE, generated, generated, taken, 0);
+        feed.complete(liveRecovery, 1);
+        feed.complete(preRecovery, 1);
+        assertThat(feed.machine.lateFrom(1, LIVE)).isEqualTo(lostAt);
+
+        // live is disabled with the repeat still outstanding, and prematch's staleness resets the session
+        feed.producers.setProducerState(LIVE, false);
+        int resets = feed.resets.size();
+        int before = feed.snapshots(PRE).size();
+        for (int second = 0; second < 180 && feed.resets.size() == resets; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                feed.alive(PRE);
+            }
+            long now = feed.now();
+            feed.machine.processed(1, PRE, now - Duration.ofMinutes(3).toMillis(), now, Stamp.of(now), 0);
+            feed.machine.tick();
+            if (feed.snapshots(PRE).size() > before) {
+                before = feed.snapshots(PRE).size();
+                feed.accept(feed.lastSnapshot(PRE));
+            }
+        }
+        assertThat(feed.resets).as("the safety net reset the session").hasSize(resets + 1);
+        feed.resetDone();
+
+        // live is enabled again: its gap starts at the lost queue's start, the repeat the reset kept
+        feed.producers.setProducerState(LIVE, true);
+        feed.alive(LIVE);
+        assertThat(feed.lastSnapshot(LIVE).after())
+                .as("the reset's gap for the disabled lane carries its repeat")
+                .isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void aPendingResetCancelledAfterTheLaneWentOnTimeAgainKeepsTheRepeat() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.live(1, PRE, Duration.ZERO);
+        lostAt = feed.machine.checkpoint(1, PRE);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        feed.complete(recovery, 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+
+        // the safety net opens a pending gap and asks for a recovery, which is not accepted yet
+        int before = feed.snapshots(PRE).size();
+        for (int second = 0; second < 180 && feed.snapshots(PRE).size() == before; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                feed.alive(PRE);
+            }
+            long now = feed.now();
+            feed.machine.processed(1, PRE, now - Duration.ofMinutes(3).toMillis(), now, Stamp.of(now), 0);
+            feed.machine.tick();
+        }
+        assertThat(feed.snapshots(PRE)).as("a recovery was asked for").hasSizeGreaterThan(before);
+        Outbox.Call.Snapshot asked = feed.lastSnapshot(PRE);
+        assertThat(asked.after()).isEqualTo(at(lostAt));
+
+        // on time again: the lane joins the net's pending gap, which takes its repeat
+        for (int second = 0; second < 60 && feed.machine.lateFrom(1, PRE) != null; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.machine.lateFrom(1, PRE)).isNull();
+        assertThat(feed.machine.delayGap(1, PRE)).isTrue();
+
+        // the recovery the net asked for completes before the reset: the reset is cancelled, the gap goes back
+        feed.machine.snapshotComplete(1, PRE, asked.requestId());
+        assertThat(feed.resets).as("the reset was cancelled").isEmpty();
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("the gap's repeat goes back into the late start")
+                .isEqualTo(lostAt);
+    }
+
+    @Test
+    void aLateDeliveryWhileAProducersOwnGapRecoveryIsInFlightKeepsItsStartAsARepeat() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.advance(Duration.ofSeconds(5));
+        feed.live(1, PRE, Duration.ZERO);
+        long own = feed.machine.checkpoint(1, PRE);
+        Stamp taken = feed.feedClock.stamp();
+        long generated = taken.wall() - LATE_BY.toMillis();
+        feed.machine.processed(1, PRE, generated, generated, taken, 0);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
+
+        // the producer's own gap from its last subscribed alive at 30 s is in flight
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot producerGap = feed.lastSnapshot(PRE);
+        long middle = Harness.START.toEpochMilli() + 30_000;
+        assertThat(producerGap.after()).isEqualTo(at(middle));
+        feed.accept(producerGap);
+        // a late delivery while it is in flight: its start is a repeat, not the lane's own late start
+        feed.machine.processed(1, PRE, generated, generated, taken, 0);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(middle);
+        feed.complete(producerGap, 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(middle);
+
+        // the safety net opens a pending gap and resets the session
+        int before = feed.snapshots(PRE).size();
+        for (int second = 0; second < 180 && feed.snapshots(PRE).size() == before; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                feed.alive(PRE);
+            }
+            long now = feed.now();
+            feed.machine.processed(1, PRE, now - Duration.ofMinutes(3).toMillis(), now, Stamp.of(now), 0);
+            feed.machine.tick();
+        }
+        assertThat(feed.snapshots(PRE)).as("a recovery was asked for").hasSizeGreaterThan(before);
+        Outbox.Call.Snapshot asked = feed.lastSnapshot(PRE);
+        assertThat(asked.after()).isEqualTo(at(middle));
+        feed.accept(asked);
+        assertThat(feed.resets).hasSize(1);
+        feed.resetDone();
+        Outbox.Call.Snapshot afterReset = feed.lastSnapshot(PRE);
+        assertThat(afterReset.requestId()).isNotEqualTo(asked.requestId());
+        assertThat(afterReset.after()).isEqualTo(at(middle));
+        feed.accept(afterReset);
+
+        // the lane is late when the reset's recovery completes: its gap's own start is carried
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        Stamp again = feed.feedClock.stamp();
+        long late = again.wall() - LATE_BY.toMillis();
+        feed.machine.processed(1, PRE, late, late, again, 0);
+        feed.complete(afterReset, 1);
+
+        // on time again: the next recovery starts at the own start of the gap the reset closed, not at the repeat again
+        int beforeNext = feed.snapshots(PRE).size();
+        for (int second = 0; second < 60 && feed.snapshots(PRE).size() == beforeNext; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.snapshots(PRE)).as("a recovery was asked for").hasSizeGreaterThan(beforeNext);
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the gap's own start, not the repeat carried into it")
+                .isEqualTo(at(own));
+    }
+
+    @Test
+    void aGapOnlyLatenessOpenedTakenBackByAQuietLaneKeepsTheRepeat() {
+        lostQueue();
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        feed.complete(lostRecovery(), 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot ownGap = feed.lastSnapshot(PRE);
+        for (int second = 0; second < 60 && feed.machine.lateFrom(1, PRE) != null; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+        }
+        assertThat(feed.machine.delayGapOnly(1, PRE)).isTrue();
+
+        // the lane takes nothing for longer than the limit: the tick takes the gap back into the late start
+        for (int second = 0; second < 30 && feed.machine.delayGapOnly(1, PRE); second++) {
+            feed.advance(Duration.ofSeconds(1));
+            if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
+                feed.alive(PRE);
+            }
+        }
+        assertThat(feed.machine.delayGapOnly(1, PRE)).isFalse();
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("its repeat went back into the late start")
+                .isEqualTo(lostAt);
+
+        feed.complete(ownGap, 1);
+        Outbox.Call.Snapshot next = nextRequest(ownGap);
+        assertThat(next.after()).isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void droppingANonGenuineLateStartClearsItsRepeat() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.clock.advance(Duration.ofSeconds(45));
+        Stamp taken = feed.feedClock.stamp();
+        long generated = taken.wall() - LATE_BY.toMillis();
+        // with the producer's clock offset stale, the sample makes the lane late but not genuinely
+        feed.machine.sampleAtClose(1, PRE, generated, taken, RecoveryMachine.NEWEST_QUEUE, 0);
+        assertThat(feed.machine.lateFrom(1, PRE)).isNotNull();
+
+        // a recovery completes while the lane is late: its gap's start becomes the lane's repeat
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isEqualTo(at(Harness.START.toEpochMilli() + 30_000));
+        feed.accept(recovery);
+        feed.complete(recovery, 1);
+
+        // on time again: the late start is not genuine, so it is dropped, and its repeat with it
+        feed.live(1, PRE, Duration.ZERO);
+        feed.machine.tick();
+        assertThat(feed.machine.lateFrom(1, PRE)).isNull();
+        feed.advance(Duration.ofSeconds(1));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        long own = feed.machine.checkpoint(1, PRE);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(feed.lastSnapshot(PRE).after())
+                .as("the repeat was dropped with the late start")
+                .isEqualTo(at(own));
+    }
+
+    @Test
+    void theResumePointIsTheLostQueuesStartWhileTheRepeatIsOutstanding() {
+        lostQueue();
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        feed.complete(lostRecovery(), 1);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("the resume point goes back to the lost queue's start while the repeat is outstanding")
+                .isEqualTo(at(lostAt));
+
+        Outbox.Call.Snapshot next = nextRequest(lostRecovery());
+        assertThat(next.after()).isEqualTo(at(lostAt));
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("the repeat in the open gap holds the resume point there")
+                .isEqualTo(at(lostAt));
+
+        feed.complete(next, 1);
+        assertThat(requireNonNull(feed.timestampForRecovery(PRE)))
+                .as("once the repeat is used, the resume point moves on")
+                .isAfter(at(lostAt));
+    }
+
+    /**
+     * Two sessions, session 2 taking no snapshot complete: session 2's queue is lost at {@link #lostAt}, its recovery
+     * completes while the lane is late, and the lane keeps the lost queue's start as its repeat. Its owed replay is
+     * passed, and it is late from {@code late}. Returns the recovery of the lost queue.
+     */
+    private Outbox.Call.Snapshot twoSessionsWithARepeat() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.PREMATCH_ONLY);
+        feed.open(new SessionInfo(2, MessageInterest.PREMATCH_ONLY, false));
+        feed.start();
+        feed.alive(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.live(2, PRE, Duration.ZERO);
+        lostAt = feed.machine.checkpoint(2, PRE);
+        feed.machine.channelLost(2);
+        feed.machine.channelReopened(2);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isEqualTo(at(lostAt));
+        feed.accept(recovery);
+        // session 1's position moves to 35 s while the recovery is in flight
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        long middle = feed.machine.checkpoint(1, PRE);
+        assertThat(middle).isGreaterThan(lostAt);
+        // session 2 takes a message at 40 s and is late from there
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(2, PRE, Duration.ZERO);
+        long late = feed.machine.checkpoint(2, PRE);
+        assertThat(late).isGreaterThan(middle);
+        Stamp taken = feed.feedClock.stamp();
+        long generated = taken.wall() - LATE_BY.toMillis();
+        feed.machine.processed(2, PRE, generated, generated, taken, 0);
+        feed.complete(recovery, 1);
+        assertThat(feed.machine.lateFrom(2, PRE)).isEqualTo(lostAt);
+        return recovery;
+    }
+
+    /**
+     * Session 2 takes an on-time message past what a completed recovery owes it, without a tick: its queue's loss
+     * starts at its checkpoint, while its late start stays where it was.
+     */
+    private void takePastWhatIsOwed() {
+        feed.clock.advance(Duration.ofSeconds(21));
+        feed.live(2, PRE, Duration.ZERO);
+    }
+
+    @Test
+    void aLossMarksAFinishedRecoveryItReachesBackToForASessionThatTakesNoSnapshotComplete() {
+        Outbox.Call.Snapshot recovery = twoSessionsWithARepeat();
+
+        // a recovery from session 1's position in between completes: it is the finished one
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot between = feed.lastSnapshot(PRE);
+        assertThat(between.requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(between.after()).isEqualTo(at(feed.machine.checkpoint(1, PRE)));
+        feed.accept(between);
+        feed.complete(between, 1);
+
+        // session 2 takes an on-time message past what that recovery owes it, then its queue is lost
+        takePastWhatIsOwed();
+        feed.machine.channelLost(2);
+        feed.machine.channelReopened(2);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        assertThat(next.after()).isEqualTo(at(lostAt));
+        feed.accept(next);
+
+        // session 2's dispatcher tells a discard of the finished recovery: it is already discarded by the loss
+        feed.machine.recoveryDiscarded(2, PRE, between.requestId());
+        assertThat(feed.machine.gapDropped(2, PRE)).isTrue();
+        feed.complete(next, 1);
+        assertThat(feed.machine.gapFrom(2, PRE))
+                .as("the gap is closed by the recovery that covered it")
+                .isEqualTo(-1);
+    }
+
+    @Test
+    void aLossMarksAnActiveRecoveryItReachesBackToForASessionThatTakesNoSnapshotComplete() {
+        Outbox.Call.Snapshot recovery = twoSessionsWithARepeat();
+
+        // a recovery from session 1's position in between is in flight
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot active = feed.lastSnapshot(PRE);
+        assertThat(active.requestId()).isNotEqualTo(recovery.requestId());
+        assertThat(active.after()).isEqualTo(at(feed.machine.checkpoint(1, PRE)));
+        feed.accept(active);
+
+        // session 2 takes an on-time message past what the first recovery owes it, then its queue is lost
+        takePastWhatIsOwed();
+        feed.machine.channelLost(2);
+        feed.machine.channelReopened(2);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        feed.complete(active, 1);
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        assertThat(next.requestId()).isNotEqualTo(active.requestId());
+        assertThat(next.after()).isEqualTo(at(lostAt));
+        feed.accept(next);
+
+        // session 2's dispatcher tells a discard of the active recovery: it is already discarded by the loss
+        feed.machine.recoveryDiscarded(2, PRE, active.requestId());
+        assertThat(feed.machine.gapDropped(2, PRE)).isTrue();
+        feed.complete(next, 1);
+        assertThat(feed.machine.gapFrom(2, PRE))
+                .as("the gap is closed by the recovery that covered it")
+                .isEqualTo(-1);
     }
 }

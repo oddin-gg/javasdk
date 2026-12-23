@@ -1170,16 +1170,20 @@ and REST workers post facts to it; it decides and posts work out.
     earliest: where its queue held from before the first late delivery, the checkpoint at that take,
     with the completions handled since undone (up to eight completions' checkpoints are kept while the
     session settles nothing). A completed recovery may have been dropped from the backlog too: when it
-    closed a gap of a lost queue, of a start or of the producer itself, the late start goes back to where that gap began, once per
-    gap, so a session that is late in every recovery still moves on, and never to a full snapshot. A session that takes no `snapshot_complete` starts as far back as a
-    completed recovery's replay it may still hold, as its lost-queue start already does, and keeps
+    closed a gap of a lost queue, of a start or of the producer itself, the next recovery asks from
+    where that gap began once more. That start, the lane's **repeat**, is kept beside the late start and
+    never merged into it: merged, the next gap, of a reset, a lost queue or an enable, would take it for
+    its own start and hand it on again, and a slow session would ask from the same point for ever. So a
+    start is repeated once, a session that is late in every recovery still moves on, one gap behind, and
+    a full snapshot is never repeated. A session that takes no `snapshot_complete` starts as far back as
+    a completed recovery's replay it may still hold, as its lost-queue start already does, and keeps
     where each such recovery asked from: the late start's recovery asks from no later than the
     earliest of them still inside the window, as a lost queue's does.
   - When a sample shows the lane on time again, a gap from the late start is opened and recovered
     like any other, and the producer stays down, with the cause it had, until that recovery completes;
     it is then up with `RETURNED_FROM_INACTIVITY`, cause `RECOVERY_COMPLETED`. A lane that is late
-    again before a recovery covers the gap takes the gap back into its late start, since a request
-    would go into the new backlog.
+    again before a recovery covers the gap takes the gap back into its late start, and its repeat with
+    it, since a request would go into the new backlog.
   - One such recovery goes out per producer per three maximum inactivities, from when the last went
     out, whatever became of it, so a refused one waits for the interval, and a consumer that keeps
     flapping costs one recovery in that time, not one for each spell. No failure is counted for it.
