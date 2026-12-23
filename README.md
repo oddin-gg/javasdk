@@ -8,18 +8,18 @@ and easier.
 ### Versions
 
 **1.0** is `gg.oddin.oddsfeed:odds-feed` on Maven Central. It needs Java 25 and no token. The
-latest version is the release candidate `1.0.0-rc.5`:
+latest version is `1.0.0`:
 
 ```xml
 <dependency>
   <groupId>gg.oddin.oddsfeed</groupId>
   <artifactId>odds-feed</artifactId>
-  <version>1.0.0-rc.5</version>
+  <version>1.0.0</version>
 </dependency>
 ```
 
 **0.0.x** (Java 8, `com.oddin.oddsfeed:odds-feed` on GitHub Packages) lives on the `release/0.x`
-branch and gets critical fixes until 31 March 2027. To move to 1.0, see the
+branch. It stays supported with critical fixes; no end date is set. To move to 1.0, see the
 [upgrade guide](docs/upgrade-guide.md).
 
 ### Documentation for 1.0
