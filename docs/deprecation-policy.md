@@ -30,4 +30,4 @@ Behaviour that clients can observe and that is not a bug stays within 1.x. Docum
 
 ## Support of releases
 
-The newest minor of 1.x gets fixes; an older minor gets only a critical fix, for six months after the next minor. 0.0.x keeps critical fixes and additive wire fields until 31 March 2027.
+The newest minor of 1.x gets fixes; an older minor gets only a critical fix, for six months after the next minor. 0.0.x keeps getting critical fixes and additive wire fields; no end date is set.

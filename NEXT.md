@@ -60,7 +60,7 @@ Each decision has one line of reasoning. If you disagree, comment on the line.
 | 9 | Manual ack after the listener callback returns, with prefetch | Backpressure that reaches the client code. A slow listener slows its own queue on the broker, not the JVM heap. |
 | 10 | No client callback ever runs on an AMQP, alive, recovery or timer thread | Heartbeats, alive handling, recovery and timers can never be blocked by client code. |
 | 11 | Caches never block. All waiting happens in loaders, never under a cache lock | The only reliable way to not deadlock, enforced by a dependency rule, not by convention. |
-| 12 | Old 0.0.x line stays supported until 31 March 2027 | Two clients are still on Java 8. Critical fixes and additive wire fields only. |
+| 12 | Old 0.0.x line stays supported, no end date set | Two clients are still on Java 8. Critical fixes and additive wire fields only. |
 | 13 | System tests first, before any new code | They run against the old and the new SDK. They are the proof that nothing broke. |
 | 14 | Sidecar is on hold | Some clients do not want to run our binary. Keep the API layer separable so it stays possible later. |
 
@@ -1873,7 +1873,7 @@ available; and a lost alive channel counts against no producer (section 4, Deliv
 
 | Line | Branch | Stack | Versions | Until |
 |---|---|---|---|---|
-| Old | `release/0.x` | Kotlin, Gradle, Java 8 | 0.0.57+ | 31 March 2027 |
+| Old | `release/0.x` | Kotlin, Gradle, Java 8 | 0.0.57+ | no end date set |
 | New | `next`, then `main` | Java 25, Maven | 1.0.0-rc.N, then 1.0.0 | ongoing |
 
 What the old line gets until its end date: critical fixes, additive wire fields (a new
@@ -2010,7 +2010,7 @@ candidate shows may still change it.
      Central (compare digests).
 
    The relocation POM on the old coordinates is not part of this: it is the old line's last
-   act, published when 0.0.x support ends on 31 March 2027 (ticket 33).
+   act, published when 0.0.x support ends (ticket 33).
 
 ---
 
@@ -2243,7 +2243,7 @@ group by group.
     step, tag-driven publish from `main` with manual approval. Also a last 0.0.x
     version whose POM only relocates to the new coordinates, so a Maven build still on
     the old ones is told by a warning; Gradle follows a relocation without showing its
-    message. It is published when 0.0.x support ends on 31 March 2027, after the last
+    message. It is published when 0.0.x support ends, after the last
     0.0.x fix, since a fix released after it would undo it for the clients it moved.
     Before its tag, someone confirms by hand that the remaining Java 8 clients have
     pinned a 0.0.x version: a Java 8 build on `0.0.+`, or one that Renovate or
@@ -2260,11 +2260,11 @@ group by group.
         candidate.
 34. First release candidate, soak on the test environment, candidates to clients.
 35. Fix round.
-36. End-of-life notice for 0.0.x sent to all clients, 1.0.0 released. The notice tells
-    Java 8 clients that the old line gets critical fixes until 31 March 2027; until then,
-    the notice and the README tell clients about the move. Shortly before that date, a
-    reminder asks Java 8 clients to pin the last 0.0.x version, and the relocation of
-    ticket 33 follows once they have. Pinning earlier would cost them the fixes between.
+36. 1.0.0 released. 0.0.x stays supported with critical fixes and no end date is set, so
+    no end-of-life notice goes out with it; the release notes and the README tell clients
+    about the move. Once an end date is decided, a reminder shortly before it asks Java 8
+    clients to pin the last 0.0.x version, and the relocation of ticket 33 follows once
+    they have. Pinning earlier would cost them the fixes between.
 
 Critical path: 3 to 6, then 10, then 16, then 17 to 22, then 24, then 26, then 43 and
 44, then 34; 37 before any tag. The benchmark, the Central pipeline and the
@@ -2932,3 +2932,6 @@ clients have pinned a version, and only to a final release that is on Maven Cent
   `HeroDescriptionManager` (`getHeroes()`, `getHero(key)`, `clearHeroes()`), and `Hero` moves to
   `api.entities`; the two methods leave `MarketDescriptionManager`, which 1.0 never released. `clearHeroes()`
   drops the list so the next read fetches it again, and the API differences list says 0.0.62 has the same API.
+- 2026-12-23, 0.0.x stays supported and has no end date. The date given before, 31 March 2027, is dropped from
+  the documents, and no end-of-life notice goes out with 1.0.0. The reminder to pin a version and the relocation
+  of the old coordinates (ticket 33) stay as decided on 2026-10-06, and wait for an end date.
