@@ -2,7 +2,7 @@
 
 ## Before you start
 
-- 1.0 needs **Java 25**. A client on Java 8 stays on 0.0.x, which gets critical fixes and additive wire fields until 31 March 2027. On 0.0.x, use 0.0.60 or later: 0.0.59 checks the broker's certificate and host name, parses XML with DTDs and external entities off and keeps the access token out of the SDK's logs, and 0.0.60 no longer sends the access token with your application's other HTTP requests.
+- 1.0 needs **Java 25**. A client on Java 8 stays on 0.0.x, which keeps getting critical fixes and additive wire fields; no end date is set. On 0.0.x, use 0.0.60 or later: 0.0.59 checks the broker's certificate and host name, parses XML with DTDs and external entities off and keeps the access token out of the SDK's logs, and 0.0.60 no longer sends the access token with your application's other HTTP requests.
 - 1.0 is **source compatible** with 0.0.x and not binary compatible. Recompile everything that uses the SDK, including your own libraries. A library of yours that was compiled against 0.0.x and is used with 1.0 can fail with `NoSuchMethodError`.
 - Packages and class names are unchanged: no import changes.
 
@@ -88,7 +88,7 @@ In Groovy: `configurations.configureEach { resolutionStrategy.eachDependency { i
 
 ## 3. A last 0.0.x release will point at 1.0
 
-When 0.0.x support ends (31 March 2027) we publish one last 0.0.x version whose POM does nothing but relocate to `gg.oddin.oddsfeed:odds-feed` at a fixed 1.x version. A Maven build still on the old coordinates then prints a warning that the artifact has moved. **Gradle follows a relocation without showing its message**, so a Gradle build moves to the new coordinates silently, and onto Java 25. Do not wait for the warning: move now.
+When 0.0.x support ends, for which no date is set, we publish one last 0.0.x version whose POM does nothing but relocate to `gg.oddin.oddsfeed:odds-feed` at a fixed 1.x version. A Maven build still on the old coordinates then prints a warning that the artifact has moved. **Gradle follows a relocation without showing its message**, so a Gradle build moves to the new coordinates silently, and onto Java 25. Do not wait for the warning: move now.
 
 If you are a Java 8 client, pin the last 0.0.x version before that release comes out. A build on `0.0.+`, or one that Renovate or Dependabot bumps as a patch, would take the relocation and get the Java 25 jar. We will send a reminder shortly before.
 
