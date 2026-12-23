@@ -812,6 +812,88 @@ class LateAfterLostQueueTest {
         assertThat(nextRequest(recovery).after()).isEqualTo(at(lostAt));
     }
 
+    /**
+     * The session's queue lost at {@link #lostAt}, then the producer's own gap opened later while the channel is still
+     * lost: the recovery in flight covers both, the session's the earlier.
+     */
+    private Outbox.Call.Snapshot sessionGapThenProducersGap() {
+        feed = Harness.upWith(MessageInterest.ALL);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.live(1, PRE, Duration.ZERO);
+        lostAt = feed.machine.checkpoint(1, PRE);
+        int before = feed.snapshots(PRE).size();
+        feed.machine.channelLost(1);
+        // the channel is still lost, so the session's gap waits for the producer's to open
+        feed.advance(Duration.ofSeconds(10));
+        feed.alive(PRE);
+        long producersGapAt = feed.now();
+        assertThat(producersGapAt)
+                .as("the producer's gap opens later than the session's")
+                .isGreaterThan(lostAt);
+        feed.unsubscribed(PRE);
+        assertThat(feed.snapshots(PRE))
+                .as("no recovery while the channel is lost")
+                .hasSize(before);
+        feed.machine.channelReopened(1);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(feed.snapshots(PRE)).as("one recovery covers both gaps").hasSize(before + 1);
+        assertThat(recovery.after())
+                .as("the recovery starts at the session's earlier gap")
+                .isEqualTo(at(lostAt));
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        assertThat(feed.machine.checkpoint(1, PRE))
+                .as("a later live message moved the checkpoint past the producer's gap")
+                .isGreaterThan(producersGapAt);
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        return recovery;
+    }
+
+    @Test
+    void theSessionsEarlierGapWinsOverTheProducersOwnWhenALateDeliveryIsHandledBeforeTheCompletion() {
+        Outbox.Call.Snapshot recovery = sessionGapThenProducersGap();
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("late from the checkpoint it had then, past both gaps")
+                .isGreaterThan(lostAt);
+
+        feed.complete(recovery, 1);
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("the completion carries the session's earlier gap into the late start")
+                .isEqualTo(lostAt);
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("the published resume point is the session's earlier gap")
+                .isEqualTo(at(lostAt));
+        Outbox.Call.Snapshot next = nextRequest(recovery);
+        assertThat(next.after())
+                .as("the next recovery starts at the session's earlier gap")
+                .isEqualTo(at(lostAt));
+    }
+
+    @Test
+    void theSessionsEarlierGapWinsOverTheProducersOwnWhenALateDeliveryIsTakenBeforeTheCompletionAndHandledAfterIt() {
+        Outbox.Call.Snapshot recovery = sessionGapThenProducersGap();
+        Stamp taken = feed.feedClock.stamp();
+
+        feed.complete(recovery, 1);
+        lateDelivery(taken);
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("the completion's jump kept the session's earlier gap")
+                .isEqualTo(lostAt);
+        assertThat(feed.timestampForRecovery(PRE))
+                .as("the published resume point is the session's earlier gap")
+                .isEqualTo(at(lostAt));
+        Outbox.Call.Snapshot next = nextRequest(recovery);
+        assertThat(next.after())
+                .as("the next recovery starts at the session's earlier gap")
+                .isEqualTo(at(lostAt));
+    }
+
     @Test
     void aSessionOnTimeAgainKeepsTheProducersEarlierGapBesideItsOwn() {
         Outbox.Call.Snapshot recovery = bothGaps();
