@@ -21,8 +21,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A session's queue is lost at a checkpoint, and the recovery from there completes while the session is late. The next
- * recovery of that lane must start no later than where the queue was lost, though a later live message moved the
- * lane's checkpoint past it: the queue's limit may have dropped messages from there already.
+ * recovery of that lane must start no later than where the queue was lost, or than where the first recovery asked from
+ * when that lay before the window, though a later live message moved the lane's checkpoint past it: the queue's limit
+ * may have dropped messages from there already.
  */
 // a rule broken can make a loop of a test wait for a request that never comes: each test is bounded
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
