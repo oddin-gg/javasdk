@@ -1084,9 +1084,41 @@ final class RecoveryMachine {
     }
 
     /**
+     * The lane saw {@code active} complete: the starts to repeat that it stands for ({@link #repeated}) have been
+     * repeated with it. Those the lane holds come from recoveries that completed before this one was asked for, or from
+     * the producer's own gap this one was asked for, which {@link #lostStart} gives anew. The same for one the lane, on
+     * time again since the request, brought into a gap of lateness alone: that gap keeps {@code lostByAll}, where the
+     * producer's own gap has it repeat from. A queue lost since keeps what it has. A full snapshot repeats nothing: it
+     * gives the state as it is, not the messages since that start.
+     */
+    private static void settleRepeats(Lane lane, Active active, long lostByAll) {
+        if (active.after == 0) {
+            return;
+        }
+        Gap gap = lane.gap;
+        if (gap != null && gap.onlyLate && repeated(active, gap.repeat)) {
+            gap.repeat = lostByAll;
+        }
+        if (repeated(active, lane.repeat)) {
+            lane.repeat = Long.MAX_VALUE;
+        }
+        lane.jumps.replaceAll(
+                jump -> repeated(active, jump.lost()) ? new Jump(jump.at(), jump.from(), Long.MAX_VALUE) : jump);
+    }
+
+    /**
+     * Whether a timed recovery stands for {@code start}: it asked from there or from before, or from the edge of the
+     * producer's window, with {@code start} before the window.
+     */
+    private static boolean repeated(Active active, long start) {
+        return start >= active.after || (active.netAfter < active.after && start < active.netAfter);
+    }
+
+    /**
      * A completion at {@code at}, on the monotonic clock, moves the lane's checkpoint on from where it is now: a
      * delivery taken before it and handled after it started from there. {@code lost} is where the gap it closed began
-     * ({@link #lostStart}), or {@link Long#MAX_VALUE} for none: a lane found late by such a delivery asks from there
+     * ({@link #lostStart}), or where the recovery asked from when that gap began before the producer's window,
+     * or {@link Long#MAX_VALUE} for none: a lane found late by such a delivery asks from there
      * once more. Beyond {@link #MAX_JUMPS} the two oldest are joined, the earlier checkpoint and the earlier repeat
      * with the later time: a delivery taken between them starts further back, which repeats what it had finished, and
      * never skips what it had not.
@@ -3329,6 +3361,13 @@ final class RecoveryMachine {
             if (gap == null || gap.seq <= active.covers) {
                 // a gap opened since has that start already, had the lane been late: see lateFound
                 lost = Math.min(lost, lostByAll);
+            }
+            if (lost < active.after) {
+                // the gap began before the producer's window: all the recovery could ask from is repeated
+                lost = active.after;
+            }
+            if (lane != null && active.seen.contains(session.info.id())) {
+                settleRepeats(lane, active, Math.max(lostByAll, active.after));
             }
             if (lane != null && lane.lateSet) {
                 lane.repeat = Math.min(lane.repeat, lost);
