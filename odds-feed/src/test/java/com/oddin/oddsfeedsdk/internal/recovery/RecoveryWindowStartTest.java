@@ -1404,7 +1404,7 @@ class RecoveryWindowStartTest {
 
     /**
      * As above, with session 1 late after its queue was lost, then on time again, while the recovery is in flight:
-     * the lane's gap, which the recovery covers, is numbered anew as the lateness is asked for.
+     * the lane keeps its late start beside the gap, which the recovery covers.
      */
     @Test
     @Timeout(60)
@@ -1416,9 +1416,9 @@ class RecoveryWindowStartTest {
         feed.advance(Duration.ofSeconds(2));
         feed.live(1, PRE, Duration.ZERO);
         feed.advance(Duration.ofMillis(10));
-        assertThat(feed.machine.delayGap(1, PRE))
-                .as("the lateness is asked for")
-                .isTrue();
+        assertThat(feed.machine.lateFrom(1, PRE))
+                .as("the lateness waits for the end of the recovery")
+                .isNotNull();
         assertThat(feed.machine.inFlightRecovery(PRE)).as("still in flight").isEqualTo(clamped.requestId());
 
         feed.advance(Duration.ofSeconds(25));

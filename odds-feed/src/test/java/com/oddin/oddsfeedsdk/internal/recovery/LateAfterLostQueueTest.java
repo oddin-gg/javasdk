@@ -82,8 +82,12 @@ class LateAfterLostQueueTest {
      * for, and returns it.
      */
     private Outbox.Call.Snapshot nextRequest(Outbox.Call.Snapshot previous) {
+        return nextRequestWithin(previous, Duration.ofMinutes(2));
+    }
+
+    private Outbox.Call.Snapshot nextRequestWithin(Outbox.Call.Snapshot previous, Duration limit) {
         int before = feed.snapshots(PRE).size();
-        for (int second = 1; second <= 120 && feed.snapshots(PRE).size() == before; second++) {
+        for (int second = 1; second <= limit.toSeconds() && feed.snapshots(PRE).size() == before; second++) {
             feed.clock.advance(Duration.ofSeconds(1));
             if (Duration.between(Harness.START, feed.clock.instant()).toSeconds() % 10 == 0) {
                 feed.alive(PRE);
@@ -749,6 +753,78 @@ class LateAfterLostQueueTest {
         lateDelivery(feed.feedClock.stamp());
         feed.complete(second, 1);
         assertThat(nextRequest(second).after()).as("a timed start").isNotNull();
+    }
+
+    /** The lane is late, and on time again, while the recovery in flight has not completed. */
+    private void lateAndOnTimeAgain() {
+        int before = feed.snapshots(PRE).size();
+        feed.advance(Duration.ofSeconds(1));
+        lateDelivery(feed.feedClock.stamp());
+        assertThat(feed.machine.lateFrom(1, PRE)).as("the session is late").isNotNull();
+        for (int second = 1; second <= 30; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+            }
+            feed.live(1, PRE, Duration.ofSeconds(1));
+            feed.machine.tick();
+        }
+        assertThat(feed.snapshots(PRE))
+                .as("nothing is asked for while the recovery is in flight")
+                .hasSize(before);
+    }
+
+    @Test
+    void aSessionLateAndOnTimeAgainWithinEveryRecoveryMovesOn() {
+        lostQueue();
+        Outbox.Call.Snapshot recovery = lostRecovery();
+        List<Instant> starts = new ArrayList<>();
+        for (int round = 0; round < 5; round++) {
+            lateAndOnTimeAgain();
+            feed.complete(recovery, 1);
+            assertThat(feed.machine.lateFrom(1, PRE))
+                    .as("the completion closes the gap, and the session keeps its late start")
+                    .isNotNull();
+            recovery = nextRequestWithin(recovery, Duration.ofMinutes(10));
+            starts.add(requireNonNull(recovery.after()));
+            feed.accept(recovery);
+        }
+        assertThat(starts.getFirst()).as("the start of the loss, once more").isEqualTo(at(lostAt));
+        assertThat(starts.get(1)).as("only once").isAfter(at(lostAt));
+        assertThat(starts).as("the starts move on").isSorted().doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aSessionLateAndOnTimeAgainWithinEveryFullSnapshotAsksForOneMoreAtMost() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.alive(PRE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        assertThat(recovery.after()).isNull();
+        feed.accept(recovery);
+        List<Instant> timed = new ArrayList<>();
+        for (int round = 0; round < 5; round++) {
+            lateAndOnTimeAgain();
+            feed.complete(recovery, 1);
+            recovery = nextRequestWithin(recovery, Duration.ofMinutes(10));
+            if (round > 0) {
+                timed.add(requireNonNull(recovery.after(), "a timed start"));
+            }
+            feed.accept(recovery);
+        }
+        assertThat(timed).as("the starts move on").isSorted().doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aRefusedRecoveryOfASessionLateAndOnTimeAgainIsAskedForFromTheSameStart() {
+        lostQueue();
+        lateAndOnTimeAgain();
+        long point = requireNonNull(feed.machine.lateFrom(1, PRE));
+        assertThat(point).isGreaterThan(lostAt);
+        feed.refuse(lostRecovery());
+        assertThat(nextRequestWithin(lostRecovery(), Duration.ofMinutes(10)).after())
+                .isEqualTo(at(lostAt));
     }
 
     @Test
@@ -1691,21 +1767,21 @@ class LateAfterLostQueueTest {
         Outbox.Call.Snapshot asked = feed.lastSnapshot(PRE);
         assertThat(asked.after()).isEqualTo(at(lostAt));
 
-        // on time again: the lane joins the net's pending gap, which takes its repeat
-        for (int second = 0; second < 60 && feed.machine.lateFrom(1, PRE) != null; second++) {
+        // on time again: the recovery in flight covers the net's pending gap, so the lane keeps its late start
+        for (int second = 0; second < 5; second++) {
             feed.advance(Duration.ofSeconds(1));
             feed.alive(PRE);
             feed.live(1, PRE, Duration.ZERO);
         }
-        assertThat(feed.machine.lateFrom(1, PRE)).isNull();
-        assertThat(feed.machine.delayGap(1, PRE)).isTrue();
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.delayGap(1, PRE)).isFalse();
 
-        // the recovery the net asked for completes before the reset: the reset is cancelled, the gap goes back
+        // the recovery the net asked for completes before the reset: the reset is cancelled
         feed.machine.snapshotComplete(1, PRE, asked.requestId());
         assertThat(feed.resets).as("the reset was cancelled").isEmpty();
-        assertThat(feed.machine.lateFrom(1, PRE))
-                .as("the gap's repeat goes back into the late start")
-                .isEqualTo(lostAt);
+        assertThat(nextRequestWithin(asked, Duration.ofMinutes(10)).after())
+                .as("the start the lane kept, once more")
+                .isEqualTo(at(lostAt));
     }
 
     @Test

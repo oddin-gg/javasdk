@@ -4499,7 +4499,10 @@ final class RecoveryMachine {
      * is on time again ({@link #onTimeAgain}), if the start is genuine and the producer's last delay recovery went
      * out {@link #DELAY_RECOVERY_EVERY} maximum inactivities ago or more; one that is not genuine, every late
      * delivery of it explained by replay traffic, is dropped then, and the producer comes up as in 0.0.x. The
-     * producer stays down for the processing delay until the recovery of a genuine start completes.
+     * producer stays down for the processing delay until the recovery of a genuine start completes. While the
+     * recovery of the lane's own gap is in flight the lane keeps its late start: joined with that gap, it would give
+     * the gap a new number, the completion would leave it open, and the same start would be asked for after every
+     * such recovery.
      *
      * <p>A change of the delayed flag that no change of the producer's state carries is told at the cause level
      * only, so 0.0.x's callback hears the same as before, and the status the client reads keeps the flag it was
@@ -4529,12 +4532,14 @@ final class RecoveryMachine {
                 if (!lane.genuine) {
                     // every late delivery of the spell was explained by replay traffic
                     dropLateStart(lane);
-                } else if (mono >= track.delayNotBefore) {
+                } else if (mono >= track.delayNotBefore && (lane.gap == null || !covered(track, lane.gap))) {
                     lateAgain(track, lane);
                     opened = true;
                 } else {
                     // on time, but the last recovery of what lateness may have dropped went out less than the
-                    // interval ago: the lane keeps its late start, and the producer stays down for the delay
+                    // interval ago, or the recovery of the lane's own gap is in flight, which its late start would
+                    // keep open past the completion: the lane keeps its late start, and the producer stays down for
+                    // the delay
                     held = true;
                 }
             }
@@ -4701,10 +4706,10 @@ final class RecoveryMachine {
     /**
      * A lane that was late is on time: what its queue may have lost meanwhile is asked for, from its late start.
      * The gap is joined with the one open, with a new number, so a recovery in flight does not cover it. It is
-     * opened only when the producer's last delay recovery went out the interval ago or more ({@link #checkDelay}),
-     * or when a recovery goes out for another reason and covers it ({@link #request}). A gap the safety net opened
-     * for its reset starts at the lane's start already, the late start with it: joined, it stays the net's, or the
-     * net's own request would cancel the reset.
+     * opened only when the producer's last delay recovery went out the interval ago or more and no recovery in flight
+     * covers the lane's open gap ({@link #checkDelay}), or when a recovery goes out for another reason and covers it
+     * ({@link #request}). A gap the safety net opened for its reset starts at the lane's start already, the late start
+     * with it: joined, it stays the net's, or the net's own request would cancel the reset.
      */
     private void lateAgain(Track track, Lane lane) {
         Gap open = lane.gap;
