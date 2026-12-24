@@ -360,4 +360,39 @@ class RepeatForAnotherSessionTest {
         feed.machine.processed(2, PRE, generated, generated, taken, 0);
         assertThat(drain(300, 1, 2)).containsOnlyOnce(Instant.ofEpochMilli(x));
     }
+
+    /**
+     * Session 2's late delivery taken before the completion that left X, handled after another session's recovery
+     * from X completed: it finds X still.
+     */
+    @Test
+    void deliveryTakenBeforeXsCompletionHandledAfterAnothersCompletion() {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
+        x = requireNonNull(recovery.after()).toEpochMilli();
+        feed.accept(recovery);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.live(2, PRE, Duration.ZERO);
+        feed.advance(Duration.ofSeconds(2));
+        feed.alive(PRE);
+        feed.live(1, PRE, LATE_BY);
+        Stamp taken = feed.feedClock.stamp();
+        feed.complete(recovery, 1, 2);
+        feed.advance(Duration.ofMillis(10));
+        seconds(2, new int[] {1}, new int[0]);
+        Outbox.Call.Snapshot forOne = feed.lastSnapshot(PRE);
+        assertThat(forOne.after()).isEqualTo(Instant.ofEpochMilli(x));
+        feed.complete(forOne, 1, 2);
+        long generated = taken.wall() - LATE_BY.toMillis();
+        feed.machine.processed(2, PRE, generated, generated, taken, 0);
+        assertThat(feed.machine.lateRepeat(2, PRE)).isEqualTo(x);
+    }
 }

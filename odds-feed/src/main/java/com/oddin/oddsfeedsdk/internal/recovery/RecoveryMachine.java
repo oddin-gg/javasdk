@@ -1096,8 +1096,8 @@ final class RecoveryMachine {
      *
      * <p>{@code own} says the recovery was asked for with a start to repeat in the lane's own gap ({@link
      * Active#repeatedFor}). Without it, what the recovery sent may have gone into the backlog of a late lane, where the
-     * queue's limit drops the oldest: the lane, or the gap it brought its start into once on time again, keeps the
-     * start, unless that has left the window.
+     * queue's limit drops the oldest: the lane, the gap it brought its start into once on time again, and a jump for a
+     * delivery not handled yet keep the start, unless that has left the window.
      */
     private static void settleRepeats(Lane lane, Active active, long producerRepeat, boolean own) {
         if (active.after == 0) {
@@ -1111,7 +1111,7 @@ final class RecoveryMachine {
             lane.repeat = Long.MAX_VALUE;
         }
         lane.jumps.replaceAll(
-                jump -> repeated(active, jump.repeat()) ? new Jump(jump.at(), jump.from(), Long.MAX_VALUE) : jump);
+                jump -> settled(active, jump.repeat(), own) ? new Jump(jump.at(), jump.from(), Long.MAX_VALUE) : jump);
     }
 
     /** Whether {@code active} settles a start to repeat of a lane: see {@link #settleRepeats}. */
@@ -5576,8 +5576,9 @@ final class RecoveryMachine {
         long lateFrom;
         /**
          * Where a gap began whose recovery completed while the lane was late, or, for the producer's own gap, is in
-         * flight, for the next recovery to ask from once more; {@link Long#MAX_VALUE} for none. Kept only while {@link
-         * #lateSet}, and never merged into {@link #lateFrom} or a gap's start, from which it would be repeated again.
+         * flight, for the next recovery to ask from once more; where that recovery asked from when the gap began before
+         * the window; {@link Long#MAX_VALUE} for none. Kept only while {@link #lateSet}, and never merged into {@link
+         * #lateFrom} or a gap's start, from which it would be repeated again.
          */
         long repeat = Long.MAX_VALUE;
         /**
