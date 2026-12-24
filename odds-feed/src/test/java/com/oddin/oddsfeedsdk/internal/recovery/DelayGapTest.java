@@ -2578,7 +2578,7 @@ class DelayGapTest {
         feed.live(1, PRE, LATE_BY);
         feed.complete(feed.lastSnapshot(LIVE), 1);
         feed.complete(last(), 1);
-        assertThat(lateFrom(1)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         int before = feed.calls.size();
         for (int second = 1; second <= 300 && feed.calls.size() == before; second++) {
@@ -2598,7 +2598,9 @@ class DelayGapTest {
         Outbox.Call.Snapshot preflight = last();
         feed.refuse(preflight);
         assertThat(feed.resets).isEmpty();
-        assertThat(lateFrom(1)).as("the start to repeat is the lane's again").isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE))
+                .as("the start to repeat is the lane's again")
+                .isEqualTo(lostAt);
     }
 
     /** A reset not made while the lane is late again: the start goes back into the late start, nothing is asked. */

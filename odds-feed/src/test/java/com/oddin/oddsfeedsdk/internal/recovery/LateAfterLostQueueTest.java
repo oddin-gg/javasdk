@@ -113,12 +113,12 @@ class LateAfterLostQueueTest {
         lostQueue();
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(earliestLateStart(1))
                 .as("late from the checkpoint it had then, past the lost queue's start")
                 .isGreaterThan(lostAt);
 
         feed.complete(lostRecovery(), 1);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the completion carries where the lost queue began into the late start")
                 .isEqualTo(lostAt);
 
@@ -135,7 +135,7 @@ class LateAfterLostQueueTest {
 
         feed.complete(lostRecovery(), 1);
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the completion's jump kept where the lost queue began")
                 .isEqualTo(lostAt);
 
@@ -159,11 +159,11 @@ class LateAfterLostQueueTest {
         feed.alive(PRE);
         Stamp again = feed.feedClock.stamp();
         lateDelivery(again);
-        assertThat(requireNonNull(feed.machine.lateFrom(1, PRE)))
+        assertThat(earliestLateStart(1))
                 .as("late from the checkpoint it had then, past the lost queue's start")
                 .isGreaterThan(lostAt);
         feed.complete(second, 1);
-        assertThat(requireNonNull(feed.machine.lateFrom(1, PRE)))
+        assertThat(earliestLateStart(1))
                 .as("the gap that only lateness opened carries nothing")
                 .isGreaterThan(lostAt);
 
@@ -199,7 +199,7 @@ class LateAfterLostQueueTest {
         if (handledAfter) {
             lateDelivery(taken);
         }
-        long late = requireNonNull(feed.machine.lateFrom(1, PRE));
+        long late = earliestLateStart(1);
         assertThat(late)
                 .as("late from the checkpoint it had then, not a full snapshot's start")
                 .isGreaterThan(0);
@@ -248,12 +248,12 @@ class LateAfterLostQueueTest {
         feed.alive(PRE);
         Stamp again = feed.feedClock.stamp();
         lateDelivery(again);
-        long late = requireNonNull(feed.machine.lateFrom(1, PRE));
+        long late = earliestLateStart(1);
         assertThat(late).isGreaterThan(lostAt);
 
         feed.complete(delay, 1);
         assertThat(feed.machine.gapFrom(1, PRE)).as("the gap is closed").isEqualTo(-1);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(earliestLateStart(1))
                 .as("the completion of a gap only lateness opened carries nothing")
                 .isEqualTo(late);
     }
@@ -284,7 +284,7 @@ class LateAfterLostQueueTest {
         feed.runWithAlives(Duration.ofSeconds(30));
         feed.live(1, PRE, LATE_BY);
         feed.advance(Duration.ofMillis(10));
-        long late = requireNonNull(feed.machine.lateFrom(1, PRE));
+        long late = earliestLateStart(1);
 
         // on time again: the late gap opens and its recovery goes out
         feed.advance(Duration.ofSeconds(1));
@@ -315,7 +315,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(recovery, 1);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the loss joined the late gap: its start is carried")
                 .isEqualTo(late);
 
@@ -325,9 +325,7 @@ class LateAfterLostQueueTest {
         feed.alive(PRE);
         lateDelivery(feed.feedClock.stamp());
         feed.complete(second, 1);
-        assertThat(requireNonNull(feed.machine.lateFrom(1, PRE)))
-                .as("carried once only")
-                .isGreaterThan(late);
+        assertThat(earliestLateStart(1)).as("carried once only").isGreaterThan(late);
     }
 
     /** On time throughout: what the recovery sent was taken, so a further loss starts at the lane's own checkpoint. */
@@ -393,7 +391,7 @@ class LateAfterLostQueueTest {
 
         feed.machine.sampleAtClose(1, PRE, taken.wall() - LATE_BY.toMillis(), taken, RecoveryMachine.NEWEST_QUEUE, 0);
 
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("late from the lost queue's start, not only from the checkpoint before the completion")
                 .isEqualTo(lostAt);
         assertThat(feed.timestampForRecovery(PRE))
@@ -424,7 +422,7 @@ class LateAfterLostQueueTest {
 
         feed.machine.sessionAlive(1, PRE, taken.wall() - LATE_BY.toMillis(), taken, true);
 
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("late from the lost queue's start, not only from the checkpoint before the completion")
                 .isEqualTo(lostAt);
     }
@@ -438,7 +436,7 @@ class LateAfterLostQueueTest {
 
         feed.machine.tick();
 
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("late from the lost queue's start, not only from the checkpoint before the completion")
                 .isEqualTo(lostAt);
     }
@@ -463,7 +461,7 @@ class LateAfterLostQueueTest {
         }
         feed.alive(PRE);
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the joined jump keeps the smaller lost start")
                 .isEqualTo(lostAt);
     }
@@ -522,10 +520,10 @@ class LateAfterLostQueueTest {
         feed.alive(LIVE);
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
+        assertThat(earliestLateStart(1)).isEqualTo(own);
 
         feed.machine.snapshotComplete(2, PRE, recovery.requestId());
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(earliestLateStart(1))
                 .as("a gap this completion does not cover carries nothing")
                 .isEqualTo(own);
     }
@@ -537,7 +535,7 @@ class LateAfterLostQueueTest {
         feed.runWithAlives(Duration.ofSeconds(30));
         feed.live(1, PRE, LATE_BY);
         feed.advance(Duration.ofMillis(10));
-        long late = requireNonNull(feed.machine.lateFrom(1, PRE));
+        long late = earliestLateStart(1);
 
         // a later late delivery moves the checkpoint past the late start
         feed.advance(Duration.ofSeconds(30));
@@ -569,7 +567,7 @@ class LateAfterLostQueueTest {
         }
         feed.alive(PRE);
         lateDelivery(between);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the smaller start of the two")
                 .isEqualTo(late);
     }
@@ -596,7 +594,7 @@ class LateAfterLostQueueTest {
         }
         feed.alive(PRE);
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(earliestLateStart(1))
                 .as("the joined jump keeps the earlier start")
                 .isEqualTo(first);
     }
@@ -630,7 +628,7 @@ class LateAfterLostQueueTest {
         if (handledAfter) {
             lateDelivery(taken);
         }
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
         assertThat(nextRequest(recovery).after()).isEqualTo(at(lostAt));
     }
 
@@ -696,7 +694,7 @@ class LateAfterLostQueueTest {
         if (handledAfter) {
             lateDelivery(taken);
         }
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
+        assertThat(earliestLateStart(1)).isEqualTo(own);
     }
 
     @Test
@@ -722,10 +720,10 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         long generated = taken.wall() - LATE_BY.toMillis();
         feed.machine.processed(2, PRE, generated, generated, taken, 0);
-        assertThat(requireNonNull(feed.machine.lateFrom(2, PRE))).isGreaterThan(lost);
+        assertThat(earliestLateStart(2)).isGreaterThan(lost);
 
         feed.complete(recovery, 1);
-        assertThat(requireNonNull(feed.machine.lateFrom(2, PRE))).isLessThanOrEqualTo(lost);
+        assertThat(requireNonNull(feed.machine.lateRepeat(2, PRE))).isLessThanOrEqualTo(lost);
     }
 
     @ParameterizedTest
@@ -833,7 +831,7 @@ class LateAfterLostQueueTest {
     void aRefusedRecoveryOfASessionLateAndOnTimeAgainIsAskedForFromTheSameStart() {
         lostQueue(false);
         lateAndOnTimeAgain();
-        long point = requireNonNull(feed.machine.lateFrom(1, PRE));
+        long point = earliestLateStart(1);
         assertThat(point).isGreaterThan(lostAt);
         feed.refuse(lostRecovery());
         assertThat(nextRequestWithin(lostRecovery(), Duration.ofMinutes(2)).after())
@@ -845,7 +843,7 @@ class LateAfterLostQueueTest {
     void aTimedOutRecoveryOfASessionLateAndOnTimeAgainIsAskedForFromTheSameStart() {
         lostQueue();
         lateAndOnTimeAgain();
-        assertThat(requireNonNull(feed.machine.lateFrom(1, PRE))).isGreaterThan(lostAt);
+        assertThat(earliestLateStart(1)).isGreaterThan(lostAt);
         assertThat(nextRequestWithin(lostRecovery(), Duration.ofMinutes(10)).after())
                 .isEqualTo(at(lostAt));
     }
@@ -907,7 +905,7 @@ class LateAfterLostQueueTest {
         if (handledAfter) {
             lateDelivery(taken);
         }
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
         assertThat(nextRequest(recovery).after()).isEqualTo(at(lostAt));
     }
 
@@ -957,12 +955,12 @@ class LateAfterLostQueueTest {
         Outbox.Call.Snapshot recovery = sessionGapThenProducersGap();
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(earliestLateStart(1))
                 .as("late from the checkpoint it had then, past both gaps")
                 .isGreaterThan(lostAt);
 
         feed.complete(recovery, 1);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the completion carries the session's earlier gap into the late start")
                 .isEqualTo(lostAt);
         assertThat(feed.timestampForRecovery(PRE))
@@ -981,7 +979,7 @@ class LateAfterLostQueueTest {
 
         feed.complete(recovery, 1);
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the completion's jump kept the session's earlier gap")
                 .isEqualTo(lostAt);
         assertThat(feed.timestampForRecovery(PRE))
@@ -1043,9 +1041,9 @@ class LateAfterLostQueueTest {
         feed.advance(Duration.ofSeconds(5));
         feed.live(1, PRE, Duration.ZERO);
         lateDelivery(feed.feedClock.stamp());
-        assertThat(requireNonNull(feed.machine.lateFrom(1, PRE))).isGreaterThan(lastAlive);
+        assertThat(earliestLateStart(1)).isGreaterThan(lastAlive);
         feed.unsubscribed(PRE);
-        assertThat(feed.machine.lateFrom(1, PRE)).as("taken at the request").isEqualTo(lastAlive);
+        assertThat(feed.machine.lateRepeat(1, PRE)).as("taken at the request").isEqualTo(lastAlive);
         Outbox.Call.Snapshot recovery = feed.lastSnapshot(PRE);
         assertThat(recovery.after()).isEqualTo(at(lastAlive));
         feed.accept(recovery);
@@ -1090,7 +1088,7 @@ class LateAfterLostQueueTest {
         feed.machine.channelLost(1);
         feed.machine.channelReopened(1);
         feed.alive(PRE);
-        assertThat(feed.machine.gapFrom(1, PRE)).isEqualTo(lastAlive);
+        assertThat(feed.machine.gapRepeat(1, PRE)).isEqualTo(lastAlive);
         feed.machine.snapshotComplete(2, PRE, recovery.requestId());
         feed.advance(Duration.ofMillis(10));
         Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
@@ -1109,7 +1107,7 @@ class LateAfterLostQueueTest {
 
         feed.machine.sampleAtClose(1, PRE, taken.wall() - LATE_BY.toMillis(), taken, RecoveryMachine.NEWEST_QUEUE, 0);
 
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
+        assertThat(earliestLateStart(1)).isEqualTo(own);
     }
 
     // ---- a slow session: each completed recovery repeats its gap's start once, then the starts move on
@@ -1337,7 +1335,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(recovery, 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         // the safety net asks for recoveries before it resets: the pending gap carries the repeat
         int before = feed.snapshots(PRE).size();
@@ -1355,14 +1353,14 @@ class LateAfterLostQueueTest {
         assertThat(asked.after())
                 .as("the net's pending gap repeats the lost queue's start")
                 .isEqualTo(at(lostAt));
-        assertThat(feed.machine.gapFrom(1, PRE))
+        assertThat(feed.machine.gapRepeat(1, PRE))
                 .as("the gap starts at the repeat")
                 .isEqualTo(lostAt);
 
         // the recovery the net asked for completes before the reset: the reset is cancelled
         feed.machine.snapshotComplete(1, PRE, asked.requestId());
         assertThat(feed.resets).as("the reset was cancelled").isEmpty();
-        long own = requireNonNull(feed.machine.lateFrom(1, PRE));
+        long own = earliestLateStart(1);
         assertThat(own).as("the start was asked for once more").isGreaterThan(lostAt);
 
         // on time again: the lane asks from its own late start
@@ -1377,7 +1375,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(lostRecovery(), 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         // a recovery of the producer's own gap is in flight, so the lane's gap waits
         feed.unsubscribed(PRE);
@@ -1399,7 +1397,7 @@ class LateAfterLostQueueTest {
         assertThat(feed.machine.delayGapOnly(1, PRE))
                 .as("the gap was taken back")
                 .isFalse();
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("its repeat went back into the late start")
                 .isEqualTo(lostAt);
 
@@ -1416,7 +1414,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(lostRecovery(), 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         // the queue is lost while the lane is late: the gap carries the repeat, and the lane forgets it
         feed.machine.channelLost(1);
@@ -1460,7 +1458,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         long generated = taken.wall() - LATE_BY.toMillis();
         feed.machine.processed(1, PRE, generated, generated, taken, 0);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(Harness.START.toEpochMilli());
+        assertThat(earliestLateStart(1)).isEqualTo(Harness.START.toEpochMilli());
 
         // the producer's own gap from its last subscribed alive at 10 s completes while the lane is late
         feed.unsubscribed(PRE);
@@ -1493,7 +1491,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(lostRecovery(), 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         // the producer is disabled and enabled again: the enable's gap takes the repeat
         feed.producers.setProducerState(PRE, false);
@@ -1540,7 +1538,7 @@ class LateAfterLostQueueTest {
 
         feed.machine.sampleAtClose(1, PRE, taken.wall() - LATE_BY.toMillis(), taken, RecoveryMachine.NEWEST_QUEUE, 0);
 
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("the close sample keeps the repeat the completion left")
                 .isEqualTo(lostAt);
         assertThat(feed.timestampForRecovery(PRE))
@@ -1597,7 +1595,7 @@ class LateAfterLostQueueTest {
 
         // a late delivery taken before the earlier completion is handled: the lane gets its repeat
         lateDelivery(taken);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         // the reset is made: its gap takes the repeat the lane got after the pending gap opened
         feed.accept(netPre);
@@ -1626,7 +1624,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         long generated = taken.wall() - LATE_BY.toMillis();
         feed.machine.processed(1, PRE, generated, generated, taken, 0);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(Harness.START.toEpochMilli());
+        assertThat(earliestLateStart(1)).isEqualTo(Harness.START.toEpochMilli());
 
         // the producer's own gap from its last subscribed alive at 10 s completes while the lane is late
         feed.unsubscribed(PRE);
@@ -1681,7 +1679,7 @@ class LateAfterLostQueueTest {
         long generated = taken.wall() - LATE_BY.toMillis();
         feed.machine.processed(1, PRE, generated, generated, taken, 0);
         long ownStart = Harness.START.toEpochMilli() + 20_000;
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(middle);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(middle);
         feed.complete(own, 1);
 
         // 50 s on: the window's start is at 10 s, one millisecond past the repeat; the lane's own start at 20 s is
@@ -1736,7 +1734,7 @@ class LateAfterLostQueueTest {
         feed.machine.processed(1, LIVE, generated, generated, taken, 0);
         feed.complete(liveRecovery, 1);
         feed.complete(preRecovery, 1);
-        assertThat(feed.machine.lateFrom(1, LIVE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, LIVE)).isEqualTo(lostAt);
 
         // live is disabled with the repeat still outstanding, and prematch's staleness resets the session
         feed.producers.setProducerState(LIVE, false);
@@ -1795,7 +1793,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(recovery, 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         // the safety net opens a pending gap and asks for a recovery, which is not accepted yet
         int before = feed.snapshots(PRE).size();
@@ -1818,7 +1816,7 @@ class LateAfterLostQueueTest {
             feed.alive(PRE);
             feed.live(1, PRE, Duration.ZERO);
         }
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
         assertThat(feed.machine.delayGap(1, PRE)).isFalse();
 
         // the recovery the net asked for completes before the reset: the reset is cancelled
@@ -1841,7 +1839,7 @@ class LateAfterLostQueueTest {
         feed.advance(Duration.ofMillis(10));
         feed.complete(lostRecovery(), 1);
         lateDelivery(late);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
         feed.machine.processed(1, PRE, onTime.wall(), onTime.wall(), onTime, 0);
         feed.machine.tick();
         Outbox.Call.Snapshot repeat = feed.lastSnapshot(PRE);
@@ -1851,7 +1849,7 @@ class LateAfterLostQueueTest {
         feed.complete(repeat, 1);
 
         lateDelivery(lateAgain);
-        assertThat(requireNonNull(feed.machine.lateFrom(1, PRE)))
+        assertThat(earliestLateStart(1))
                 .as("the start was repeated for every delivery taken before")
                 .isGreaterThan(lostAt);
     }
@@ -1883,7 +1881,7 @@ class LateAfterLostQueueTest {
         feed.complete(recovery, 1);
         if (!handledAfter) {
             lateDelivery(taken);
-            assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+            assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
         }
 
         feed.advance(Duration.ofSeconds(80));
@@ -1895,14 +1893,16 @@ class LateAfterLostQueueTest {
             feed.accept(edge);
             feed.live(1, PRE, Duration.ZERO);
             feed.machine.tick();
-            assertThat(feed.machine.gapFrom(1, PRE)).as("in the session's gap").isEqualTo(lostAt);
+            assertThat(feed.machine.gapRepeat(1, PRE))
+                    .as("in the session's gap")
+                    .isEqualTo(lostAt);
         }
         feed.complete(edge, 1);
 
         if (handledAfter) {
             lateDelivery(taken);
         }
-        long start = handledAfter ? requireNonNull(feed.machine.lateFrom(1, PRE)) : feed.machine.gapFrom(1, PRE);
+        long start = handledAfter ? earliestLateStart(1) : feed.machine.gapFrom(1, PRE);
         assertThat(start).as("the start before the window is settled").isGreaterThan(lostAt);
         if (!handledAfter) {
             Outbox.Call.Snapshot repeat = feed.lastSnapshot(PRE);
@@ -1938,7 +1938,7 @@ class LateAfterLostQueueTest {
         lateDelivery(taken);
         feed.machine.processed(2, PRE, generated, generated, taken, 0);
         feed.complete(own, 1);
-        assertThat(feed.machine.lateFrom(2, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(2, PRE)).isEqualTo(lostAt);
 
         // session 1 loses its queue and asks from there once more; session 2 is late all along
         feed.machine.channelLost(1);
@@ -1949,9 +1949,16 @@ class LateAfterLostQueueTest {
         assertThat(repeat.requestId()).isNotEqualTo(own.requestId());
         assertThat(repeat.after()).isEqualTo(at(lostAt));
         feed.complete(repeat, 1);
-        assertThat(feed.machine.lateFrom(2, PRE))
+        assertThat(feed.machine.lateRepeat(2, PRE))
                 .as("session 2 did not see the repeat complete")
                 .isEqualTo(lostAt);
+    }
+
+    /** The earlier of where the session is late from and its start to repeat: neither is earlier than this. */
+    private long earliestLateStart(int session) {
+        long from = requireNonNull(feed.machine.lateFrom(session, PRE));
+        Long repeat = feed.machine.lateRepeat(session, PRE);
+        return repeat == null ? from : Math.min(from, repeat);
     }
 
     /** Two sessions late as the recovery of the producer's own gap completes: both have its start to repeat. */
@@ -1975,8 +1982,8 @@ class LateAfterLostQueueTest {
         feed.live(1, PRE, LATE_BY);
         feed.live(2, PRE, LATE_BY);
         feed.complete(recovery, 1, 2);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
-        assertThat(feed.machine.lateFrom(2, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(2, PRE)).isEqualTo(lostAt);
         feed.advance(Duration.ofMillis(10));
         feed.live(1, PRE, LATE_BY);
         return recovery;
@@ -1984,7 +1991,7 @@ class LateAfterLostQueueTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void aSessionOnTimeWhileItsStartIsRepeatedForAnotherDoesNotAskForItAgain(boolean itsQueueLostToo) {
+    void aSessionOnTimeWhileItsStartIsRepeatedForAnotherKeepsIt(boolean itsQueueLostToo) {
         Outbox.Call.Snapshot recovery = twoSessionsWithAStartToRepeat();
         feed.machine.channelLost(1);
         feed.machine.channelReopened(1);
@@ -2001,7 +2008,7 @@ class LateAfterLostQueueTest {
         assertThat(feed.machine.delayGapOnly(2, PRE))
                 .as("on time again, with a gap of its own")
                 .isTrue();
-        assertThat(feed.machine.gapFrom(2, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.gapRepeat(2, PRE)).isEqualTo(lostAt);
         // session 2 has the snapshot_complete before it loses its queue, so the recovery goes on for session 1
         feed.machine.snapshotComplete(2, PRE, repeat.requestId());
         if (itsQueueLostToo) {
@@ -2012,11 +2019,9 @@ class LateAfterLostQueueTest {
         long completed = feed.counters.completed();
         feed.machine.snapshotComplete(1, PRE, repeat.requestId());
         assertThat(feed.counters.completed()).isEqualTo(completed + 1);
-        if (itsQueueLostToo) {
-            assertThat(feed.machine.gapFrom(2, PRE)).as("lost with its queue").isEqualTo(lostAt);
-        } else {
-            assertThat(feed.machine.gapFrom(2, PRE)).as("repeated").isGreaterThan(lostAt);
-        }
+        assertThat(feed.machine.gapRepeat(2, PRE))
+                .as("it was late while the repeat arrived, which was not asked for its own gap")
+                .isEqualTo(lostAt);
     }
 
     @Test
@@ -2034,7 +2039,42 @@ class LateAfterLostQueueTest {
         assertThat(feed.machine.delayGapOnly(2, PRE)).isTrue();
 
         feed.complete(own, 1, 2);
-        assertThat(feed.machine.gapFrom(2, PRE)).as("not repeated yet").isEqualTo(lostAt);
+        assertThat(feed.machine.gapRepeat(2, PRE)).as("not repeated yet").isEqualTo(lostAt);
+    }
+
+    @Test
+    void aRecoveryForAnotherSessionLeavesTheStartToRepeatOfASessionStillLate() {
+        twoSessionsWithAStartToRepeat();
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot repeat = feed.lastSnapshot(PRE);
+        assertThat(repeat.after()).isEqualTo(at(lostAt));
+        feed.accept(repeat);
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, Duration.ZERO);
+        feed.live(2, PRE, LATE_BY);
+        feed.complete(repeat, 1, 2);
+        assertThat(feed.machine.lateRepeat(2, PRE)).isEqualTo(lostAt);
+
+        // on time again, session 2 has the start repeated for itself, and only once, late again or not
+        Outbox.Call.Snapshot own = feed.lastSnapshot(PRE);
+        for (int second = 0; second < 90 && own.requestId() == repeat.requestId(); second++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.alive(PRE);
+            feed.live(1, PRE, Duration.ZERO);
+            feed.live(2, PRE, Duration.ZERO);
+            own = feed.lastSnapshot(PRE);
+        }
+        assertThat(own.requestId()).isNotEqualTo(repeat.requestId());
+        assertThat(own.after()).isEqualTo(at(lostAt));
+        feed.accept(own);
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(2, PRE, LATE_BY);
+        feed.complete(own, 1, 2);
+        assertThat(feed.machine.lateFrom(2, PRE)).isNotNull();
+        assertThat(feed.machine.lateRepeat(2, PRE)).isNull();
     }
 
     @Test
@@ -2060,7 +2100,7 @@ class LateAfterLostQueueTest {
         }
         assertThat(full.after()).as("a full snapshot stands in").isNull();
         feed.complete(full, 1, 2);
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(earliestLateStart(1))
                 .as("it gives the state, not the messages since the start")
                 .isEqualTo(lostAt);
     }
@@ -2155,7 +2195,7 @@ class LateAfterLostQueueTest {
         feed.live(2, PRE, Duration.ZERO);
         feed.live(2, PRE, LATE_BY);
         feed.complete(edge, 1);
-        assertThat(feed.machine.lateFrom(2, PRE))
+        assertThat(feed.machine.lateRepeat(2, PRE))
                 .as("where the recovery asked from, not where the gap began")
                 .isEqualTo(requireNonNull(edge.after()).toEpochMilli());
     }
@@ -2174,7 +2214,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         long generated = taken.wall() - LATE_BY.toMillis();
         feed.machine.processed(1, PRE, generated, generated, taken, 0);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(own);
+        assertThat(earliestLateStart(1)).isEqualTo(own);
 
         // the producer's own gap from its last subscribed alive at 30 s is in flight
         feed.unsubscribed(PRE);
@@ -2184,9 +2224,9 @@ class LateAfterLostQueueTest {
         feed.accept(producerGap);
         // a late delivery while it is in flight: its start is a repeat, not the lane's own late start
         feed.machine.processed(1, PRE, generated, generated, taken, 0);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(middle);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(middle);
         feed.complete(producerGap, 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(middle);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(middle);
 
         // the safety net opens a pending gap and resets the session
         int before = feed.snapshots(PRE).size();
@@ -2237,7 +2277,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(lostRecovery(), 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
 
         feed.unsubscribed(PRE);
         Outbox.Call.Snapshot ownGap = feed.lastSnapshot(PRE);
@@ -2256,7 +2296,7 @@ class LateAfterLostQueueTest {
             }
         }
         assertThat(feed.machine.delayGapOnly(1, PRE)).isFalse();
-        assertThat(feed.machine.lateFrom(1, PRE))
+        assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("its repeat went back into the late start")
                 .isEqualTo(lostAt);
 
@@ -2310,7 +2350,7 @@ class LateAfterLostQueueTest {
         Stamp taken = feed.feedClock.stamp();
         lateDelivery(taken);
         feed.complete(lostRecovery(), 1);
-        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(lostAt);
         assertThat(feed.timestampForRecovery(PRE))
                 .as("the resume point goes back to the lost queue's start while the repeat is outstanding")
                 .isEqualTo(at(lostAt));
@@ -2365,7 +2405,7 @@ class LateAfterLostQueueTest {
         long generated = taken.wall() - LATE_BY.toMillis();
         feed.machine.processed(2, PRE, generated, generated, taken, 0);
         feed.complete(recovery, 1);
-        assertThat(feed.machine.lateFrom(2, PRE)).isEqualTo(lostAt);
+        assertThat(feed.machine.lateRepeat(2, PRE)).isEqualTo(lostAt);
         return recovery;
     }
 
@@ -2407,7 +2447,7 @@ class LateAfterLostQueueTest {
         feed.machine.recoveryDiscarded(2, PRE, between.requestId());
         assertThat(feed.machine.gapDropped(2, PRE)).isTrue();
         feed.complete(next, 1);
-        assertThat(feed.machine.gapFrom(2, PRE))
+        assertThat(feed.machine.gapRepeat(2, PRE))
                 .as("the gap is closed by the recovery that covered it")
                 .isEqualTo(-1);
     }
