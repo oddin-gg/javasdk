@@ -1074,13 +1074,16 @@ final class RecoveryMachine {
     }
 
     /**
-     * Where a gap that the completion of {@code active} closes began, for a late lane to ask from once more; {@link
+     * Where a gap that the completion of {@code active} closes began, for a late lane to ask from once more, or where
+     * the recovery asked from when the gap began before the producer's window: that is all it could ask for; {@link
      * Long#MAX_VALUE} when there is nothing to repeat. The gap that lateness alone opens repeats nothing, so there is
      * one repeat per gap, however late the lane stays. Nor does anything come of a full snapshot, which would make a
      * slow lane late again each time.
      */
     private static long lostStart(@Nullable Gap gap, Active active) {
-        return gap != null && gap.seq <= active.covers && !gap.onlyLate && active.after > 0 ? gap.from : Long.MAX_VALUE;
+        return gap != null && gap.seq <= active.covers && !gap.onlyLate && active.after > 0
+                ? Math.max(gap.from, active.after)
+                : Long.MAX_VALUE;
     }
 
     /**
@@ -1117,8 +1120,7 @@ final class RecoveryMachine {
     /**
      * A completion at {@code at}, on the monotonic clock, moves the lane's checkpoint on from where it is now: a
      * delivery taken before it and handled after it started from there. {@code lost} is where the gap it closed began
-     * ({@link #lostStart}), or where the recovery asked from when that gap began before the producer's window,
-     * or {@link Long#MAX_VALUE} for none: a lane found late by such a delivery asks from there
+     * ({@link #lostStart}), or {@link Long#MAX_VALUE} for none: a lane found late by such a delivery asks from there
      * once more. Beyond {@link #MAX_JUMPS} the two oldest are joined, the earlier checkpoint and the earlier repeat
      * with the later time: a delivery taken between them starts further back, which repeats what it had finished, and
      * never skips what it had not.
@@ -3362,12 +3364,8 @@ final class RecoveryMachine {
                 // a gap opened since has that start already, had the lane been late: see lateFound
                 lost = Math.min(lost, lostByAll);
             }
-            if (lost < active.after) {
-                // the gap began before the producer's window: all the recovery could ask from is repeated
-                lost = active.after;
-            }
             if (lane != null && active.seen.contains(session.info.id())) {
-                settleRepeats(lane, active, Math.max(lostByAll, active.after));
+                settleRepeats(lane, active, lostByAll);
             }
             if (lane != null && lane.lateSet) {
                 lane.repeat = Math.min(lane.repeat, lost);

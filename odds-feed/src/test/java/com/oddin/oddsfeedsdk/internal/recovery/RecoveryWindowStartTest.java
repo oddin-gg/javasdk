@@ -1520,15 +1520,53 @@ class RecoveryWindowStartTest {
     }
 
     /**
-     * The producer's own gap is older than the window and the recovery for it is clamped; the API takes the request.
-     * The client then disables and enables prematch, which opens the session's gap from its disabled start, as old, and
-     * after the request: the recovery does not cover it. Disabled and enabled once more, the gap is numbered anew, and
-     * must not take where the recovery asked: the recovery completes, and the one that asks for that gap, whose start
-     * has left the window, asks from the edge as it is then, not from where the completed one asked.
+     * As the next test, with a session that has taken no message of the producer yet, so it is not late: it started
+     * from a timestamp, and its gap from the disabled start is older than the window too. The clamped recovery does not
+     * cover that gap, which must not take where it asked when the second enable numbers it anew: the next recovery asks
+     * from the edge as it is then.
      */
     @Test
     @Timeout(60)
     void aGapTheClampedRecoveryInFlightDoesNotCoverTakesNothingOfWhereItAskedWhenAnEnableNumbersItAnew() {
+        feed.producers.setProducerRecoveryFromTimestamp(PRE, Harness.START.toEpochMilli() - 30_000);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.advance(Duration.ofMinutes(70));
+        feed.alive(PRE);
+        var clamped = feed.lastSnapshot(PRE);
+        assertThat(clamped.after())
+                .as("the window's start and the edge's minute")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        feed.accept(clamped);
+        for (int i = 0; i < 2; i++) {
+            feed.advance(Duration.ofSeconds(1));
+            feed.producers.setProducerState(PRE, false);
+            feed.advance(Duration.ofSeconds(1));
+            feed.producers.setProducerState(PRE, true);
+        }
+        assertThat(feed.machine.inFlightRecovery(PRE)).as("still in flight").isEqualTo(clamped.requestId());
+        assertThat(feed.machine.lateFrom(1, PRE)).as("on time").isNull();
+
+        feed.machine.snapshotComplete(1, PRE, clamped.requestId());
+
+        var again = feed.lastSnapshot(PRE);
+        assertThat(again.requestId()).as("asked for the session's gap").isNotEqualTo(clamped.requestId());
+        assertThat(again.after())
+                .as("the edge as it is now")
+                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+    }
+
+    /**
+     * The producer's own gap is older than the window and the recovery for it is clamped; the API takes the request.
+     * The client then disables and enables prematch, which opens the session's gap from its disabled start, as old, and
+     * after the request: the recovery does not cover it. Disabled and enabled once more, the gap is numbered anew. The
+     * session, silent for so long, was late meanwhile, and what the clamped recovery sent may have been dropped from its
+     * queue: the recovery completes, and the next one starts where it did, once.
+     */
+    @Test
+    @Timeout(60)
+    void aGapAnEnableNumbersAnewDuringAClampedRecoveryRepeatsWhereThatOneAskedOnceForALateSession() {
         feed.open(1, MessageInterest.ALL);
         feed.start();
         feed.bothUp(1);
@@ -1553,9 +1591,9 @@ class RecoveryWindowStartTest {
 
         var again = feed.lastSnapshot(PRE);
         assertThat(again.requestId()).as("asked for the session's gap").isNotEqualTo(clamped.requestId());
-        assertThat(again.after())
-                .as("the edge as it is now, the gap having left the window")
-                .isEqualTo(Instant.ofEpochMilli(feed.now() - Duration.ofHours(1).toMillis() + EDGE.toMillis()));
+        assertThat(again.after()).as("where the clamped one asked").isEqualTo(clamped.after());
+        feed.complete(again, 1);
+        assertThat(feed.timestampForRecovery(PRE)).as("settled").isAfter(clamped.after());
     }
 
     /**
