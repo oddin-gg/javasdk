@@ -2548,6 +2548,59 @@ class DelayGapTest {
                         && !call.after().isAfter(at(from)));
     }
 
+    /**
+     * As above, with a start to ask from once more beside the late start: the queue was lost, and the recovery from
+     * there completed while the session was late. The net's gap takes it in and gives it back.
+     */
+    @Test
+    void aResetNotMadeGivesBackTheStartToRepeatItTookIn() {
+        var eager = new Harness(eagerNet());
+        eager.open(1, MessageInterest.ALL);
+        eager.start();
+        eager.bothUp(1);
+        lateLane(eager);
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, Duration.ofSeconds(1));
+        feed.advance(Duration.ofMillis(10));
+        feed.complete(last(), 1);
+        // inside the interval the late start waits: the queue is lost, and the session late as its recovery completes
+        feed.advance(Duration.ofSeconds(1));
+        feed.live(1, PRE, Duration.ZERO);
+        long lostAt = feed.machine.checkpoint(1, PRE);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.alive(PRE);
+        feed.alive(LIVE);
+        feed.advance(Duration.ofMillis(10));
+        assertThat(last().after()).isEqualTo(at(lostAt));
+        feed.runWithAlives(Duration.ofSeconds(2));
+        feed.live(1, PRE, Duration.ZERO);
+        feed.live(1, PRE, LATE_BY);
+        feed.complete(feed.lastSnapshot(LIVE), 1);
+        feed.complete(last(), 1);
+        assertThat(lateFrom(1)).isEqualTo(lostAt);
+
+        int before = feed.calls.size();
+        for (int second = 1; second <= 300 && feed.calls.size() == before; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            alivesOnTheTenth();
+            feed.live(1, LIVE, Duration.ofMinutes(3));
+            feed.live(1, PRE, Duration.ofSeconds(1));
+            feed.machine.tick();
+        }
+        assertThat(feed.calls).as("the net asked").hasSize(before + 2);
+        assertThat(keepsLateStart(1))
+                .as("the late start went into the net's gap")
+                .isFalse();
+        assertThat(feed.machine.delayGap(1, PRE)).isTrue();
+        assertThat(last().after()).isEqualTo(at(lostAt));
+
+        Outbox.Call.Snapshot preflight = last();
+        feed.refuse(preflight);
+        assertThat(feed.resets).isEmpty();
+        assertThat(lateFrom(1)).as("the start to repeat is the lane's again").isEqualTo(lostAt);
+    }
+
     /** A reset not made while the lane is late again: the start goes back into the late start, nothing is asked. */
     @Test
     void aResetNotMadeWhileTheLaneIsLateAgainAsksNothing() {

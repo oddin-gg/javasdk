@@ -1184,6 +1184,9 @@ and REST workers post facts to it; it decides and posts work out.
     it is then up with `RETURNED_FROM_INACTIVITY`, cause `RECOVERY_COMPLETED`. A lane that is late
     again before a recovery covers the gap takes the gap back into its late start, and its repeat with
     it, since a request would go into the new backlog.
+    While the recovery of the lane's own gap is in flight, the lane keeps its late start and opens
+    nothing: the two joined, the gap would outlive the completion, and a session late and on time again
+    within every recovery would ask from the same start, or for the full snapshot, each time.
   - One such recovery goes out per producer per three maximum inactivities, from when the last went
     out, whatever became of it, so a refused one waits for the interval, and a consumer that keeps
     flapping costs one recovery in that time, not one for each spell. No failure is counted for it.
