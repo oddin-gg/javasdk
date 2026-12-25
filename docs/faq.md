@@ -6,7 +6,7 @@
 
 ### Which Java version does 1.0 need?
 
-Java 25. The 0.0.x line, Java 8, is supported with critical fixes until 31 March 2027. The
+Java 25. The 0.0.x line, Java 8, stays supported with critical fixes; no end date is set. The
 dependency is `gg.oddin.oddsfeed:odds-feed` on Maven Central; see the
 [integration guide](integration-guide.md#dependency).
 

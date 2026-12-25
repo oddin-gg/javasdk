@@ -62,17 +62,19 @@ GitHub Packages.
       read and accepted (see "When something fails"); it starts with no entry. It is read from
       the tagged commit like the list of release managers, and changing it takes a reviewed PR.
 - [ ] **Branch protection on `main`:** every change through a PR with a required approval and
-      code owners' review, linear history, no bypass for anyone, admins included. The rest of
-      the protection is under "Before 1.0.0" below.
+      code owners' review, linear history, no bypass for anyone, admins included, and, since
+      22 December 2026:
+      - "Dismiss stale pull request approvals when new commits are pushed";
+      - "Require approval of the most recent reviewable push";
+      - "Require branches to be up to date before merging", with the required checks green, so
+        a rebase merge cannot produce a final state nobody saw;
+      - the branch cannot be deleted, and force pushes are refused by a rule of their own
+        (non-fast-forward), not only by the pull request requirement.
 
-      The ruleset does not dismiss an approval when the PR changes, nor ask for the approval of
-      its latest push, so a PR can merge on an approval of an earlier version of itself. Until
-      "Before 1.0.0" is done, the check job's approval check ("Pre-release checks") makes an
-      approval count for the PR's final commit, but not for the result of rebasing it onto a base
-      that moved after the approval: that gap stays open until "Require branches to be up to date
-      before merging" is on ("Before 1.0.0"). The approver of the publish trusts the whole merge
-      commit - `mvnw`, the POMs, the plugins, the code - since the approved job builds and signs
-      from it with the secrets at hand.
+      The check job's approval check ("Pre-release checks") is a second line: it makes an
+      approval count for the PR's final commit even if one of these settings is ever off. The
+      approver of the publish trusts the whole merge commit - `mvnw`, the POMs, the plugins,
+      the code - since the approved job builds and signs from it with the secrets at hand.
 
       A PR into `main` needs a release manager's approval, which is why releases come from
       `main` only. `next`, which was not protected this way and merged its PRs without a required
@@ -139,32 +141,6 @@ GitHub Packages.
       No job gets them before a second person approves it. GitHub enforces that outside the
       workflow, which matters because the workflow is whatever the tagged commit says it is.
       No other environment is needed.
-
-## Before 1.0.0
-
-Until the settings below are on, GitHub itself lets an approval outlive the commits pushed after
-it. For releases the check job's approval check covers most of that ("Pre-release checks"): it
-refuses a tag unless every PR merged since the previous release was approved for its final
-commit, so a release candidate goes out on that check. It does not cover a base that moved after
-the approval, because it asks about each PR's final head. Until "Require branches to be up to
-date before merging" is on, a PR approved on its final head can be rebase-merged onto a `main`
-that moved, and the combined result - release controls or SDK source - was not approved as a
-whole. For the release controls the approver's diff in "Every release", step 5, catches it; for
-the rest it is an accepted residual risk for release candidates (decided 2026-10-21), closed
-before 1.0.0. The settings are hardening on top of the check, and a second line if it ever
-fails to run. Set them up before the first final release.
-
-- [ ] **Stricter branch protection on `main`**, all together:
-      - "Dismiss stale pull request approvals when new commits are pushed";
-      - "Require approval of the most recent reviewable push";
-      - "Require branches to be up to date before merging", so a rebase merge cannot produce
-        a final state nobody saw;
-      - the branch cannot be deleted, and force pushes are refused by a rule of their own
-        (non-fast-forward), not only by the pull request requirement.
-
-      Without these settings an approval can outlive the code it was for: a commit pushed after
-      the approval, or a base that moved on, is not what was approved. The approval check closes
-      the first of these for releases, not the second.
 
 ## The signing key
 
@@ -361,10 +337,9 @@ The **check** job (`scripts/release-check.sh`, then `scripts/release-approval-ch
   came out is passed over - and for the first release the commit in
   `scripts/release-approval-baseline`. A release manager is a login in `scripts/release-managers`
   who is neither the PR's author nor the author or committer of any of its commits. `main`'s
-  ruleset neither dismisses a stale approval nor asks for the approval of the latest push, so this
-  check is what makes an approval count for each PR's final commit. It does not see a base that
-  moved after the approval (the result of rebasing the PR onto it), which stays open until
-  "Require branches to be up to date before merging" is on ("Before 1.0.0"). It names every PR
+  ruleset dismisses a stale approval, asks for the approval of the latest push and for a branch
+  that is up to date; this check is the second line should one of those settings be off. It
+  does not see a base that moved after the approval: only the ruleset does. It names every PR
   that fails, with the approvals it had; a GitHub call that fails or does not answer within a
   minute stops the release;
 - any other tag names the same commit;
