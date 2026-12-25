@@ -1172,7 +1172,8 @@ and REST workers post facts to it; it decides and posts work out.
     session settles nothing). A completed recovery may have been dropped from the backlog too: when it
     closed a gap of a lost queue, of a start or of the producer itself, the next recovery asks from
     where that gap began once more, or from where the completed one asked when that lay before the
-    window. A recovery made for another session does not count as this one's repeat. That start, the
+    window. A recovery made for another session does not count as this one's repeat: a start that has
+    left the window by then moves to where that recovery asked from, the part still inside. That start, the
     lane's **repeat**, is kept beside the late start and
     never merged into it: merged, the next gap, of a reset, a lost queue or an enable, would take it for
     its own start and hand it on again, and a slow session would ask from the same point for ever. So a

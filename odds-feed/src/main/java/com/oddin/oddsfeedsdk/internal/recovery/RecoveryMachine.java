@@ -1059,7 +1059,7 @@ final class RecoveryMachine {
 
     /**
      * Where a lane found late by a delivery it took at {@code taken} asks from once more: the earliest start of a
-     * gap that a recovery completed since the take closed ({@link Jump#repeat}), since the backlog that made it late
+     * gap that a recovery completed since the take closed, or what is left of it ({@link Jump#repeat}), since the backlog that made it late
      * may have cost it what they sent; {@link Long#MAX_VALUE} for none. A lost queue does not start there: a lane on
      * time took what they sent.
      */
@@ -1097,26 +1097,28 @@ final class RecoveryMachine {
      * <p>{@code own} says the recovery was asked for with a start to repeat in the lane's own gap ({@link
      * Active#repeatedFor}). Without it, what the recovery sent may have gone into the backlog of a late lane, where the
      * queue's limit drops the oldest: the lane, the gap it brought its start into once on time again, and a jump for a
-     * delivery not handled yet keep the start, unless that has left the window.
+     * delivery not handled yet keep the start, or once that has left the window, where the recovery asked from: the
+     * part still inside.
      */
     private static void settleRepeats(Lane lane, Active active, long producerRepeat, boolean own) {
         if (active.after == 0) {
             return;
         }
         Gap gap = lane.gap;
-        if (gap != null && gap.onlyLate && settled(active, gap.repeat, own)) {
-            gap.repeat = producerRepeat;
+        if (gap != null && gap.onlyLate) {
+            gap.repeat = leftToRepeat(active, gap.repeat, own, producerRepeat);
         }
-        if (settled(active, lane.repeat, own)) {
-            lane.repeat = Long.MAX_VALUE;
-        }
+        lane.repeat = leftToRepeat(active, lane.repeat, own, Long.MAX_VALUE);
         lane.jumps.replaceAll(
-                jump -> settled(active, jump.repeat(), own) ? new Jump(jump.at(), jump.from(), Long.MAX_VALUE) : jump);
+                jump -> new Jump(jump.at(), jump.from(), leftToRepeat(active, jump.repeat(), own, Long.MAX_VALUE)));
     }
 
-    /** Whether {@code active} settles a start to repeat of a lane: see {@link #settleRepeats}. */
-    private static boolean settled(Active active, long start, boolean own) {
-        return repeated(active, start) && (own || start < active.after);
+    /** What {@code active} leaves of a start to repeat, {@code settled} once used up: see {@link #settleRepeats}. */
+    private static long leftToRepeat(Active active, long start, boolean own, long settled) {
+        if (!repeated(active, start)) {
+            return start;
+        }
+        return own ? settled : Math.max(start, active.after);
     }
 
     /**
@@ -5577,7 +5579,8 @@ final class RecoveryMachine {
         /**
          * Where a gap began whose recovery completed while the lane was late, or, for the producer's own gap, is in
          * flight, for the next recovery to ask from once more; where that recovery asked from when the gap began before
-         * the window; {@link Long#MAX_VALUE} for none. Kept only while {@link #lateSet}, and never merged into {@link
+         * the window, or where a later one for another session did once the start has left the window ({@link
+         * RecoveryMachine#leftToRepeat}); {@link Long#MAX_VALUE} for none. Kept only while {@link #lateSet}, and never merged into {@link
          * #lateFrom} or a gap's start, from which it would be repeated again.
          */
         long repeat = Long.MAX_VALUE;
@@ -5622,7 +5625,7 @@ final class RecoveryMachine {
     private static final class Gap {
         long from;
         /**
-         * The {@link Lane#repeat} of the lane that opened the gap or joined it; {@link Long#MAX_VALUE} for none. Never
+         * The {@link Lane#repeat} of the lane that opened the gap or joined it, moved on as that is; {@link Long#MAX_VALUE} for none. Never
          * merged into {@link #from} or {@link #lateFrom}: it is read beside them
          * ({@link RecoveryMachine#requestStart}), and goes back to the lane when the gap goes back into its late start.
          */
@@ -5888,8 +5891,8 @@ final class RecoveryMachine {
 
     /**
      * A checkpoint a completion moved on from, and when, on the monotonic clock: see {@link Lane#jumps}. {@code repeat}
-     * is where the gap it closed began, to be asked from once more ({@link RecoveryMachine#repeatStart}), or {@link
-     * Long#MAX_VALUE} for none.
+     * is where the gap it closed began, to be asked from once more ({@link RecoveryMachine#repeatStart}), moved on as
+     * {@link Lane#repeat} is, or {@link Long#MAX_VALUE} for none.
      */
     private record Jump(long at, long from, long repeat) {}
 
