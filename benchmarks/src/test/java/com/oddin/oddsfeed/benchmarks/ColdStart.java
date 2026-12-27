@@ -11,6 +11,8 @@ import com.oddin.oddsfeed.fakes.TestTls;
 import com.oddin.oddsfeedsdk.OddsFeed;
 import com.oddin.oddsfeedsdk.OddsFeedSession;
 import com.oddin.oddsfeedsdk.api.entities.sportevent.SportEvent;
+import com.oddin.oddsfeedsdk.internal.catalog.MarketDescriptions;
+import com.oddin.oddsfeedsdk.internal.feed.FeedCore;
 import com.oddin.oddsfeedsdk.mq.MessageInterest;
 import com.oddin.oddsfeedsdk.mq.entities.BetCancel;
 import com.oddin.oddsfeedsdk.mq.entities.BetSettlement;
@@ -41,6 +43,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
@@ -66,7 +70,7 @@ final class ColdStart {
     private static final Pattern VARIANT = Pattern.compile("/v1/descriptions/en/markets/(\\d+)/variants/([^/]+)");
     private static final Pattern ID = Pattern.compile("od:[a-z]+:\\d+");
 
-    private static final String MARKETS = "/v1/descriptions/en/markets";
+    static final String MARKETS = "/v1/descriptions/en/markets";
 
     /** What the open's preload asks for (FeedCore.preload): the void reasons, and in the one preload locale the markets, statuses and sports. */
     private static final List<String> PRELOADED = List.of(
@@ -187,6 +191,21 @@ final class ColdStart {
         /** Takes over {@code api}: it is closed with the feed, or here when the feed does not come up. */
         Running(FakeRestServer api, Settings settings, Listener listener, FakeFeed broker, Duration bound)
                 throws InterruptedException {
+            this(api, settings, listener, broker, bound, _ -> {});
+        }
+
+        /**
+         * As above, running {@code beforeOpen} on the feed right before it opens: the feed's core
+         * exists by then, since the session builder starts it.
+         */
+        Running(
+                FakeRestServer api,
+                Settings settings,
+                Listener listener,
+                FakeFeed broker,
+                Duration bound,
+                Consumer<OddsFeed> beforeOpen)
+                throws InterruptedException {
             this.api = api;
             try {
                 api.respondWith(hook(settings.latency(), arrivals));
@@ -203,6 +222,7 @@ final class ColdStart {
                         .setListener(listener)
                         .setMessageInterest(MessageInterest.ALL)
                         .build();
+                beforeOpen.accept(feed);
                 feed.open();
                 awaitBound(broker, bound);
                 awaitPreload(bound);
@@ -239,10 +259,11 @@ final class ColdStart {
         }
 
         /**
-         * Waits until the open's preload has been answered, so the burst starts after it. A read that
-         * comes while a preload is in flight makes a fetch of its own, by design - a preload that
-         * fails must not back off the reads - so a callback reading a market name while the list is
-         * still on its way would fetch the list again, and the request counts would depend on timing.
+         * Waits until the open's preload has been answered and the SDK holds its market list, so the
+         * burst starts after it. A read that comes while a preload is in flight makes a fetch of its
+         * own, by design - a preload that fails must not back off the reads - so a callback reading a
+         * market name while the list is still on its way would fetch the list again, and the request
+         * counts would depend on timing.
          */
         private void awaitPreload(Duration bound) throws InterruptedException {
             long until = System.nanoTime() + bound.toNanos();
@@ -252,21 +273,25 @@ final class ColdStart {
                 }
                 Thread.sleep(5);
             }
-            // arrived is not answered, and an answer may start a request of its own
+            // arrived is not answered, and the SDK holds the list only once it has parsed and stored it
+            var feed = requireNonNull(this.feed);
+            awaitHeld(() -> markets(feed).holds(1, null, EN), bound);
+            // an answer may start a request of its own
             api.awaitQuiet();
-            // quiet is the fake's side only: the SDK may still be parsing the list it was sent. Read one plain
-            // market's name here, as a callback does: a list not loaded yet is fetched again for the read,
-            // which the count of its requests shows, instead of the burst's counts depending on the timing
+            // read one plain market's name here, as a callback does: the count of the list's requests
+            // shows whether the read fetched it again instead of the burst's counts depending on timing
             var before = api.requests("GET", MARKETS).size();
-            var market = requireNonNull(requireNonNull(feed).getMarketDescriptionManager())
-                    .getMarketDescription(1, null, EN);
+            var market = requireNonNull(feed.getMarketDescriptionManager()).getMarketDescription(1, null, EN);
             if (market == null || !requireNonNull(market.getName(EN)).startsWith("Market ")) {
                 throw new AssertionError("the market list of the preload does not name market 1: " + market);
             }
             var after = api.requests("GET", MARKETS).size();
-            if (before != 1 || after != before) {
-                throw new AssertionError("the preload asked for the market list " + before
-                        + " times and the read of a name made it " + after + ": the preload was not done");
+            if (before != 1) {
+                throw new AssertionError("the SDK asked for the market list " + before
+                        + " times, not once, before anything of the scenario read it");
+            }
+            if (after != before) {
+                throw new AssertionError("the read of a market name asked for the list again although the SDK held it");
             }
         }
 
@@ -289,6 +314,39 @@ final class ColdStart {
     }
 
     private ColdStart() {}
+
+    /**
+     * Waits until {@code held} says the SDK holds the preload's market list, polling every 5 ms, at
+     * most {@code bound}.
+     */
+    static void awaitHeld(BooleanSupplier held, Duration bound) throws InterruptedException {
+        long until = System.nanoTime() + bound.toNanos();
+        while (!held.getAsBoolean()) {
+            if (System.nanoTime() > until) {
+                throw new AssertionError("the SDK did not hold the market list of the preload within " + bound);
+            }
+            Thread.sleep(5);
+        }
+    }
+
+    /**
+     * The feed's market descriptions. The public API has no way to tell whether the list is held, so
+     * the helper reads the feed's one private core field by reflection; a failure names the field.
+     */
+    @SuppressWarnings("RethrowReflectiveOperationExceptionAsLinkageError")
+    static MarketDescriptions markets(OddsFeed feed) {
+        try {
+            var field = OddsFeed.class.getDeclaredField("core");
+            field.setAccessible(true);
+            var core = (FeedCore) field.get(feed);
+            if (core == null) {
+                throw new AssertionError("OddsFeed.core is not set");
+            }
+            return core.markets();
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("could not read OddsFeed.core", e);
+        }
+    }
 
     /** Opens a feed and times the burst of cold odds changes until it is caught up. */
     static Result run(FakeFeed broker, Settings settings) throws InterruptedException {

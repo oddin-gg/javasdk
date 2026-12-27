@@ -208,6 +208,65 @@ class ColdStartBudgetTest {
     }
 
     /**
+     * A market list the SDK is slow to hold: the preload's answer arrives and is parsed, but the
+     * catalog's write lock keeps it from being stored. The helper that opens the feed returns only
+     * after the lock is released, and the SDK asked for the list exactly once.
+     */
+    @Test
+    void aSlowMarketListIsWaitedForAndAskedForOnce() throws IOException, InterruptedException {
+        var api = FakeRestServer.start();
+        try (var slow = new SlowMarketList(api, SlowMarketList.Mode.LATE)) {
+            try (var running = new ColdStart.Running(
+                    api,
+                    burst(1, true, Reads.NOTHING),
+                    new ColdStart.Listener(Reads.NOTHING, 1),
+                    requireNonNull(broker),
+                    Duration.ofMinutes(2),
+                    slow::beforeOpen)) {
+                long returned = System.nanoTime();
+                assertThat(slow.awaitReleased())
+                        .as("the lock was released before the helper returned")
+                        .isLessThanOrEqualTo(returned);
+                assertThat(running.api.requests("GET", ColdStart.MARKETS))
+                        .as("the requests for the market list")
+                        .hasSize(1);
+            }
+        }
+    }
+
+    /**
+     * A read of market 1 while the preload's list is still on its way asks for the list again, since
+     * a read does not join a preload: the helper that opens the feed fails, and the failure says how
+     * often the list was asked for.
+     */
+    @Test
+    void aSecondRequestForTheMarketListFailsTheFeed() throws IOException {
+        var api = FakeRestServer.start();
+        try (var slow = new SlowMarketList(api, SlowMarketList.Mode.ASKED_TWICE)) {
+            assertThatThrownBy(() -> new ColdStart.Running(
+                                    api,
+                                    burst(1, true, Reads.NOTHING),
+                                    new ColdStart.Listener(Reads.NOTHING, 1),
+                                    requireNonNull(broker),
+                                    Duration.ofMinutes(2),
+                                    slow::beforeOpen)
+                            // the constructor did not throw, so close what it opened before the assertion fails
+                            .close())
+                    .isInstanceOf(AssertionError.class)
+                    .hasMessageContaining("asked for the market list 2 times");
+        }
+    }
+
+    /** A wait for a list that never comes gives up at its bound and names it. */
+    @Test
+    void awaitHeldGivesUpAtItsBound() {
+        var bound = Duration.ofMillis(50);
+        assertThatThrownBy(() -> ColdStart.awaitHeld(() -> false, bound))
+                .isInstanceOf(AssertionError.class)
+                .hasMessage("the SDK did not hold the market list of the preload within " + bound);
+    }
+
+    /**
      * Eager on: every cold match is loaded once, by the preload, and nobody reads it - the callbacks
      * do not touch the match. A summary and one profile per competitor, no fixture, no tournament or
      * sport of its own.
