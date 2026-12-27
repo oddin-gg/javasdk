@@ -31,6 +31,13 @@
       -Dstress.excluded=none -Dgroups=stress.
     -->
     <stress.excluded>stress</stress.excluded>
+    <!--
+      How many JVMs surefire runs the unit tests in: they mostly wait for timers, so several run side
+      by side. A property and not plugin configuration, so that -DforkCount=N, or a settings.xml,
+      still wins. Set in this module only: the others keep one JVM, and benchmarks has to, as its
+      BudgetTest measures microseconds and goes over its budget beside other test JVMs.
+    -->
+    <forkCount>4</forkCount>
   </properties>
 
   <dependencyManagement>

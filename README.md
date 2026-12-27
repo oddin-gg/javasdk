@@ -167,7 +167,9 @@ elsewhere; nothing needs fetching. Setting `sdk.version` to the 1.0 version alon
 The scenarios 1.0 does not pass yet are listed in
 `system-tests/src/test/resources/pending-on-1.0.txt`: against 1.0 a listed test that fails is
 reported as skipped with the list's reason, and one that passes fails the build until its line
-is removed; against 0.0.x the list is ignored. The build fails on any compiler, Error Prone or
+is removed; against 0.0.x the list is ignored. The unit tests of `odds-feed` run in four JVMs side
+by side; `-DforkCount=1` runs them in one, for a failure that is easier to follow alone.
+The build fails on any compiler, Error Prone or
 NullAway warning and on unformatted code; `./mvnw spotless:apply` formats it (Palantir Java
 Format). `git blame --ignore-revs-file .git-blame-ignore-revs` skips the one-time reformat,
 as GitHub already does. The 0.0.x SDK (Kotlin, Gradle, JDK 8) is on the `release/0.x` branch,

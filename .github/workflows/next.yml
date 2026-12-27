@@ -359,12 +359,15 @@ jobs:
         # lifts the exclusion the normal build has. Nothing is packaged, so it stops at test.
         # -Drecovery.invariant.seeds: how many seeds the randomized invariant test runs, each in
         # four variants, from seed 1000; a failure prints its seed and the steps that led to it.
+        # -DforkCount=1: the scenarios load the machine on purpose, so they keep one test JVM, where
+        # odds-feed's unit tests run in several.
         run: >-
           ./mvnw --batch-mode --no-transfer-progress ${REVISION:+-Drevision=$REVISION}
           -pl odds-feed -am test
           -Dgroups=stress -Dstress.excluded=none -Djacoco.skip=true
           -Dsurefire.failIfNoSpecifiedTests=false
           -Drecovery.invariant.seeds=2000
+          -DforkCount=1
         env:
           REVISION: '${{ inputs.revision }}'
 
