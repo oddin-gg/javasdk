@@ -80,17 +80,26 @@ final class SlowMarketList implements AutoCloseable {
         return releasedAt.get();
     }
 
+    /**
+     * Waits, with no limit of its own, until the preload's first request for the market list arrives.
+     * The feed opens after this wait starts, and how long an open may take is the helper's to limit:
+     * {@code ColdStart.Running} waits for the preload's requests at most its bound, counted after the
+     * open. When no request comes, the helper fails and {@code close} interrupts this wait.
+     */
+    private void awaitFirstRequest() throws InterruptedException {
+        while (api.requests("GET", ColdStart.MARKETS).isEmpty()) {
+            Thread.sleep(20);
+        }
+    }
+
     private void hold(ReentrantReadWriteLock lock, OddsFeed feed) {
         lock.writeLock().lock();
         try {
             held.countDown();
+            awaitFirstRequest();
             switch (mode) {
-                case LATE -> {
-                    api.awaitRequest("GET", ColdStart.MARKETS);
-                    Thread.sleep(LATE_RELEASE);
-                }
+                case LATE -> Thread.sleep(LATE_RELEASE);
                 case ASKED_TWICE -> {
-                    api.awaitRequest("GET", ColdStart.MARKETS);
                     var read = Thread.ofPlatform()
                             .daemon()
                             .name("slow-market-list-read")
