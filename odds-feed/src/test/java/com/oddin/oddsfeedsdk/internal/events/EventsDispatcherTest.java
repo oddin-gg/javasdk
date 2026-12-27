@@ -1566,8 +1566,10 @@ class EventsDispatcherTest {
                     Thread.currentThread().interrupt();
                 }
             }
+            // read before the event is out: a test that has heard it may already ask for the next one to throw
+            boolean throwing = callback.equals(throwOn);
             events.add(event);
-            if (callback.equals(throwOn)) {
+            if (throwing) {
                 throw new IllegalStateException("thrown by the client");
             }
             if (callback.equals(errorOn)) {
