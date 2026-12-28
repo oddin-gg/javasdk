@@ -5583,9 +5583,10 @@ final class RecoveryMachine {
          * later recovery made for another session asked from ({@link RecoveryMachine#leftToRepeat}). {@link
          * Long#MAX_VALUE} for none. Kept only while {@link #lateSet}: a lane on time again hands it to the gap it
          * opens ({@link Gap#repeat}), which gives it back when the lane is late again before the request. Not merged
-         * into {@link #lateFrom} or a gap's start, from which it would be repeated again; the one exception is a
-         * session that discards a recovery asked from the repeat, whose gap then starts there and repeats it once
-         * more.
+         * into {@link #lateFrom} or a gap's start, from which it would be repeated again. Two cases do start a gap
+         * there, and can repeat it once more: a session that discards a recovery asked from the repeat, and one whose
+         * queue is lost while such a recovery, which does not wait for it, is in flight ({@link
+         * RecoveryMachine#lostFrom}).
          */
         long repeat = Long.MAX_VALUE;
         /**
