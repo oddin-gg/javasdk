@@ -1412,8 +1412,9 @@ class AmqpTransportTest {
         return null;
     }
 
+    /** Waits longer than the driver does (10 s for each channel), so that its warning, if any, is in the log. */
     private static void awaitNoDriverThreads(Set<Thread> before) throws InterruptedException {
-        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
         while (!driverThreads(before).isEmpty() && System.nanoTime() < deadline) {
             Thread.sleep(20);
         }
