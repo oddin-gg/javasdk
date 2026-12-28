@@ -5,10 +5,12 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import ch.qos.logback.classic.Level;
 import com.oddin.oddsfeed.fakes.FakeFeed;
 import com.oddin.oddsfeed.fakes.FeedMessages;
 import com.oddin.oddsfeed.fakes.Fixtures;
 import com.oddin.oddsfeed.fakes.TestTls;
+import com.oddin.oddsfeedsdk.LogCapture;
 import com.oddin.oddsfeedsdk.exceptions.InitException;
 import com.oddin.oddsfeedsdk.internal.SdkVersion;
 import com.oddin.oddsfeedsdk.internal.clock.FeedClock;
@@ -34,6 +36,7 @@ import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -44,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 import java.util.zip.GZIPOutputStream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
@@ -1281,6 +1285,141 @@ class AmqpTransportTest {
         } finally {
             release.countDown();
         }
+    }
+
+    @Test
+    void theDriversShutdownFinishesOnceTheHandOffInProgressReturns() throws Exception {
+        var before = Set.copyOf(Thread.getAllStackTraces().keySet());
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var transport = new AmqpTransport(settings(10, 1 << 20), FakeFeed.EXCHANGE, events, alive -> {
+            entered.countDown();
+            while (release.getCount() > 0) {
+                try {
+                    release.await(WAIT.toSeconds(), TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    // the interrupt does not end the hand-off: the test releases it
+                }
+            }
+        });
+        open.add(transport);
+        transport.addSession(allKeys());
+        transport.open();
+        try (var log = LogCapture.of("com.rabbitmq.client.impl.ChannelManager", Level.WARN)) {
+            try {
+                feed().publishFixture("feed/alive/alive.xml");
+                assertThat(entered.await(WAIT.toSeconds(), TimeUnit.SECONDS)).isTrue();
+                long closing = System.nanoTime();
+                transport.close();
+                assertThat(Duration.ofNanos(System.nanoTime() - closing))
+                        .as("close() with the alive handler running on the consumer thread")
+                        .isLessThan(Duration.ofSeconds(5));
+                Thread monitor = awaitThread(before, "ConsumerWorkService shutdown monitor", WAIT);
+                assertThat(monitor)
+                        .as("the driver's shutdown monitor waits for the channel's task")
+                        .isNotNull();
+                assertThat(requireNonNull(monitor).isAlive()).isTrue();
+            } finally {
+                release.countDown();
+            }
+            awaitNoDriverThreads(before);
+            assertThat(log.lines())
+                    .as("no warning of a shutdown the driver waited for")
+                    .isEmpty();
+        }
+    }
+
+    @Test
+    void anIdleCloseLeavesNoDriverThreadsAndLogsNothing() throws Exception {
+        var before = Set.copyOf(Thread.getAllStackTraces().keySet());
+        var transport = transport(settings(10, 1 << 20), true);
+        transport.addSession(allKeys());
+        transport.open();
+        try (var log = LogCapture.of("com.rabbitmq.client.impl.ChannelManager", Level.WARN)) {
+            transport.close();
+            awaitNoDriverThreads(before);
+            assertThat(log.lines())
+                    .as("no warning of a shutdown the driver waited for")
+                    .isEmpty();
+        }
+    }
+
+    @Test
+    void deliveriesThatWaitedBehindTheBlockedAliveHandOffAreDroppedAfterClose() throws Exception {
+        var before = Set.copyOf(Thread.getAllStackTraces().keySet());
+        var entered = new AtomicInteger();
+        var release = new CountDownLatch(1);
+        var transport = new AmqpTransport(settings(10, 1 << 20), FakeFeed.EXCHANGE, events, alive -> {
+            entered.incrementAndGet();
+            while (release.getCount() > 0) {
+                try {
+                    release.await(WAIT.toSeconds(), TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    // the interrupt does not end the hand-off: the test releases it
+                }
+            }
+        });
+        open.add(transport);
+        var session = (SessionChannel) transport.addSession(allKeys());
+        transport.open();
+        int published = 8;
+        try {
+            for (int i = 0; i < published; i++) {
+                assertThat(feed().publishFixture("feed/alive/alive.xml")).isTrue();
+            }
+            long deadline = System.nanoTime() + WAIT.toNanos();
+            while ((session.queue().size() < published || feed().ready() > 0) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(session.queue().size())
+                    .as("the alives reached the driver")
+                    .isEqualTo(published);
+            assertThat(feed().ready()).as("the broker handed them all out").isZero();
+            assertThat(entered.get()).as("the first alive blocks the hand-off").isEqualTo(1);
+            transport.close();
+        } finally {
+            release.countDown();
+        }
+        awaitNoDriverThreads(before);
+        assertThat(entered.get())
+                .as("no alive reached the handler after close()")
+                .isEqualTo(1);
+    }
+
+    /** The broker client's threads of a closed transport that {@code before} did not have. */
+    private static Set<String> driverThreads(Set<Thread> before) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> !before.contains(thread) && thread.isAlive())
+                .map(Thread::getName)
+                .filter(name -> name.equals("ConsumerWorkService shutdown monitor")
+                        || name.startsWith("oddsfeed-amqp-consumer-"))
+                .collect(Collectors.toSet());
+    }
+
+    private static @Nullable Thread awaitThread(Set<Thread> before, String name, Duration wait)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + wait.toNanos();
+        while (System.nanoTime() < deadline) {
+            for (Thread thread : Thread.getAllStackTraces().keySet()) {
+                if (!before.contains(thread)
+                        && thread.isAlive()
+                        && thread.getName().equals(name)) {
+                    return thread;
+                }
+            }
+            Thread.sleep(20);
+        }
+        return null;
+    }
+
+    private static void awaitNoDriverThreads(Set<Thread> before) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (!driverThreads(before).isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(driverThreads(before))
+                .as("the driver's threads after the close")
+                .isEmpty();
     }
 
     @Test

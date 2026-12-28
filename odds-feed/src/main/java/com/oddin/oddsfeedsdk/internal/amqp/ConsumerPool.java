@@ -61,6 +61,17 @@ final class ConsumerPool extends ThreadPoolExecutor {
         return getQueue().size();
     }
 
+    /**
+     * Ends the threads once nothing is left to run, without refusing or dropping a task: the driver
+     * queues a task per channel when its connection closes, some of them only once the channel's
+     * hand-off in progress returns, and waits ten seconds with a warning for one that never runs; a
+     * task that still comes is run, on a new thread if need be. Can be called more than once.
+     */
+    void runOut() {
+        setKeepAliveTime(1, TimeUnit.MILLISECONDS);
+        allowCoreThreadTimeOut(true);
+    }
+
     /** Tasks run to their end. */
     long taken() {
         return taken.get();

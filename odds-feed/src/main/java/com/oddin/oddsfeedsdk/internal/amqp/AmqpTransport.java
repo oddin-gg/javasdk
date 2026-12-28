@@ -733,7 +733,8 @@ public final class AmqpTransport implements AutoCloseable {
         closeConnectionQuietly();
         ConsumerPool pool = consumers;
         if (pool != null) {
-            pool.shutdownNow();
+            // not shut down: the driver's shutdown tasks per channel must still run
+            pool.runOut();
         }
     }
 
