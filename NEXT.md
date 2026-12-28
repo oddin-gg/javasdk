@@ -848,7 +848,11 @@ and REST workers post facts to it; it decides and posts work out.
   for the checkpoints. A producer clock that steps back or jumps forward, as opposed to
   running steadily ahead or behind, is not handled: points and holds assume the producer's
   clock is monotonic, as the producers are services with synchronised clocks, and a step is
-  an operational fault. So one
+  an operational fault. A recovery asked for after a step back starts at the producer's now, before the session's own
+  mark; when it fails, its retry asks from the mark, so it can miss what the producer stamped anew in between, at most
+  the time between the two requests and never more than the step. The same for a recovery that completes while a
+  session is late: what is asked once more starts at the mark. The Go SDK keeps the earlier start for the retry; it is
+  left out here, as it takes a step back, a lost queue and a failed recovery at once. So one
   message or alive stamped in the producer's future, from a
   component's fast clock or a bad value, moves neither past what the producer has
   sent: a request is not refused for a start ahead of the producer, and a client does
@@ -1180,7 +1184,8 @@ and REST workers post facts to it; it decides and posts work out.
     never merged into it: merged, the next gap, of a reset, a lost queue or an enable, would take it for
     its own start and hand it on again, and a slow session would ask from the same point for ever. So a
     start is repeated once, a session that is late in every recovery still moves on, one gap behind, and
-    a completed full snapshot is not repeated for lateness. A session that takes no `snapshot_complete` starts as far back as
+    a completed full snapshot is not repeated for lateness, but for a session that was late with its first delivery: it has
+    handled nothing it could ask from, so it asks for one second full snapshot. A session that takes no `snapshot_complete` starts as far back as
     a completed recovery's replay it may still hold, as its lost-queue start already does, and keeps
     where each such recovery asked from: the late start's recovery asks from no later than the
     earliest of them still inside the window, as a lost queue's does.
@@ -1242,6 +1247,12 @@ and REST workers post facts to it; it decides and posts work out.
     behind an essential fact, makes one recovery into a backlog, at most one an interval. (7) A
     session that keeps a late start and gives no sample since, stalled or its offset lapsed, keeps the
     producer down until it does, and holds back the delay recovery of the other sessions with it.
+    (8) A recovery from the window's edge that the API refuses is asked again from the edge as it is then, or just
+    past the refused start, so up to the edge's margin of messages is not asked for: the API gives no reason for a
+    refusal, and a start it refused is taken as before its window. (9) A session that discards, while the producer is
+    disabled, a recovery asked from a start to repeat has that start as its gap's own, and asks from it twice; nothing
+    is missed. (10) A lane keeps one start to repeat, the earliest: when that one has left the window, a later one
+    inside the edge's margin is asked from the edge, and up to the margin is missed.
     The interval of three, the eight episodes and the second's bounds are chosen values, not measured
     ones; nothing has run against a real broker's queue limit.
 - A producer the client disables with `setProducerState` and enables again misses what it sent

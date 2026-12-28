@@ -30,6 +30,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class RecoveryClockTest {
 
     private static final Duration OLD = Duration.ofMinutes(3);
+    private static final Duration LATE_BY = Duration.ofSeconds(25);
 
     private final Harness feed = new Harness(Harness.settings(), true);
 
@@ -733,6 +734,112 @@ class RecoveryClockTest {
         assertThat(requireNonNull(feed.lastStatus(PRE)).timestamp())
                 .as("when it went down")
                 .isEqualTo(feed.now());
+    }
+
+    // ---- a producer clock that steps back, known limits
+
+    /** The producer's clock steps back 30 s behind the SDK's wall clock: its alives say so. */
+    private static void behind(Harness feed) {
+        long at = feed.now() - Duration.ofSeconds(30).toMillis();
+        feed.machine.alive(PRE, at, at, feed.feedClock.stamp(), true);
+    }
+
+    /**
+     * The producer's clock steps back behind the session's checkpoint, so the recovery of a lost queue asks from the
+     * producer's now, before the checkpoint. This is the known limit NEXT.md names under the producer clock that
+     * steps back: the assertions record what the code does, not a wish. Given up or timed out, the retry asks from
+     * no later than the checkpoint, and from later than the first request did by at most the time between the two.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aRecoveryCappedAtTheProducersClockIsAskedAgainFromNoLaterThanTheCheckpoint(boolean timeout) {
+        var feed = new Harness(Harness.settings(), false, 60);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(10));
+        feed.live(1, PRE, Duration.ZERO);
+        long checkpoint = feed.machine.checkpoint(1, PRE);
+        feed.advance(Duration.ofSeconds(1));
+        behind(feed);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        behind(feed);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot capped = feed.lastSnapshot(PRE);
+        long cappedAfter = requireNonNull(capped.after()).toEpochMilli();
+        assertThat(cappedAfter)
+                .as("setup: the producer's now, before the checkpoint")
+                .isLessThan(checkpoint);
+        feed.accept(capped);
+        long askedAt = feed.now();
+        if (!timeout) {
+            feed.machine.channelLost(1);
+            feed.advance(Duration.ofSeconds(1));
+            behind(feed);
+            feed.machine.channelReopened(1);
+        }
+        int before = feed.snapshots(PRE).size();
+        for (int second = 0; second < 1500 && feed.snapshots(PRE).size() == before; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            behind(feed);
+        }
+        Outbox.Call.Snapshot retry = feed.lastSnapshot(PRE);
+        assertThat(retry.requestId()).as("asked again").isNotEqualTo(capped.requestId());
+        long retryAfter = requireNonNull(retry.after()).toEpochMilli();
+        assertThat(retryAfter).as("no later than the checkpoint").isLessThanOrEqualTo(checkpoint);
+        assertThat(retryAfter).as("later than the first request did").isGreaterThan(cappedAfter);
+        assertThat(retryAfter - cappedAfter)
+                .as("by at most the time between the two requests")
+                .isLessThanOrEqualTo(feed.now() - askedAt);
+    }
+
+    /**
+     * The producer's clock steps back behind the session's checkpoint, the recovery of a lost queue asks from the
+     * producer's now, and completes while the session is late: the next recovery asks from the lane's gap start, the
+     * checkpoint, not from the earlier start. This is the known limit NEXT.md names under the producer clock that
+     * steps back: the assertion records what the code does, not a wish.
+     */
+    @Test
+    void aCappedRecoveryThatCompletesWhileTheSessionIsLateIsRepeatedFromTheCheckpoint() {
+        var feed = new Harness(Harness.settings(), false, 60);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(10));
+        feed.live(1, PRE, Duration.ZERO);
+        long checkpoint = feed.machine.checkpoint(1, PRE);
+        feed.advance(Duration.ofSeconds(1));
+        behind(feed);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        behind(feed);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot capped = feed.lastSnapshot(PRE);
+        long cappedAfter = requireNonNull(capped.after()).toEpochMilli();
+        assertThat(cappedAfter)
+                .as("setup: the producer's now, before the checkpoint")
+                .isLessThan(checkpoint);
+        feed.accept(capped);
+        // the session is late by the producer's clock, and the recovery completes while it is
+        long generated = feed.now() - Duration.ofSeconds(30).toMillis() - LATE_BY.toMillis();
+        feed.machine.processed(1, PRE, generated, generated, feed.feedClock.stamp(), 0);
+        feed.complete(capped, 1);
+        assertThat(feed.machine.lateRepeat(1, PRE)).as("the lane's gap start").isEqualTo(checkpoint);
+
+        // the producer's clock catches up past the checkpoint, the lane still late
+        for (int second = 0; second < 40; second++) {
+            feed.advance(Duration.ofSeconds(1));
+            behind(feed);
+        }
+        // on time again: the next recovery asks from the lane's gap start, the checkpoint
+        feed.live(1, PRE, Duration.ZERO);
+        feed.machine.tick();
+        Outbox.Call.Snapshot next = feed.lastSnapshot(PRE);
+        assertThat(next.requestId()).as("asked again").isNotEqualTo(capped.requestId());
+        long nextAfter = requireNonNull(next.after()).toEpochMilli();
+        assertThat(nextAfter).as("the lane's gap start, not the earlier start").isEqualTo(checkpoint);
+        assertThat(nextAfter).isNotEqualTo(cappedAfter);
     }
 
     // ---- helpers

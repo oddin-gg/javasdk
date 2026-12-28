@@ -5577,11 +5577,15 @@ final class RecoveryMachine {
         /** Where the lane's queue may have lost messages while it was late: its own start, never a carried one. */
         long lateFrom;
         /**
-         * Where a gap began whose recovery completed while the lane was late, or, for the producer's own gap, is in
-         * flight, for the next recovery to ask from once more; where that recovery asked from when the gap began before
-         * the window, or where a later one for another session did once the start has left the window ({@link
-         * RecoveryMachine#leftToRepeat}); {@link Long#MAX_VALUE} for none. Kept only while {@link #lateSet}, and never merged into {@link
-         * #lateFrom} or a gap's start, from which it would be repeated again.
+         * Where the lane's next recovery asks from once more, beside its late start: where a gap began whose recovery
+         * completed while the lane was late, or, for the producer's own gap, is in flight. For a gap that began before
+         * the window it is where that recovery asked from, and for a start that has left the window since, where a
+         * later recovery made for another session asked from ({@link RecoveryMachine#leftToRepeat}). {@link
+         * Long#MAX_VALUE} for none. Kept only while {@link #lateSet}: a lane on time again hands it to the gap it
+         * opens ({@link Gap#repeat}), which gives it back when the lane is late again before the request. Not merged
+         * into {@link #lateFrom} or a gap's start, from which it would be repeated again; the one exception is a
+         * session that discards a recovery asked from the repeat, whose gap then starts there and repeats it once
+         * more.
          */
         long repeat = Long.MAX_VALUE;
         /**
