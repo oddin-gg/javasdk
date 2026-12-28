@@ -3,9 +3,11 @@ package com.oddin.oddsfeedsdk.internal.amqp;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -50,6 +52,56 @@ class ConsumerPoolTest {
         assertThat(pool.taken()).isEqualTo(3);
         assertThat(pool.busySince()).isZero();
         assertThat(pool.waiting()).isZero();
+    }
+
+    @Test
+    void runOutRunsEveryTaskAndLeavesNoThread() throws Exception {
+        var before = Set.copyOf(Thread.getAllStackTraces().keySet());
+        var release = new CountDownLatch(1);
+        var entered = new CountDownLatch(2);
+        var ran = new CountDownLatch(3);
+        pool.execute(() -> hold(entered, release));
+        pool.execute(() -> hold(entered, release));
+        assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        pool.execute(ran::countDown);
+        pool.execute(() -> {
+            pool.execute(ran::countDown);
+            ran.countDown();
+        });
+        assertThat(pool.waiting()).isEqualTo(2);
+        pool.runOut();
+        release.countDown();
+        assertThat(ran.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        awaitNoThreads(before);
+
+        // a task offered after the pool ran out still runs
+        var late = new CountDownLatch(1);
+        pool.execute(late::countDown);
+        assertThat(late.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        awaitNoThreads(before);
+
+        // a second runOut() changes nothing
+        pool.runOut();
+        var again = new CountDownLatch(1);
+        pool.execute(again::countDown);
+        assertThat(again.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        awaitNoThreads(before);
+    }
+
+    private static void awaitNoThreads(Set<Thread> before) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+        while (!poolThreads(before).isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        assertThat(poolThreads(before)).as("threads the pool left").isEmpty();
+    }
+
+    private static Set<String> poolThreads(Set<Thread> before) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> !before.contains(thread) && thread.isAlive())
+                .map(Thread::getName)
+                .filter(name -> name.startsWith("test-consumer-"))
+                .collect(Collectors.toSet());
     }
 
     private void awaitBusy() throws InterruptedException {

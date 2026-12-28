@@ -244,7 +244,9 @@ types in packages whose name contains `internal`.
   is told the feed is closing, then every other dispatcher is told to stop and each session's close is posted to the actor;
   the dispatchers are waited for, then the actor, which handles what is queued within what
   is left of the deadline, then the connection closes, so the actor hears of no loss the
-  close makes, and the sessions' queues drop what they still hold.
+  close makes, and the sessions' queues drop what they still hold. The broker client's
+  consumer threads are not shut down but run out, so its own shutdown tasks run and it logs
+  no warning ten seconds later; what still waits there is dropped.
 - Once `close()` has begun, no message reaches a session's listener, as in 0.0.x: a
   message a session's thread takes from then on is dropped unacknowledged, with nothing
   told to the recovery, and the resume point covers it. The sessions closing at shutdown

@@ -86,8 +86,8 @@ final class SessionChannel implements SessionTransport {
     private volatile @Nullable Deliveries current;
     /** Whether a loss was told and no channel has replaced the lost one yet; under the lock. */
     private boolean lossTold;
-    /** Whether the channel is closed for good: no loss is told, nothing opens it; under the lock. */
-    private boolean closed;
+    /** Whether the channel is closed for good: no loss is told, nothing opens it; written under the lock, read without it. */
+    private volatile boolean closed;
     /** A test's hook: runs in the broker's callback before it marks its consumer taken. */
     volatile Runnable beforeTaken = () -> {};
     /** A test's hook: runs in a callback that found its channel current, before it tells the loss. */
@@ -485,6 +485,10 @@ final class SessionChannel implements SessionTransport {
         @Override
         public void handleDelivery(
                 String consumerTag, Envelope envelope, AMQP.BasicProperties properties, byte[] body) {
+            if (closed) {
+                // what waited in the driver as the channel closed for good is dropped undecoded
+                return;
+            }
             var timestamp = properties.getTimestamp();
             // both readings here, on the consumer thread: the delivery is handled later
             var receivedAt = clock.wall().instant();
