@@ -1396,6 +1396,9 @@ class LateAfterLostQueueTest {
                     .as("round %d: setup: the lane is late", round)
                     .isNotNull();
         }
+        assertThat(starts.subList(0, 3))
+                .as("the first start is asked from three times")
+                .containsOnly(starts.getFirst());
         for (int i = 3; i < starts.size(); i++) {
             assertThat(starts.get(i))
                     .as("round %d starts after the round before", i)
