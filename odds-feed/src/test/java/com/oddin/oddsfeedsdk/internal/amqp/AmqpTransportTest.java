@@ -1288,6 +1288,7 @@ class AmqpTransportTest {
     }
 
     @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void theDriversShutdownFinishesOnceTheHandOffInProgressReturns() throws Exception {
         var before = Set.copyOf(Thread.getAllStackTraces().keySet());
         var entered = new CountDownLatch(1);
@@ -1345,12 +1346,15 @@ class AmqpTransportTest {
     }
 
     @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void deliveriesThatWaitedBehindTheBlockedAliveHandOffAreDroppedAfterClose() throws Exception {
         var before = Set.copyOf(Thread.getAllStackTraces().keySet());
         var entered = new AtomicInteger();
+        var first = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var transport = new AmqpTransport(settings(10, 1 << 20), FakeFeed.EXCHANGE, events, alive -> {
             entered.incrementAndGet();
+            first.countDown();
             while (release.getCount() > 0) {
                 try {
                     release.await(WAIT.toSeconds(), TimeUnit.SECONDS);
@@ -1361,12 +1365,17 @@ class AmqpTransportTest {
         });
         open.add(transport);
         var session = (SessionChannel) transport.addSession(allKeys());
+        var aliveReceipts = new AtomicInteger();
+        alive(transport).afterReceipt = aliveReceipts::incrementAndGet;
         transport.open();
         int published = 8;
         try {
             for (int i = 0; i < published; i++) {
                 assertThat(feed().publishFixture("feed/alive/alive.xml")).isTrue();
             }
+            assertThat(first.await(WAIT.toSeconds(), TimeUnit.SECONDS))
+                    .as("the first alive reached the handler")
+                    .isTrue();
             long deadline = System.nanoTime() + WAIT.toNanos();
             while ((session.queue().size() < published || feed().ready() > 0) && System.nanoTime() < deadline) {
                 Thread.sleep(20);
@@ -1384,6 +1393,61 @@ class AmqpTransportTest {
         assertThat(entered.get())
                 .as("no alive reached the handler after close()")
                 .isEqualTo(1);
+        assertThat(aliveReceipts.get())
+                .as("no alive read its receipt after close()")
+                .isEqualTo(1);
+    }
+
+    @Test
+    @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void deliveriesThatWaitedInASessionsChannelAreDroppedUndecodedAfterClose() throws Exception {
+        var before = Set.copyOf(Thread.getAllStackTraces().keySet());
+        var receipts = new AtomicInteger();
+        var first = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var transport = transport(settings(10, 1 << 20), false);
+        var told = new CopyOnWriteArrayList<String>();
+        var session = (SessionChannel) transport.addSession(allKeys(), ChannelEvents.NONE, told::add);
+        session.afterReceipt = () -> {
+            receipts.incrementAndGet();
+            first.countDown();
+            while (release.getCount() > 0) {
+                try {
+                    release.await(WAIT.toSeconds(), TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    // the interrupt does not end the receipt: the test releases it
+                }
+            }
+        };
+        transport.open();
+        int published = 8;
+        try {
+            for (int i = 0; i < published; i++) {
+                assertThat(feed().publishFixture(ODDS_CHANGE)).isTrue();
+            }
+            assertThat(first.await(WAIT.toSeconds(), TimeUnit.SECONDS))
+                    .as("the first delivery reached the receipt")
+                    .isTrue();
+            long deadline = System.nanoTime() + WAIT.toNanos();
+            while (feed().ready() > 0 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(feed().ready()).as("the broker handed them all out").isZero();
+            assertThat(receipts.get())
+                    .as("the first delivery blocks the receipt")
+                    .isEqualTo(1);
+            transport.close();
+        } finally {
+            release.countDown();
+        }
+        awaitNoDriverThreads(before);
+        assertThat(receipts.get())
+                .as("no delivery read its receipt after close()")
+                .isEqualTo(1);
+        assertThat(session.queue().size())
+                .as("the deliveries that waited are dropped")
+                .isZero();
+        assertThat(told).as("nothing was queued").isEmpty();
     }
 
     /** The broker client's threads of a closed transport that {@code before} did not have. */
