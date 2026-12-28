@@ -658,6 +658,7 @@ class RepeatForAnotherSessionTest {
         assertThat(feed.machine.gapRepeat(1, PRE)).as("X in the lane's gap").isEqualTo(x);
         feed.complete(edge, 1);
         lateDelivery(taken);
+        assertThat(feed.machine.lateFrom(1, PRE)).as("late again").isNotNull();
         assertThat(feed.machine.lateRepeat(1, PRE))
                 .as("used up by the recovery from the edge")
                 .isNull();
