@@ -460,6 +460,14 @@ class RepeatForAnotherSessionTest {
         done(forTwo, 1, 2);
         if (takes.endsWith("L")) {
             assertThat(feed.machine.lateRepeat(1, PRE)).as("what is left of X").isEqualTo(edge);
+        } else if (feed.machine.gapRepeat(1, PRE) != -1) {
+            assertThat(feed.machine.gapRepeat(1, PRE))
+                    .as("what is left of X in the gap of the lane on time again")
+                    .isEqualTo(edge);
+        } else {
+            assertThat(feed.machine.lateRepeat(1, PRE))
+                    .as("what is left of X, the lane on time again before its gap opens")
+                    .isEqualTo(edge);
         }
 
         List<Instant> starts = drain(300, 1, 2);
@@ -467,6 +475,11 @@ class RepeatForAnotherSessionTest {
         assertThat(starts.getFirst().toEpochMilli())
                 .as("from no later than where session 2's recovery asked, or the edge once that has left the window")
                 .isLessThanOrEqualTo(Math.max(edge, drainedFrom + 60_000));
+        if (edge >= drainedFrom) {
+            assertThat(starts.getFirst().toEpochMilli())
+                    .as("the edge still inside the window when session 1 asks")
+                    .isEqualTo(edge);
+        }
     }
 
     /**
@@ -519,5 +532,134 @@ class RepeatForAnotherSessionTest {
 
     private long windowStart() {
         return feed.now() - Duration.ofMinutes(10).toMillis();
+    }
+
+    private static Instant at(long millis) {
+        return Instant.ofEpochMilli(millis);
+    }
+
+    /** Where a start to repeat X lies beside a recovery from the window's edge, whose start is the edge E. */
+    enum BesideEdge {
+        /** X before the window's start W: used up, what is left being the part inside the window, E. */
+        BEFORE_NET_AFTER(Duration.ofSeconds(1), true),
+        /** X at W: kept. */
+        AT_NET_AFTER(Duration.ZERO, false),
+        /** X between W and E: kept. */
+        BETWEEN_NET_AFTER_AND_AFTER(Duration.ofSeconds(-30), false);
+
+        /** How far the window's start W lies after X. */
+        final Duration windowStartAfterX;
+
+        final boolean usedUp;
+
+        BesideEdge(Duration windowStartAfterX, boolean usedUp) {
+            this.windowStartAfterX = windowStartAfterX;
+            this.usedUp = usedUp;
+        }
+    }
+
+    /**
+     * Session 1 is late with its start to repeat X, and session 2's recovery from the window's edge completes: X
+     * before the window's start is used up by it, what is left being the edge; X at the window's start or between it
+     * and the edge is kept. The window is ten minutes, the edge a minute past its start.
+     */
+    @ParameterizedTest
+    @EnumSource(BesideEdge.class)
+    void aStartToRepeatBesideARecoveryFromTheWindowsEdge(BesideEdge beside) {
+        feed = new Harness(Harness.settings(), false, 10);
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        // session 2 takes a message at s2 and nothing after: its late start is s2, two minutes before X
+        long s2 = feed.now();
+        feed.live(2, PRE, Duration.ZERO);
+        Stamp taken2 = feed.feedClock.stamp();
+        feed.clock.advance(Duration.ofMinutes(2));
+        long x = feed.now();
+        feed.alive(PRE);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.machine.channelLost(1);
+        feed.machine.channelReopened(1);
+        feed.advance(Duration.ofMillis(10));
+        Outbox.Call.Snapshot own = feed.lastSnapshot(PRE);
+        assertThat(own.after()).isEqualTo(at(x));
+        feed.live(1, PRE, LATE_BY);
+        feed.complete(own, 1, 2);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(x);
+        // session 2's late delivery, taken at s2 before the completion, is handled after it
+        long generated2 = taken2.wall() - LATE_BY.toMillis();
+        feed.machine.processed(2, PRE, generated2, generated2, taken2, 0);
+        assertThat(feed.machine.lateFrom(2, PRE)).isEqualTo(s2);
+
+        long t2 = x + Duration.ofMinutes(10).plus(beside.windowStartAfterX).toMillis();
+        while (feed.now() < t2) {
+            feed.advance(Duration.ofMillis(Math.min(10_000, t2 - feed.now())));
+            feed.alive(PRE);
+        }
+        feed.machine.channelLost(2);
+        feed.machine.channelReopened(2);
+        Outbox.Call.Snapshot edge = feed.lastSnapshot(PRE);
+        long e = x + beside.windowStartAfterX.toMillis() + 60_000;
+        assertThat(edge.after()).as("setup: from the window's edge").isEqualTo(at(e));
+        feed.complete(edge, 1, 2);
+        assertThat(feed.machine.lateRepeat(1, PRE))
+                .as(beside.usedUp ? "used up by the recovery, the part inside the window left" : "kept")
+                .isEqualTo(beside.usedUp ? e : x);
+    }
+
+    /** A live delivery of producer 1 taken at {@code taken}, old enough to make the lane late. */
+    private void lateDelivery(Stamp taken) {
+        long generated = taken.wall() - LATE_BY.toMillis();
+        feed.machine.processed(1, PRE, generated, generated, taken, 0);
+    }
+
+    /**
+     * The start to repeat X at the edge itself: the lane late with X, then on time again with a gap from before the
+     * window whose repeat is X, so the recovery from the edge is asked with X in the lane's gap. Its completion uses
+     * X up: the jump for a delivery taken before the earlier completion keeps nothing to repeat.
+     */
+    @Test
+    void aStartToRepeatAtTheWindowsEdgeIsUsedUpByARecoveryFromTheEdge() {
+        feed = new Harness(Harness.settings(), false, 10);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        long t0 = feed.now();
+        // the producer's own gap from X opens two minutes on, while the lane is late from its checkpoint t0
+        long x = t0 + Duration.ofMinutes(2).toMillis();
+        while (feed.now() < x) {
+            feed.advance(Duration.ofSeconds(10));
+            feed.alive(PRE);
+        }
+        feed.unsubscribed(PRE);
+        Outbox.Call.Snapshot own = feed.lastSnapshot(PRE);
+        assertThat(own.after()).isEqualTo(at(x));
+        feed.complete(own, 1);
+        assertThat(feed.machine.lateRepeat(1, PRE)).isEqualTo(x);
+        Stamp taken = feed.feedClock.stamp();
+        lateDelivery(taken);
+        assertThat(feed.machine.lateFrom(1, PRE)).isEqualTo(t0);
+
+        // nine minutes on, the window's start is x less a minute and its edge is x
+        long t2 = x + Duration.ofMinutes(9).toMillis();
+        while (feed.now() < t2) {
+            feed.advance(Duration.ofSeconds(10));
+            feed.alive(PRE);
+        }
+        // a message of the live producer first settles the session, so the jump of X stays
+        feed.live(1, Harness.LIVE, Duration.ZERO);
+        feed.live(1, PRE, Duration.ZERO);
+        feed.machine.tick();
+        Outbox.Call.Snapshot edge = feed.lastSnapshot(PRE);
+        assertThat(edge.after()).as("setup: the window's edge").isEqualTo(at(x));
+        assertThat(feed.machine.gapRepeat(1, PRE)).as("X in the lane's gap").isEqualTo(x);
+        feed.complete(edge, 1);
+        lateDelivery(taken);
+        assertThat(feed.machine.lateRepeat(1, PRE))
+                .as("used up by the recovery from the edge")
+                .isNull();
     }
 }
