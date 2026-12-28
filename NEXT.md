@@ -848,11 +848,7 @@ and REST workers post facts to it; it decides and posts work out.
   for the checkpoints. A producer clock that steps back or jumps forward, as opposed to
   running steadily ahead or behind, is not handled: points and holds assume the producer's
   clock is monotonic, as the producers are services with synchronised clocks, and a step is
-  an operational fault. A recovery asked for after a step back starts at the producer's now, before the session's own
-  mark; when it fails, its retry asks from the mark, so it can miss what the producer stamped anew in between, at most
-  the time between the two requests and never more than the step. The same for a recovery that completes while a
-  session is late: what is asked once more starts at the mark. The Go SDK keeps the earlier start for the retry; it is
-  left out here, as it takes a step back, a lost queue and a failed recovery at once. So one
+  an operational fault. So one
   message or alive stamped in the producer's future, from a
   component's fast clock or a bad value, moves neither past what the producer has
   sent: a request is not refused for a start ahead of the producer, and a client does
@@ -882,7 +878,13 @@ and REST workers post facts to it; it decides and posts work out.
   mark the alive channel took from the same alive, whichever copy is handled first, so the
   offset an alive shows cannot vouch for it. A replay session takes its stamps as they are.
   The live state takes the stamp as it is, and orders its writes by the exception to
-  the watermark's order (Ownership and ordering), not by a mark. A
+  the watermark's order (Ownership and ordering), not by a mark.
+  After a step back of the producer's clock, a recovery is asked for from the producer's now, before the session's own
+  mark. When it fails, its retry asks from the mark, or from the producer's now while that is still before the mark, so
+  it can miss what the producer stamped anew since the first request: at most the time between the two requests and
+  never more than the step. The same for a recovery that completes while a session is late, and what is asked once more
+  after it. The Go SDK keeps the earlier start for the retry; it is left out here, as it takes a step back, a lost queue
+  and a failed recovery at once. A
   recovery's start is clamped
   to the producer's stateful recovery window, as today - counted back by the producer's
   clock, as the gaps' starts are, with the offset measured on its alives - and, once capped
@@ -1250,7 +1252,8 @@ and REST workers post facts to it; it decides and posts work out.
     (8) A recovery from the window's edge that the API refuses is asked again from the edge as it is then, or just
     past the refused start, so up to the edge's margin of messages is not asked for: the API gives no reason for a
     refusal, and a start it refused is taken as before its window. (9) A session that discards, while the producer is
-    disabled, a recovery asked from a start to repeat has that start as its gap's own, and asks from it twice; nothing
+    disabled, a recovery asked from a start to repeat has that start as its gap's own, and can ask from it once more
+    than needed; so has one whose queue is lost while such a recovery, which does not wait for it, is in flight. Nothing
     is missed. (10) A lane keeps one start to repeat, the earliest: when that one has left the window, a later one
     inside the edge's margin is asked from the edge, and up to the margin is missed.
     The interval of three, the eight episodes and the second's bounds are chosen values, not measured
