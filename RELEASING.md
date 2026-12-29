@@ -302,12 +302,10 @@ subkey alone, as in "The signing key in the environment is suspected leaked".
    whole commit is trusted, not just `.github/`: the approved job runs that commit's `mvnw`,
    POMs and plugins with the token and the key, so what makes it trustworthy is that the final
    commit of every PR in it was approved by a release manager, and that the release controls
-   were looked at. The first covers a stale approval, not a base that moved after one: until
-   "Require branches to be up to date before merging" is on, a PR approved on its final head can
-   be rebase-merged onto a `main` that moved, and the combined result - release controls or SDK
-   source - was not approved as a whole. For the release controls the diff above catches it; for
-   the rest it is an accepted residual risk for release candidates (decided 2026-10-21), closed
-   before 1.0.0.
+   were looked at. The first covers a stale approval, not a base that moved after one. That is
+   up to the ruleset: since 22 December 2026 it asks for a branch that is up to date, so what is
+   merged is what was approved. Should that setting ever be off, the diff above still catches it
+   for the release controls, and nothing does for the rest.
    The checks inside a tagged `release.yml` are only as trustworthy as that diff.
 6. **Check the result:** the version in the portal's Deployments as Published, then on
    `https://repo1.maven.org/maven2/gg/oddin/oddsfeed/odds-feed/` (it shows up within about 30
