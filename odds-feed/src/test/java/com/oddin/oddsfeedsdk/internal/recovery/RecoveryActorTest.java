@@ -5049,7 +5049,7 @@ class RecoveryActorTest {
 
     @Test
     void aSessionThatLagsWithTheResetsSpentAndCatchesUpIsTold() throws InterruptedException {
-        // no resets at all, and a window of nothing: the first stale sample lags the session
+        // no resets at all, and a window of nothing: the second stale sample lags the session
         RecoverySettings design = settings(Harness.settings().firstReissueBackoff(), Duration.ZERO);
         var noResets = new RecoverySettings(
                 design.maxInactivity(),
@@ -5068,7 +5068,10 @@ class RecoveryActorTest {
                 design.eventRecoveries(),
                 design.tick());
         var told = new Told();
-        var actor = new RecoveryActor(producers, noResets, api, told, workers, CLOCK);
+        // the actor ticks only when the test says so
+        var nanos = new AtomicLong();
+        var actor =
+                new RecoveryActor(producers, noResets, api, told, workers, CLOCK, nanos::get, new Random(1), 10, 10);
         this.actor = actor;
         SessionFacts session = actor.openSession(new SessionInfo(1, MessageInterest.PREMATCH_ONLY, true), transport);
         actor.start();
@@ -5080,12 +5083,24 @@ class RecoveryActorTest {
 
         stale(session);
         assertThat(told.next()).isEqualTo("session 1 lagging");
+        nanos.addAndGet(noResets.tick().toNanos());
+        awaitHandled(actor);
+        assertThat(producers.isProducerDown(PRE))
+                .as("down while the session is late")
+                .isTrue();
+        assertThat(api.requests).as("asked for while the session is late").isEmpty();
         long later = System.currentTimeMillis();
         session.processed(PRE, later, Stamp.of(later + 3), 0);
         assertThat(told.next()).isEqualTo("session 1 caught up");
-        // the stale samples may trip the processing delay until the next tick, so wait for it
+        nanos.addAndGet(noResets.tick().toNanos());
+        // what the queue may have dropped while the session was late is asked for once it is on time again,
+        // and the producer is down until that recovery completes
+        session.snapshotComplete(PRE, api.next().requestId());
         awaitUp(PRE);
-        assertThat(api.requests).as("nothing asked for").isEmpty();
+        nanos.addAndGet(noResets.tick().toNanos());
+        awaitHandled(actor);
+        assertThat(api.requests).as("asked for after the delay's recovery").isEmpty();
+        assertThat(told.others).as("told besides the lag").isEmpty();
     }
 
     @Test
