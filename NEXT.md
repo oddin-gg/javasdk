@@ -736,7 +736,8 @@ and REST workers post facts to it; it decides and posts work out.
   everything after the session's checkpoint. A producer that stops sending - an alive
   that says the feed is unsubscribed, or no alive for longer than the maximum
   inactivity - leaves every session missing what came after its last subscribed alive
-  on the SDK's alive channel, which says everything before it was sent; the queues
+  on the SDK's alive channel, which says everything before it was sent, or, when none
+  was subscribed yet, after its first alive; the queues
   still hold what they had, so a slow session does not drag that recovery back. A
   session that does not see a recovery's `snapshot_complete` - the low-priority one
   next to a high-priority one, or one opened after the recovery was asked for - may
