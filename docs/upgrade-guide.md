@@ -24,7 +24,7 @@ Maven:
 <dependency>
   <groupId>gg.oddin.oddsfeed</groupId>
   <artifactId>odds-feed</artifactId>
-  <version>1.0.0</version>
+  <version>1.0.0-rc.6</version>
 </dependency>
 ```
 
@@ -34,7 +34,7 @@ Gradle:
 // before
 implementation("com.oddin.oddsfeed:odds-feed:0.0.60")
 // after
-implementation("gg.oddin.oddsfeed:odds-feed:1.0.0")
+implementation("gg.oddin.oddsfeed:odds-feed:1.0.0-rc.6")
 ```
 
 Then remove what only 0.0.x needed: the GitHub Packages repository, the `oddin-github` server in `~/.m2/settings.xml` (or the repository block in your build script) and the token that went with them. Use whichever 1.0 version is the newest; release candidates are `1.0.0-rc.N`. The jar and the POM on Maven Central are signed (the `.asc` files next to them), and so are the files attached to the GitHub release.
