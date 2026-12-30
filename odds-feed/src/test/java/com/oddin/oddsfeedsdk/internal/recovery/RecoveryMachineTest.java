@@ -1860,6 +1860,119 @@ class RecoveryMachineTest {
         assertThat(feed.lastSnapshot(PRE).after()).isNull();
     }
 
+    @Test
+    void anUnsubscribedAliveAfterACompletedRecoveryAsksFromTheFirstAlive() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        long firstAlive = feed.now();
+        feed.unsubscribed(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.unsubscribed(PRE);
+
+        assertThat(feed.snapshots(PRE)).hasSize(2);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(firstAlive));
+    }
+
+    @Test
+    void aSilenceOfAProducerNeverSubscribedAsksFromTheFirstAlive() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        long firstAlive = feed.now();
+        feed.unsubscribed(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        // the last alive before the silence is not the first one
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.unsubscribed(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(requireNonNull(feed.lastStatus(PRE)).down()).isFalse();
+
+        for (int second = 0; second < 21; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        assertThat(requireNonNull(feed.lastStatus(PRE)).cause()).isEqualTo(StatusCause.ALIVE_INTERVAL_VIOLATION);
+        assertThat(feed.snapshots(PRE)).as("no recovery without an alive").hasSize(2);
+
+        feed.alive(PRE);
+        assertThat(feed.snapshots(PRE)).hasSize(3);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(firstAlive));
+    }
+
+    @Test
+    void anUnsubscribedAliveStampedBeforeTheFirstAsksFromItsOwnStamp() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        long earlier = feed.now() - 5_000;
+        feed.unsubscribed(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.unsubscribed(PRE);
+        feed.accept(feed.lastSnapshot(PRE));
+
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.machine.alive(PRE, earlier, feed.feedClock.stamp(), false);
+        assertThat(feed.snapshots(PRE)).as("given up, the next alive asks").hasSize(2);
+        // the clock this alive shows is past both, so it caps neither
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.unsubscribed(PRE);
+
+        assertThat(feed.snapshots(PRE)).hasSize(3);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(earlier));
+    }
+
+    @Test
+    void anAliveStampedNextToNothingHidesNoLaterLossOfTheSubscription() {
+        feed.open(1, MessageInterest.ALL);
+        feed.machine.start();
+        feed.unsubscribed(PRE);
+        feed.clock.advance(Duration.ofSeconds(5));
+        // places the first alive before 1970
+        feed.machine.alive(PRE, 1, feed.feedClock.stamp(), false);
+        feed.clock.advance(Duration.ofSeconds(5));
+        feed.machine.connectionUp();
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        assertThat(feed.machine.inFlightRecovery(PRE)).isZero();
+
+        feed.clock.advance(Duration.ofSeconds(10));
+        long again = feed.now();
+        feed.unsubscribed(PRE);
+
+        assertThat(feed.snapshots(PRE)).hasSize(2);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(again));
+    }
+
+    @Test
+    void anUnsubscribedAliveAsksFromTheSubscribedAliveNotTheFirst() {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.unsubscribed(PRE);
+        feed.complete(feed.lastSnapshot(PRE), 1);
+        feed.clock.advance(Duration.ofSeconds(10));
+        long subscribed = feed.now();
+        feed.alive(PRE);
+        feed.clock.advance(Duration.ofSeconds(10));
+        feed.unsubscribed(PRE);
+
+        assertThat(feed.snapshots(PRE)).hasSize(2);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(subscribed));
+    }
+
+    @Test
+    void aSilenceWithNoAliveHandledOpensNoGap() {
+        long from = feed.now() - Duration.ofMinutes(10).toMillis();
+        feed.producers.setProducerRecoveryFromTimestamp(PRE, from);
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        for (int second = 0; second < 21; second++) {
+            feed.advance(Duration.ofSeconds(1));
+        }
+        feed.alive(PRE);
+
+        assertThat(feed.snapshots(PRE)).hasSize(1);
+        assertThat(feed.lastSnapshot(PRE).after()).isEqualTo(Instant.ofEpochMilli(from));
+    }
+
     // ---- coalescing
 
     @Test

@@ -44,8 +44,9 @@ import org.slf4j.LoggerFactory;
  * does not see a recovery's snapshot complete, at the start of that recovery while its queue may still
  * hold what the recovery sent, which a live message taken since says nothing of. A producer that
  * stops sending - an alive that says the feed is unsubscribed, or no alive for too long - leaves a
- * gap in every session from its last subscribed alive, which says everything before it was sent;
- * the queues still hold whatever they had. A recovery starts from the oldest open gap. Snapshot messages never move a checkpoint, and a gap keeps its start until a
+ * gap in every session from its last subscribed alive, which says everything before it was sent, or
+ * from its first alive when none was subscribed yet; the queues still hold whatever they had. A recovery
+ * starts from the oldest open gap. Snapshot messages never move a checkpoint, and a gap keeps its start until a
  * recovery that covers it completes, so asking again starts from the same point as the first time.
  * The oldest of the open gaps' starts and the sessions' checkpoints - or, for a session that does
  * not see a recovery's snapshot complete, that recovery's start while its queue may still hold it -
@@ -606,10 +607,12 @@ final class RecoveryMachine {
      * producer had and that start. It also goes back to where the facts left could have taken it further
      * ({@code backTo}, by producer): a lane an alive left makes quiet ({@link #quietStartsWithAlive}), and a
      * lost queue or connection ({@link #lostAtClose}). An unsubscribed alive opens its gap from the last
-     * subscribed alive, or, with none, from a time only the fact has; a discard of a recovery's messages the
-     * actor hands to {@link #discardedAtClose} before this. A session opened among them starts from the point
-     * there is or that alive; a reset done opened its lanes' gaps from where its loss starts already as it
-     * was made, and its session took no completion since; the rest move nothing back. So the point is never
+     * subscribed alive, or, with none, from the producer's first alive, which the cold start lies before unless
+     * the producer's clock runs behind by more than the initial snapshot interval; a discard of a recovery's
+     * messages the actor hands to {@link #discardedAtClose} before this. A session
+     * opened among them starts from the point there is or that alive; a reset done opened its lanes' gaps from
+     * where its loss starts already as it was made, and its session took no completion since; the rest move
+     * nothing back. So the point is never
      * ahead of what a fact left could have needed; and it only goes back, as every point does once the feed
      * is closing. A producer that owes a full snapshot ({@link #owesFullSnapshot}) goes back to the
      * point {@link #owedPoint} gives: 0, a full snapshot, or, with an initial snapshot interval, the
@@ -1437,7 +1440,8 @@ final class RecoveryMachine {
      * opens from there, as the alive would have opened it handled in its place, and is joined by what the enable
      * opens; a recovery in flight does not cover it, and one more follows.
      *
-     * @param point the producer's clock as the alive shows it, where a gap starts when no subscribed alive came before
+     * @param point the producer's clock as the alive shows it, where the gap starts when no subscribed alive came
+     *     before, nor any other alive that places the producer's clock earlier
      */
     private void unsubscribedBeforeAChange(Track track, long point) {
         openProducerGap(track, point);
@@ -3756,11 +3760,16 @@ final class RecoveryMachine {
     }
 
     /**
-     * The producer stopped sending: every session misses what came after its last subscribed alive,
-     * or after {@code fallback} when there was none. Without either, nothing was received to miss.
+     * The producer stopped sending: every session misses what came after its last subscribed alive. Without
+     * one, nothing says that what came after its first alive was sent, a completed recovery neither, as the
+     * producer may have stopped since: the gap starts at that first alive, or at {@code fallback}, the alive that
+     * tells of the loss or the last one before a silence, when that is earlier. Without any alive, a
+     * {@code fallback} of 0, nothing was received to miss.
      */
     private void openProducerGap(Track track, long fallback) {
-        long from = track.safePoint > 0 ? track.safePoint : fallback;
+        // a stamp next to 1970 may have placed the first alive before it: no start to ask from
+        long unseen = track.firstPoint > 0 ? Math.min(fallback, track.firstPoint) : fallback;
+        long from = track.safePoint > 0 ? track.safePoint : unseen;
         if (from > 0) {
             track.gap = openGap(track, track.gap, from, false);
         }
@@ -5274,8 +5283,8 @@ final class RecoveryMachine {
         long lastAliveAt;
 
         /**
-         * The last alive's mark, no later than the SDK's clock when it came: where a gap starts for a producer that
-         * has no safe point.
+         * The last alive's mark, no later than the SDK's clock when it came: where a silence's gap starts for
+         * a producer that has no safe point and whose first alive is not earlier.
          */
         long lastAliveMark;
         /**
