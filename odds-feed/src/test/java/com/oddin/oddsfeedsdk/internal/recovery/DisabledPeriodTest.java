@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -285,6 +286,85 @@ class DisabledPeriodTest {
                 .isEqualTo(StatusCause.ENABLED_AGAIN);
         feed.complete(after, 1, 2);
         assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+    }
+
+    /**
+     * The session's checkpoint is past where the recovery in flight began, as it has taken a live message since. What
+     * its dispatcher drops of that recovery, a message or only its marker, it tells the machine, so the one recovery
+     * after the enable asks from where the first did, not from the checkpoint, whatever the first was asked for.
+     */
+    @ParameterizedTest(name = "{0}, marker dropped: {1}")
+    @CsvSource({
+        "SILENT, false",
+        "SILENT, true",
+        "UNSUBSCRIBED, false",
+        "UNSUBSCRIBED, true",
+        "CONNECTION_LOST, false",
+        "CONNECTION_LOST, true"
+    })
+    void aRecoveryDroppedByADisableIsAskedAgainOnceFromWhereItBeganNotFromTheCheckpoint(
+            AskedFor cause, boolean markerDropped) {
+        feed.open(1, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        switch (cause) {
+            case SILENT -> {
+                feed.advance(Duration.ofSeconds(25));
+                feed.alive(LIVE);
+                // the session takes it too: on time, with no late start of its own that reaches back
+                feed.sessionAlive(1, LIVE);
+            }
+            case UNSUBSCRIBED -> feed.unsubscribed(LIVE);
+            case CONNECTION_LOST -> {
+                feed.machine.connectionDown();
+                feed.advance(Duration.ofSeconds(3));
+                feed.machine.connectionUp();
+                feed.alive(LIVE);
+            }
+        }
+        Outbox.Call.Snapshot first = feed.lastSnapshot(LIVE);
+        assertThat(feed.machine.inFlightRecovery(LIVE)).isEqualTo(first.requestId());
+        feed.accept(first);
+        feed.advance(Duration.ofSeconds(5));
+        feed.alive(LIVE);
+        feed.live(1, LIVE, Duration.ZERO);
+        assertThat(Instant.ofEpochMilli(feed.machine.checkpoint(1, LIVE)))
+                .as("the checkpoint is past where the recovery began")
+                .isAfter(first.after());
+        int before = feed.snapshots(LIVE).size();
+
+        feed.producers.setProducerState(LIVE, false);
+        feed.machine.recoveryDiscarded(1, LIVE, first.requestId());
+        if (markerDropped) {
+            feed.machine.snapshotComplete(1, LIVE, first.requestId());
+        }
+        feed.advance(Duration.ofSeconds(1));
+        feed.producers.setProducerState(LIVE, true);
+        feed.advance(Duration.ofSeconds(1));
+        feed.alive(LIVE);
+        if (!markerDropped) {
+            feed.machine.snapshotComplete(1, LIVE, first.requestId());
+        }
+
+        assertThat(feed.producers.isProducerDown(LIVE))
+                .as("the dropped recovery brings nothing up")
+                .isTrue();
+        assertThat(feed.snapshots(LIVE)).as("one recovery more").hasSize(before + 1);
+        Outbox.Call.Snapshot again = feed.lastSnapshot(LIVE);
+        assertThat(again.after()).as("from where the dropped one began").isEqualTo(first.after());
+
+        feed.complete(again, 1);
+        assertThat(feed.producers.isProducerDown(LIVE)).isFalse();
+        feed.runWithAlives(Duration.ofMinutes(5));
+        assertThat(feed.snapshots(LIVE)).as("and no other").hasSize(before + 1);
+    }
+
+    /** What the recovery in flight at the disable was asked for. */
+    enum AskedFor {
+        SILENT,
+        UNSUBSCRIBED,
+        CONNECTION_LOST
     }
 
     @Test
