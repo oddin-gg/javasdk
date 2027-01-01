@@ -1257,6 +1257,10 @@ and REST workers post facts to it; it decides and posts work out.
     than needed; so has one whose queue is lost while such a recovery, which does not wait for it, is in flight. Nothing
     is missed. (10) A lane keeps one start to repeat, the earliest: when that one has left the window, a later one
     inside the edge's margin is asked from the edge, and up to the margin is missed.
+    (11) A producer disabled and enabled again while a recovery after its silence or an unsubscribed alive is in
+    flight, whose session is late as that recovery completes: what the session's dispatcher dropped of the recovery
+    is asked for again from where it began, but what the broker's queue limit cut of it is not, and the next
+    recovery asks from the checkpoint at the disable. Without the disable it asks from where the recovery began.
     The interval of three, the eight episodes and the second's bounds are chosen values, not measured
     ones; nothing has run against a real broker's queue limit.
 - A producer the client disables with `setProducerState` and enables again misses what it sent
