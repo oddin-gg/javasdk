@@ -211,16 +211,32 @@ class RepeatForAnotherSessionTest {
         seconds(3, new int[] {1}, new int[] {2});
         int[] both = {1, 2};
         switch (trouble) {
-            case REFUSED -> feed.refuse(call);
-            case TIMED_OUT -> seconds(400, new int[] {1}, new int[] {2});
-            case GIVEN_UP -> lose(1);
+            case REFUSED -> {
+                feed.refuse(call);
+                assertThat(feed.machine.inFlightRecovery(PRE)).isZero();
+                assertThat(feed.counters.failed()).isEqualTo(1);
+            }
+            case TIMED_OUT -> {
+                seconds(400, new int[] {1}, new int[] {2});
+                assertThat(feed.cancelled).contains(call.requestId());
+                assertThat(feed.machine.inFlightRecovery(PRE)).isNotEqualTo(call.requestId());
+                assertThat(feed.counters.timedOut()).isEqualTo(1);
+            }
+            case GIVEN_UP -> {
+                lose(1);
+                assertThat(feed.cancelled).contains(call.requestId());
+                assertThat(feed.machine.inFlightRecovery(PRE)).isNotZero().isNotEqualTo(call.requestId());
+            }
             case UNSUBSCRIBED -> {
                 feed.unsubscribed(PRE);
                 feed.alive(PRE);
+                assertThat(feed.cancelled).contains(call.requestId());
+                assertThat(feed.machine.inFlightRecovery(PRE)).isNotZero().isNotEqualTo(call.requestId());
             }
             case NEW_SESSION -> {
                 feed.open(3, MessageInterest.ALL);
                 both = new int[] {1, 2, 3};
+                assertThat(feed.machine.inFlightRecovery(PRE)).isEqualTo(call.requestId());
             }
         }
         for (int n = 0; n < 4; n++) {

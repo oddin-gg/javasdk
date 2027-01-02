@@ -1164,6 +1164,9 @@ and REST workers post facts to it; it decides and posts work out.
     below, while `onProducerStatusChange` is not called, so the 0.0.x status callback is told what it
     was. `getProducerStatus()` gives the status that callback was last told, so its `isDelayed()` stays
     true until the recovery completes and the producer comes up.
+    A producer that goes down for the delay is told with the flag as it is at that moment, also between two
+    ticks (a recovery that completes, one session on time again while another is late), not as the last tick
+    left it.
   - The replay excuse. The messages of a recovery's replay queue ahead of what the session takes next,
     so a live message that waited behind a long replay is late for the replay alone. A late delivery is
     excused for the time its session spent on replayed messages inside its wait, and only for that.
@@ -2952,3 +2955,12 @@ clients have pinned a version, and only to a final release that is on Maven Cent
 - 2026-12-23, 0.0.x stays supported and has no end date. The date given before, 31 March 2027, is dropped from
   the documents, and no end-of-life notice goes out with 1.0.0. The reminder to pin a version and the relocation
   of the old coordinates (ticket 33) stay as decided on 2026-10-06, and wait for an end date.
+- 2027-01-02, the delayed flag told between two ticks. The flag is measured once a tick, and two places took the
+  producer down for the processing delay with the value of the last one: a session on time again while another
+  was late, and a recovery that completed between two ticks. The client read "not delayed" while a session was
+  late, or "delayed" when none was, until the producer's next public change. Both now tell whether a session is
+  late at that moment, by the tick's own condition. Decided: only the told value changes; the flag the machine
+  decides by is still set by the tick alone, so the number, order and reason of the public statuses and the
+  requests stay as they were. The cause-level correction goes away where the first status is right, and one is
+  added where the session catches up after the producer was told delayed and before the tick. No public API
+  changes.

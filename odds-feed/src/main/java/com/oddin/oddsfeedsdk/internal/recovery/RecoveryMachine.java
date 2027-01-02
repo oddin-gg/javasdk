@@ -2881,7 +2881,7 @@ final class RecoveryMachine {
                 // the lane being on time on evidence; a start that is not genuine is dropped, as the delay check
                 // drops it
                 if (lane.genuine) {
-                    lateAgain(track, lane);
+                    lateAgain(track, lane, mono);
                 } else {
                     dropLateStart(lane);
                 }
@@ -4567,10 +4567,10 @@ final class RecoveryMachine {
      *
      * <p>A change of the delayed flag that no change of the producer's state carries is told at the cause level
      * only, so 0.0.x's callback hears the same as before, and the status the client reads keeps the flag it was
-     * told with.
+     * told with. A producer taken down for the processing delay between two ticks tells whether a session is late
+     * now ({@link #anyLate}), not the flag of the last tick; the tick alone sets the flag.
      */
     private void checkDelay(Track track, long mono) {
-        long limit = settings.maxInactivity().toMillis();
         boolean delayed = false;
         boolean opened = false;
         boolean held = false;
@@ -4580,7 +4580,7 @@ final class RecoveryMachine {
                 continue;
             }
             boolean quiet = quiet(track, lane, mono);
-            boolean late = (lane.age != UNKNOWN_AGE && lane.age > limit && offsetFresh(track, mono)) || quiet;
+            boolean late = isLate(track, lane, mono);
             if (late) {
                 seenLate(track, lane, mono);
             }
@@ -4594,7 +4594,7 @@ final class RecoveryMachine {
                     // every late delivery of the spell was explained by replay traffic
                     dropLateStart(lane);
                 } else if (mono >= track.delayNotBefore && (lane.gap == null || !covered(track, lane.gap))) {
-                    lateAgain(track, lane);
+                    lateAgain(track, lane, mono);
                     opened = true;
                 } else {
                     // on time, but the last recovery of what lateness may have dropped went out less than the
@@ -4770,9 +4770,10 @@ final class RecoveryMachine {
      * opened only when the producer's last delay recovery went out the interval ago or more and no recovery in flight
      * covers the lane's open gap ({@link #checkDelay}), or when a recovery goes out for another reason and covers it
      * ({@link #request}). A gap the safety net opened for its reset starts at the lane's start already, the late start
-     * with it: joined, it stays the net's, or the net's own request would cancel the reset.
+     * with it: joined, it stays the net's, or the net's own request would cancel the reset. Taking the producer down
+     * for the delay, it tells whether a session is late now ({@link #anyLate}), not the flag of the last tick.
      */
-    private void lateAgain(Track track, Lane lane) {
+    private void lateAgain(Track track, Lane lane, long mono) {
         Gap open = lane.gap;
         boolean alone = open == null || open.onlyLate;
         long lateFrom = open != null && open.fromLate ? Math.min(lane.lateFrom, open.lateFrom) : lane.lateFrom;
@@ -4793,7 +4794,7 @@ final class RecoveryMachine {
                 "Producer {}: a session is on time again; it asks for what it may have missed while it was late",
                 track.id);
         if (!track.down) {
-            markDown(track, StatusCause.PROCESSING_DELAY);
+            markDown(track, StatusCause.PROCESSING_DELAY, anyLate(track, mono));
         }
     }
 
@@ -4803,6 +4804,28 @@ final class RecoveryMachine {
         lane.lateFrom = 0;
         lane.repeat = Long.MAX_VALUE;
         lane.lateAsked = Starts.NONE;
+    }
+
+    /**
+     * Whether a session's lane of the producer is late now: its last sample is older than the maximum inactivity
+     * with the producer's clock offset fresh, or it is quiet while the producer's alives say it sends.
+     */
+    private boolean isLate(Track track, Lane lane, long mono) {
+        long limit = settings.maxInactivity().toMillis();
+        return (lane.age != UNKNOWN_AGE && lane.age > limit && offsetFresh(track, mono)) || quiet(track, lane, mono);
+    }
+
+    /**
+     * Whether any session's lane of the producer is late now ({@link #isLate}).
+     */
+    private boolean anyLate(Track track, long mono) {
+        for (SessionState session : sessions.values()) {
+            Lane lane = session.lanes.get(track.id);
+            if (lane != null && isLate(track, lane, mono)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -4897,21 +4920,29 @@ final class RecoveryMachine {
      * Nothing is missing any more: the producer is up, unless a session processes it late, or keeps where it was
      * late from (a late delivery since the last tick, a clock offset that lapsed), which holds it down for that until
      * the session is on time again and what its queue may have lost is recovered. Every way up but the delay
-     * check's own, which reads the same, comes through here.
+     * check's own, which reads the same, comes through here. Down for the delay, it tells whether a session is late
+     * now ({@link #anyLate}), not the flag of the last tick.
      */
     private void bringUp(Track track, StatusCause cause) {
         if (track.delayed || anyLateStart(track)) {
-            markDown(track, StatusCause.PROCESSING_DELAY);
+            markDown(track, StatusCause.PROCESSING_DELAY, anyLate(track, mono()));
         } else {
             markUp(track, cause);
         }
     }
 
     /**
-     * Down for {@code cause}: reported at the cause's level when the producer was up or down for
-     * another cause, and to 0.0.x's callback only when it was up or down for another public reason.
+     * Down for {@code cause}, telling the delayed flag of the last tick.
      */
     private void markDown(Track track, StatusCause cause) {
+        markDown(track, cause, track.delayed);
+    }
+
+    /**
+     * Down for {@code cause}, telling {@code delayed}: reported at the cause's level when the producer was up or
+     * down for another cause, and to 0.0.x's callback only when it was up or down for another public reason.
+     */
+    private void markDown(Track track, StatusCause cause, boolean delayed) {
         if (!enabledAsHeard(track) || (track.down && track.cause == cause)) {
             return;
         }
@@ -4925,7 +4956,7 @@ final class RecoveryMachine {
         track.cause = cause;
         producers.setDown(track.id, true);
         LOG.info("Producer {} down: {}", track.id, cause.description());
-        tell(track, new ProducerStatusChange(track.id, true, track.delayed, cause, wall()), publicChange);
+        tell(track, new ProducerStatusChange(track.id, true, delayed, cause, wall()), publicChange);
     }
 
     /**
