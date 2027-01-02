@@ -19,6 +19,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -36,6 +37,9 @@ class DelayGapTest {
 
     private static final Duration LATE_BY = Duration.ofSeconds(25);
     private static final Duration MAX_INACTIVITY = Duration.ofSeconds(20);
+    /** Older than the safety net's limit. */
+    private static final Duration STALE = Duration.ofMinutes(3);
+
     private static final Duration INTERVAL = MAX_INACTIVITY.multipliedBy(RecoveryMachine.DELAY_RECOVERY_EVERY);
 
     private Harness feed = new Harness();
@@ -1198,6 +1202,63 @@ class DelayGapTest {
         assertThat(cause.cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
         assertThat(requireNonNull(feed.producers.getProducerStatus(PRE)).isDelayed())
                 .isTrue();
+    }
+
+    /**
+     * The safety net finds session 1 far behind on the other producer and asks for both: the request finds a session
+     * on time again on producer 1, which was up, before any tick does, and takes it down for the delay. It tells
+     * whether the other session is late now, by the age of a message or by its silence, and the tick tells nothing
+     * more.
+     */
+    @ParameterizedTest(name = "session {0} catches up, late now: {1}, by {2}")
+    @CsvSource({"1, 0, none", "2, 1, age", "1, 2, silence"})
+    void aRequestForAnotherReasonTellsWhetherASessionIsLateNow(int caughtUp, int lateNow, String by) {
+        feed = new Harness();
+        feed.open(1, MessageInterest.ALL);
+        feed.open(2, MessageInterest.ALL);
+        feed.start();
+        feed.bothUp(1, 2);
+        feed.runWithAlives(Duration.ofSeconds(30));
+        for (int second = 1; second <= 60; second++) {
+            feed.clock.advance(Duration.ofSeconds(1));
+            if (second % 10 == 0) {
+                feed.alive(PRE);
+                feed.alive(LIVE);
+                for (int session : new int[] {1, 2}) {
+                    // the silent session last takes something of producer 1 at second 40: late from second 61 on
+                    if (!(by.equals("silence") && session == lateNow && second > 40)) {
+                        feed.sessionAlive(session, PRE);
+                    }
+                }
+                feed.sessionAlive(2, LIVE);
+            }
+            feed.live(1, LIVE, STALE);
+            feed.machine.tick();
+        }
+        assertThat(down()).isFalse();
+        int publicBefore = publicStatuses().size();
+        int causesBefore = feed.statuses(PRE).size();
+        int snapshots = snapshots();
+        feed.clock.advance(Duration.ofMillis(500));
+        feed.live(caughtUp, PRE, LATE_BY);
+        feed.clock.advance(Duration.ofMillis(200));
+        feed.live(caughtUp, PRE, Duration.ofSeconds(1));
+        if (by.equals("age")) {
+            feed.live(lateNow, PRE, LATE_BY);
+        }
+        feed.clock.advance(Duration.ofMillis(301));
+        assertThat(feed.statuses(PRE)).hasSize(causesBefore);
+        feed.live(1, LIVE, STALE);
+        assertThat(snapshots()).as("the net asked").isEqualTo(snapshots + 1);
+        assertThat(publicStatuses()).hasSize(publicBefore + 1);
+        assertThat(feed.statuses(PRE)).hasSize(causesBefore + 1);
+        ProducerStatusChange told = publicStatuses().getLast();
+        assertThat(told.down()).isTrue();
+        assertThat(told.delayed()).isEqualTo(lateNow != 0);
+        assertThat(told.cause()).isEqualTo(StatusCause.PROCESSING_DELAY);
+        feed.machine.tick();
+        assertThat(publicStatuses()).hasSize(publicBefore + 1);
+        assertThat(feed.statuses(PRE)).hasSize(causesBefore + 1);
     }
 
     // ---- a waiting delay gap
